@@ -12,6 +12,7 @@ public record StatusDto(
         int upstreamCount,
         boolean cacheEnabled,
         int cacheMaxEntries,
+        long cacheSize,
         boolean queryLogEnabled,
         String queryLogStorageType,
         boolean webEnabled,

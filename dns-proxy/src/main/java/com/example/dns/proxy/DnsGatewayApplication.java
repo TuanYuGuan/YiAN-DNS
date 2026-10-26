@@ -74,6 +74,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private QueryLogService queryLog;
     private List<DnsPlugin> plugins = List.of();
     private DelegatingFilterEngine filterEngine;
+    private DnsCache cache;
     private UpstreamForwarder forwarder;
     private RuleService ruleService;
     private UdpDnsProxyServer udpServer;
@@ -126,7 +127,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             ruleService.onChange(() -> filterEngine.swap(buildFilterEngine(configManager.current(), ruleService)));
 
             // 7. 缓存（enabled=false 时为 null，流水线自动跳过）
-            DnsCache cache = initCache(config.cache());
+            cache = initCache(config.cache());
 
             // 8. 上游转发器：上游全部不可达不影响启动，运行期由 failover/熔断兜底
             forwarder = buildForwarder(config.upstreams());
@@ -345,6 +346,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .queryLog(queryLog)
                 .plugins(plugins)
                 .ruleService(ruleService)
+                .cache(cache)
                 .build();
         try {
             webAdmin.start();

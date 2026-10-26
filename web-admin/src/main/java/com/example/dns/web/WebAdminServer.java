@@ -1,5 +1,6 @@
 package com.example.dns.web;
 
+import com.example.dns.cache.DnsCache;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.MetricsRegistry;
@@ -38,6 +39,7 @@ public final class WebAdminServer implements AdminServer {
     private final List<DnsPlugin> plugins;
     private final AuthService auth;
     private final RuleService ruleService;
+    private final DnsCache cache;
     private final Executor executor;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
@@ -50,6 +52,7 @@ public final class WebAdminServer implements AdminServer {
         this.plugins = builder.plugins == null ? List.of() : List.copyOf(builder.plugins);
         this.auth = builder.auth;
         this.ruleService = builder.ruleService;
+        this.cache = builder.cache;
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
@@ -66,7 +69,7 @@ public final class WebAdminServer implements AdminServer {
         HttpRouter router = new HttpRouter(auth);
         new AuthController(auth).register(router);
         new StatusController(configManager, auth, startedAtEpochMs,
-                true, bindAddress.getAddress().getHostAddress(), portOrNull()).register(router);
+                true, bindAddress.getAddress().getHostAddress(), portOrNull(), cache).register(router);
         new QueryLogController(queryLog).register(router);
         new RuleController(ruleService).register(router);
         new PluginController(plugins).register(router);
@@ -119,6 +122,7 @@ public final class WebAdminServer implements AdminServer {
         private List<DnsPlugin> plugins;
         private AuthService auth;
         private RuleService ruleService;
+        private DnsCache cache;
         private Executor executor;
         private Consumer<RuleService> engineRebuilder;
 
@@ -153,6 +157,11 @@ public final class WebAdminServer implements AdminServer {
 
         public Builder ruleService(RuleService ruleService) {
             this.ruleService = ruleService;
+            return this;
+        }
+
+        public Builder cache(DnsCache cache) {
+            this.cache = cache;
             return this;
         }
 

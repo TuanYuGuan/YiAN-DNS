@@ -47,7 +47,7 @@
 
 <div id="app" class="hidden">
   <header>
-    <h1>DNS <span>网关管理台</span> <small class="muted">静态页面草案 · 阶段 9</small></h1>
+    <h1>DNS <span>网关管理台</span></h1>
     <div class="row">
       <small class="muted" id="who"></small>
       <button class="ghost" onclick="logout()">退出</button>
@@ -97,7 +97,7 @@ async function showApp() {
   statusCards.innerHTML = [
     card('DNS UDP 端口', st.dnsUdpPort), card('DNS TCP 端口', st.dnsTcpPort),
     card('Web 管理端口', st.webPort), card('上游数', st.upstreamCount),
-    card('缓存容量', st.cacheMaxEntries), card('运行时长(s)', st.uptimeSeconds),
+    card('缓存条目', st.cacheEnabled ? (st.cacheSize + ' / ' + st.cacheMaxEntries) : '已禁用'), card('运行时长(s)', st.uptimeSeconds),
   ].join('');
   const stats = await (await api('/api/stats?topN=10')).json();
   topTable.querySelector('tbody').innerHTML = (stats.topDomains || []).map(d =>

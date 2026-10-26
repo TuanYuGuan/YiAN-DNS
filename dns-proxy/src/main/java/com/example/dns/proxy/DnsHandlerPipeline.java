@@ -106,12 +106,14 @@ public final class DnsHandlerPipeline {
         DnsResponse cached = cache == null ? null : cache.get(cacheKey);
         if (cached != null) {
             metrics.incrementCounter("dns.query.cache.hit");
-            return CompletableFuture.completedFuture(finish(exchange, current, cached, start));
+            DnsResponse hit = new DnsResponse(current.id(), cached.rcode(), cached.answers(),
+                    true, cached.upstreamAddress(), 0);
+            return CompletableFuture.completedFuture(finish(exchange, current, hit, start));
         }
 
         return resolver.apply(current)
                 .thenApply(response -> {
-                    if (cache != null) {
+                    if (cache != null && isCacheable(response.rcode())) {
                         cache.put(cacheKey, response, minTtlSeconds(response));
                     }
                     return finish(exchange, current, response, start);
@@ -137,6 +139,11 @@ public final class DnsHandlerPipeline {
                     ResponseFactory.cname(qname, action.ttl(), action.value()));
             case PASS -> DnsResponse.blocked(request.id());
         };
+    }
+
+    /** 仅 NOERROR 与 NXDOMAIN 可缓存；SERVFAIL/REFUSED/UPSTREAM 系等瞬态错误不入缓存，防止污染。 */
+    private boolean isCacheable(DnsErrorCode rcode) {
+        return rcode == DnsErrorCode.NOERROR || rcode == DnsErrorCode.NXDOMAIN;
     }
 
     private long minTtlSeconds(DnsResponse response) {

@@ -1,5 +1,6 @@
 package com.example.dns.web.controller;
 
+import com.example.dns.cache.DnsCache;
 import com.example.dns.config.DnsConfig;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.web.auth.AuthService;
@@ -20,16 +21,18 @@ public final class StatusController {
     private final boolean webEnabled;
     private final String webBindAddress;
     private final int webPort;
+    private final DnsCache cache;
 
     public StatusController(DnsConfigManager configManager, AuthService auth,
                             long startedAtEpochMs, boolean webEnabled,
-                            String webBindAddress, int webPort) {
+                            String webBindAddress, int webPort, DnsCache cache) {
         this.configManager = configManager;
         this.auth = auth;
         this.startedAtEpochMs = startedAtEpochMs;
         this.webEnabled = webEnabled;
         this.webBindAddress = webBindAddress;
         this.webPort = webPort;
+        this.cache = cache;
     }
 
     public void register(HttpRouter router) {
@@ -48,6 +51,7 @@ public final class StatusController {
                 config.upstreams().size(),
                 config.cache().enabled(),
                 config.cache().maxEntries(),
+                cache == null ? 0 : cache.size(),
                 config.logging().queryLogEnabled(),
                 config.logging().storageType(),
                 webEnabled,

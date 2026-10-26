@@ -40,9 +40,10 @@ public final class DnsServerExample {
         QueryLogService queryLog = QueryLogService.create(QueryLogConfig.defaults());
         DnsConfigManager configManager = DnsConfigManager.fromFiles();
         configManager.load();
+        SimpleTtlCache cache = new SimpleTtlCache(10_000, 60);
         DnsHandlerPipeline pipeline = new DnsHandlerPipeline(
                 null,
-                new SimpleTtlCache(10_000, 60),
+                cache,
                 DnsServerExample::resolve,
                 List.of(),
                 List.of(),
@@ -62,6 +63,7 @@ public final class DnsServerExample {
                 .configManager(configManager)
                 .metrics(metrics)
                 .queryLog(queryLog)
+                .cache(cache)
                 .build();
         webAdmin.start();
         System.out.println("Web admin started on 127.0.0.1:" + webAdmin.port()

@@ -122,6 +122,7 @@ class WebAdminServerTest {
         assertNotNull(body.get("dnsUdpPort"), "状态应包含 DNS 监听端口");
         assertNotNull(body.get("webPort"), "状态应包含 Web 管理端口（与 DNS 端口分离）");
         assertNotNull(body.get("uptimeSeconds"));
+        assertNotNull(body.get("cacheSize"), "状态应包含缓存实际条目数（随解析变化）");
         assertTrue(((Number) body.get("webPort")).intValue() > 0);
     }
 
