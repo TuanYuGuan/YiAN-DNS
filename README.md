@@ -1,0 +1,214 @@
+# DNS Gateway（YiAn1.0.0-RC1）
+
+类 AdGuard Home 的企业级 DNS 服务系统：UDP/TCP 双栈监听、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
+
+- **版本**：YiAn1.0.0-RC1（内部版本号已写入 jar MANIFEST 与启动横幅）
+- **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
+- **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
+
+---
+
+## 快速开始
+
+> ⚠️ **安全警告**：Web 管理默认账号口令为 `admin` / `admin`（见示例配置 `web.adminPassword`）。
+> 将服务暴露到公网或非受信网络之前，**务必修改默认口令**，并将 `web.bindAddress` 限制为可信网段。
+
+### 1. 获取发行版
+
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-YiAn1.0.0-RC1.jar`，无需本地构建。
+- 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
+
+> 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
+
+### 2. 运行
+
+```powershell
+# 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
+java -jar "dns-proxy\target\dns-proxy-YiAn1.0.0-RC1.jar" "config\config.example.yaml"
+
+# 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
+# 均不存在则使用内置默认配置启动。
+```
+
+### 3. 验证与访问
+
+```powershell
+# 向本机 DNS 发起查询
+nslookup baidu.com 127.0.0.1
+```
+
+| 入口 | 地址 | 说明 |
+|------|------|------|
+| DNS 数据面 | `0.0.0.0:53`（UDP + TCP） | 示例配置默认端口，可改为任意未占用端口 |
+| Web 管理 | http://127.0.0.1:8080 | 默认账号 `admin` / `admin`，登录页 `/index.html` |
+| 查询日志 | `data/querylog/` | JSONL 按天轮转文件 |
+
+### 4. 优雅关闭
+
+前台运行时按 `Ctrl+C` 触发 shutdown hook：依次停止 Web 管理 → UDP/TCP 监听 → 排空在途请求（默认 500ms）→ 停止插件 → 关闭上游连接池 → 落盘查询日志缓冲。
+
+---
+
+## 命令行与退出码
+
+```
+java -jar dns-proxy-YiAn1.0.0-RC1.jar [配置文件路径]
+```
+
+| 退出码 | 常量 | 含义 |
+|--------|------|------|
+| 0 | EXIT_OK | 正常退出 |
+| 1 | EXIT_STARTUP_FAILURE | 启动失败（上游全无效、未预期异常等） |
+| 2 | EXIT_CONFIG_ERROR | 配置校验失败（逐条打印字段路径与原因） |
+| 3 | EXIT_PORT_IN_USE | DNS 监听端口被占用 |
+
+容错策略：过滤规则文件缺失仅告警跳过；单个插件启动失败告警后继续；查询日志文件目录不可写自动降级为内存模式；上游运行期不可达由健康检查熔断 + failover 自动切换，不阻塞启动。
+
+---
+
+## 配置说明
+
+完整示例见 `config/config.example.yaml`（分层模型：未写出的字段回退内置默认值）。
+
+```yaml
+server:              # DNS 监听
+  bindAddress: 0.0.0.0
+  udpPort: 53        # 0 不允许；tcpPort: 0 表示禁用 TCP
+  tcpPort: 53
+upstreams:           # 上游 DNS（至少一条）
+  - address: 223.5.5.5        # 支持 host 或 host:port
+    protocol: UDP            # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
+    weight: 2                # 越大越优先（映射为内部 priority）
+filter:              # AdGuard 风格规则（文件不存在则告警跳过）
+  blocklists: [data/filters/ad-hosts.txt]   # 全局黑名单（||domain^、hosts IP 行等）
+  allowlists: [data/filters/allow.txt]      # 全局白名单（@@ 例外优先于黑名单）
+  rewrites:   [data/filters/rewrites.txt]   # 重写：域名 → 指定 IP
+  clients:                          # 按客户端 IP/CIDR 套用独立名单
+    - client: 192.168.2.0/24
+      blocklists: [data/filters/kid-block.txt]
+cache:
+  enabled: true
+  maxEntries: 100000                # Caffeine W-TinyLFU 容量
+  defaultTtlSeconds: 300
+  negativeTtlSeconds: 60            # NXDOMAIN 负缓存
+logging:
+  queryLogEnabled: true
+  queryLogPath: data/querylog
+  storageType: JSONL                # JSONL / MEMORY
+web:                                # Web 管理面（与 DNS 数据面分离，不影响查询路径）
+  enabled: true
+  bindAddress: 127.0.0.1
+  port: 8080
+  adminUsername: admin
+  adminPassword: admin              # ⚠️ 生产环境务必修改
+plugins:                            # 插件私有配置（插件经 DnsConfigProvider.subset("plugins.<name>") 读取）
+  rate-limiter:
+    qps: 5000
+```
+
+---
+
+## Web 管理 REST API
+
+除登录与静态页外，均需请求头 `Authorization: Bearer <登录返回的 token>`。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | /api/auth/login | 匿名登录，返回 token（8 小时有效） |
+| POST | /api/auth/logout | 注销当前会话 |
+| GET | /api/auth/me | 当前会话信息 |
+| GET | /api/status | DNS/Web 端口与运行状态 |
+| GET | /api/queries?limit=N | 最近查询日志 |
+| GET | /api/stats?topN=N | 查询统计与 Top 域名 |
+| POST | /api/rules | 动态添加规则（body: content + group=blocklist/allowlist），持久化至 `data/filters/user-rules.tsv` 并热重建过滤引擎 |
+| GET | /api/plugins | 已加载插件列表 |
+| GET | /api/config | 配置树（敏感字段脱敏） |
+| PUT | /api/config | 增量 patch 更新（深合并，整体原子校验） |
+| GET | /api/metrics | 指标计数器与平均延迟 |
+| GET | /index.html | 管理页（匿名） |
+
+---
+
+## 从源码构建
+
+### 前置条件
+
+| 依赖 | 版本 | 说明 |
+|------|------|------|
+| JDK | 21+ | 需配置 `JAVA_HOME` 并将 `java` 加入 `PATH`（以 `--release 21` 编译，更高版本 JDK 可用） |
+| Maven | 3.6+ | 需全局安装并将 `mvn` 加入 `PATH`；构建使用项目内 `maven-settings.xml`（阿里云镜像 + 本地仓库配置），无需改动全局 settings |
+
+> **跨平台说明**：Java 代码与运行方式完全跨平台；当前 `build.ps1` / `smoke.ps1` 为 Windows PowerShell 脚本，Linux / macOS 用户可直接使用等价的 Maven 命令（见下）。
+
+### 构建与测试
+
+```powershell
+# 全量构建（编译 + 全部单测 + 打包可执行 fat jar）
+powershell -File "build.ps1" clean package
+
+# 单模块测试（-am 会同步构建其依赖模块，必带）
+powershell -File "build.ps1" -pl dns-proxy -am clean test
+
+# 端到端冒烟：随机端口拉起 UDP+TCP，9 项断言
+# （NOERROR/NXDOMAIN/REFUSED/CNAME/AAAA/Drop/TCP/响应链改写/缓存命中），需先完成 package
+powershell -File "smoke.ps1"
+```
+
+Linux / macOS 等价命令：
+
+```bash
+mvn -s maven-settings.xml -B clean package          # 全量构建
+mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
+```
+
+`build.ps1` 在委托 `mvn` 前会注入 `MAVEN_OPTS=-Daether.syncContext.named.factory=noop`（规避部分受限环境下 Maven 的文件锁拦截，对普通环境无副作用）。
+
+### 可执行 fat jar 打包机制
+
+`package` 阶段由 `dns-proxy` 模块的 maven-shade-plugin 生成单一可执行 jar：合并全部内部模块与第三方依赖、拼接 `META-INF/services` 资源保留 ServiceLoader 扩展、剔除依赖签名文件与 module-info，并写入：
+
+```
+Main-Class: com.example.dns.proxy.DnsGatewayApplication
+Implementation-Version: YiAn1.0.0-RC1
+```
+
+产物位于 `dns-proxy/target/dns-proxy-YiAn1.0.0-RC1.jar`（约 4.5 MB，内含 11 个内部模块与 dnsjava/Caffeine/SnakeYAML/Jackson 全部依赖），发布时将此 jar 附加到 Release 即可。
+
+---
+
+## 项目结构
+
+Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖管理）+ 下列 11 个代码模块：
+
+| 模块 | 职责 |
+|------|------|
+| dns-server-api | DNS 消息/交换/编解码接口层 |
+| dns-core | dnsjava 编解码落地、应答工厂（NOERROR/NXDOMAIN/REFUSED/CNAME/A/AAAA） |
+| plugin-api | 插件扩展点（DnsPlugin、请求/响应过滤器、上游/缓存/配置/指标 Provider） |
+| config | YAML 分层配置加载与字段级校验（ConfigError 列表） |
+| logging | 查询日志（JSONL 按天轮转 / 内存环形缓冲，异步刷盘） |
+| metrics | 内存指标注册表（计数器/延迟/仪表） |
+| filter-engine | AdGuard 风格规则解析、黑名单/白名单/重写匹配、按客户端分组的过滤引擎 |
+| upstream-resolver | UDP/TCP/DoT/DoH 上游传输、轮询/优先级/failover 负载均衡、熔断健康检查 |
+| cache | Caffeine W-TinyLFU 缓存（per-entry TTL、负缓存、统计） |
+| dns-proxy | UDP/TCP 代理服务器、查询流水线（过滤→缓存→上游）、整体启动入口 |
+| web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话） |
+
+启动入口 `com.example.dns.proxy.DnsGatewayApplication` 按 11 步装配：配置加载 → 指标 → 查询日志 → 插件装载 → 动态规则服务 → 过滤引擎 → 缓存 → 上游转发器 → 查询流水线 → UDP/TCP 监听 → Web 管理。
+
+---
+
+## 插件扩展
+
+实现 `plugin-api` 的 `com.example.dns.plugin.DnsPlugin` 接口，经 `META-INF/services/com.example.dns.plugin.DnsPlugin` 注册：
+
+- **classpath 提供者**：随 fat jar 内嵌（shade 的 `ServicesResourceTransformer` 保证多 jar SPI 合并）
+- **外部目录**：将插件 jar 放入运行目录的 `plugins/` 下自动装载
+
+插件可在 `DnsPlugin.start(PluginContext)` 中通过 `pluginConfig()` 读取配置段（对应 YAML 的 `plugins.<name>`）；单个插件启动失败仅告警，不影响服务。
+
+---
+
+## 技术栈
+
+Java 21（虚拟线程）、Maven 3.6+、dnsjava 3.6.1、Caffeine 3.1.8、SnakeYAML 2.3、Jackson 2.18、JUnit 5。骨架代码仅依赖 JDK 标准库（java.net.http / com.sun.net.httpserver / ServiceLoader），Netty/Micrometer/Logback 已在父 POM 预留未启用。
