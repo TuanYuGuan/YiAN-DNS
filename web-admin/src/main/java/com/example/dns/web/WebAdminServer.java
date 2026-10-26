@@ -1,0 +1,191 @@
+package com.example.dns.web;
+
+import com.example.dns.config.DnsConfigManager;
+import com.example.dns.logging.QueryLogService;
+import com.example.dns.metrics.MetricsRegistry;
+import com.example.dns.plugin.DnsPlugin;
+import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.controller.AuthController;
+import com.example.dns.web.controller.ConfigController;
+import com.example.dns.web.controller.MetricsController;
+import com.example.dns.web.controller.PluginController;
+import com.example.dns.web.controller.QueryLogController;
+import com.example.dns.web.controller.RuleController;
+import com.example.dns.web.controller.StatusController;
+import com.example.dns.web.http.HttpRouter;
+import com.example.dns.web.http.JsonSupport;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+
+/**
+ * Web 管理端服务器：JDK HttpServer + 虚拟线程执行器，承载全部 REST API 与静态页面草案。
+ * 与 DNS 数据面端口完全分离——独立端口、独立线程池，管理面故障不影响查询路径。
+ */
+public final class WebAdminServer implements AdminServer {
+
+    private final InetSocketAddress bindAddress;
+    private final DnsConfigManager configManager;
+    private final MetricsRegistry metrics;
+    private final QueryLogService queryLog;
+    private final List<DnsPlugin> plugins;
+    private final AuthService auth;
+    private final RuleService ruleService;
+    private final Executor executor;
+    private final long startedAtEpochMs = System.currentTimeMillis();
+    private HttpServer server;
+
+    private WebAdminServer(Builder builder) {
+        this.bindAddress = builder.bindAddress;
+        this.configManager = Objects.requireNonNull(builder.configManager, "configManager");
+        this.metrics = Objects.requireNonNull(builder.metrics, "metrics");
+        this.queryLog = builder.queryLog;
+        this.plugins = builder.plugins == null ? List.of() : List.copyOf(builder.plugins);
+        this.auth = builder.auth;
+        this.ruleService = builder.ruleService;
+        this.executor = builder.executor != null ? builder.executor
+                : java.util.concurrent.Executors.newThreadPerTaskExecutor(
+                        Thread.ofVirtual().name("web-admin-", 0).factory());
+    }
+
+    public static Builder builder(InetSocketAddress bindAddress) {
+        return new Builder(bindAddress);
+    }
+
+    @Override
+    public void start() throws IOException {
+        server = HttpServer.create(bindAddress, 0);
+        server.setExecutor(executor);
+        HttpRouter router = new HttpRouter(auth);
+        new AuthController(auth).register(router);
+        new StatusController(configManager, auth, startedAtEpochMs,
+                true, bindAddress.getAddress().getHostAddress(), portOrNull()).register(router);
+        new QueryLogController(queryLog).register(router);
+        new RuleController(ruleService).register(router);
+        new PluginController(plugins).register(router);
+        new ConfigController(configManager).register(router);
+        new MetricsController(metrics, queryLog).register(router);
+        router.anonymous("GET", "/", this::dashboard);
+        router.anonymous("GET", "/index.html", this::dashboard);
+        server.createContext("/", router::dispatch);
+        server.start();
+    }
+
+    private int portOrNull() {
+        return server == null ? bindAddress.getPort() : server.getAddress().getPort();
+    }
+
+    @Override
+    public void stop() {
+        if (server != null) {
+            server.stop(0);
+        }
+    }
+
+    public int port() {
+        return server == null ? bindAddress.getPort() : server.getAddress().getPort();
+    }
+
+    public AuthService auth() {
+        return auth;
+    }
+
+    public RuleService ruleService() {
+        return ruleService;
+    }
+
+    private void dashboard(com.sun.net.httpserver.HttpExchange exchange,
+                           java.util.Map<String, String> query) throws IOException {
+        String html;
+        try (InputStream in = WebAdminServer.class.getResourceAsStream("/static/index.html")) {
+            html = in == null ? "<h1>DNS Web Admin</h1>" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        HttpRouter.respond(exchange, 200, html, "text/html; charset=utf-8");
+    }
+
+    public static final class Builder {
+
+        private final InetSocketAddress bindAddress;
+        private DnsConfigManager configManager;
+        private MetricsRegistry metrics;
+        private QueryLogService queryLog;
+        private List<DnsPlugin> plugins;
+        private AuthService auth;
+        private RuleService ruleService;
+        private Executor executor;
+        private Consumer<RuleService> engineRebuilder;
+
+        private Builder(InetSocketAddress bindAddress) {
+            this.bindAddress = bindAddress;
+        }
+
+        public Builder configManager(DnsConfigManager configManager) {
+            this.configManager = configManager;
+            return this;
+        }
+
+        public Builder metrics(MetricsRegistry metrics) {
+            this.metrics = metrics;
+            return this;
+        }
+
+        public Builder queryLog(QueryLogService queryLog) {
+            this.queryLog = queryLog;
+            return this;
+        }
+
+        public Builder plugins(List<DnsPlugin> plugins) {
+            this.plugins = plugins;
+            return this;
+        }
+
+        public Builder auth(AuthService auth) {
+            this.auth = auth;
+            return this;
+        }
+
+        public Builder ruleService(RuleService ruleService) {
+            this.ruleService = ruleService;
+            return this;
+        }
+
+        public Builder executor(Executor executor) {
+            this.executor = executor;
+            return this;
+        }
+
+        /**
+         * 规则变更后的引擎重建钩子：装配方用 RuleService 的最新规则重建 FilterEngine 并原子替换引用。
+         */
+        public Builder engineRebuilder(Consumer<RuleService> engineRebuilder) {
+            this.engineRebuilder = engineRebuilder;
+            return this;
+        }
+
+        public WebAdminServer build() {
+            if (auth == null && configManager != null) {
+                auth = new AuthService(
+                        configManager.current().web().adminUsername(),
+                        configManager.current().web().adminPassword());
+            }
+            if (ruleService == null) {
+                try {
+                    ruleService = new RuleService(java.nio.file.Path.of("data", "filters", "user-rules.tsv"));
+                } catch (IOException e) {
+                    throw new IllegalStateException("初始化规则服务失败", e);
+                }
+            }
+            if (engineRebuilder != null) {
+                ruleService.onChange(() -> engineRebuilder.accept(ruleService));
+            }
+            return new WebAdminServer(this);
+        }
+    }
+}

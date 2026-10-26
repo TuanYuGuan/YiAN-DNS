@@ -1,0 +1,64 @@
+﻿# DNS 服务示例配置（YAML）
+# 分层：本文件为用户配置层，未写出的字段回退内置默认值；
+# 插件配置位于 plugins 段，插件经 DnsConfigProvider.subset("plugins.<name>") 访问。
+
+server:
+  bindAddress: 0.0.0.0      # DNS 监听地址
+  udpPort: 53               # UDP 监听端口
+  tcpPort: 53               # TCP 监听端口（0 = 禁用 TCP）
+  threads: 8                # 工作线程数
+
+upstreams:                  # 上游 DNS
+  - address: 223.5.5.5      # 阿里 DNS
+    protocol: UDP           # UDP / TCP / DOT / DOH
+    weight: 2
+  - address: 119.29.29.29   # 腾讯 DNSPod
+    protocol: UDP
+    weight: 1
+  - address: 1.1.1.1        # Cloudflare DoT
+    protocol: DOT
+    weight: 1
+
+filter:                     # 过滤规则（AdGuard Home 风格分层名单）
+  blocklists:               # 全局黑名单
+    - data/filters/ad-hosts.txt
+    - data/filters/tracker-list.txt
+  allowlists:               # 全局白名单（@@ 例外优先于黑名单）
+    - data/filters/allow.txt
+  rewrites:                 # 重写：hosts IP 行或 域名+目标 行
+    - data/filters/rewrites.txt
+  clients:                  # 按用户（IP/CIDR）套用不同名单
+    - client: 192.168.2.0/24
+      blocklists:
+        - data/filters/kid-block.txt
+      allowlists:
+        - data/filters/kid-allow.txt
+
+cache:
+  enabled: true
+  maxEntries: 100000        # W-TinyLFU 容量
+  defaultTtlSeconds: 300    # 正向应答默认 TTL
+  negativeTtlSeconds: 60    # NXDOMAIN 负缓存 TTL
+
+logging:
+  queryLogEnabled: true
+  queryLogPath: data/querylog
+  retentionDays: 7
+  maxEntries: 100000        # 内存环形缓冲最大条目
+  bufferSize: 8192          # 异步写入队列容量
+  storageType: JSONL        # JSONL（按天轮转文件）/ MEMORY（仅内存）
+  level: INFO               # TRACE / DEBUG / INFO / WARN / ERROR
+
+web:                        # Web 管理端（管理面，不进入 DNS 数据路径）
+  enabled: true
+  bindAddress: 127.0.0.1    # 与 DNS 监听端口（server.udpPort/tcpPort）分离
+  port: 8080
+  adminUsername: admin      # 管理员账号（登录 /api/auth/login）
+  adminPassword: admin      # 生产环境建议启动后立即修改
+
+plugins:                    # 插件配置段（插件私有键值）
+  example-filter:
+    enableStats: true
+    topN: 20
+  rate-limiter:
+    qps: 5000

@@ -1,0 +1,203 @@
+package com.example.dns.proxy;
+
+import com.example.dns.api.DnsErrorCode;
+import com.example.dns.api.DnsRequest;
+import com.example.dns.api.DnsResponse;
+import com.example.dns.api.RecordType;
+import com.example.dns.cache.DnsCache;
+import com.example.dns.core.exchange.DnsExchange;
+import com.example.dns.core.response.ResponseFactory;
+import com.example.dns.filter.FilterAction;
+import com.example.dns.filter.FilterActionType;
+
+import com.example.dns.filter.FilterEngine;
+import com.example.dns.filter.FilterResult;
+import com.example.dns.logging.QueryLogEntry;
+import com.example.dns.logging.QueryLogWriter;
+import com.example.dns.metrics.MetricsRegistry;
+import com.example.dns.plugin.DnsRequestFilter;
+import com.example.dns.plugin.DnsResponseFilter;
+import com.example.dns.plugin.RequestFilterDecision;
+import com.example.dns.plugin.ResponseFilterDecision;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
+
+/**
+ * 查询处理链：DnsExchange 贯穿全程。
+ * 请求阶段按装载顺序执行多个 DnsRequestFilter，响应阶段按装载顺序执行多个 DnsResponseFilter。
+ * 核心步骤：请求链 → 内置黑白名单 → 缓存 → 上游解析 → 响应链 → 日志/指标。
+ */
+public final class DnsHandlerPipeline {
+
+    static final String ATTR_MATCHED_RULE = "querylog.matchedRule";
+    static final String ATTR_BLOCKED = "querylog.blocked";
+
+    private final FilterEngine filterEngine;
+    private final DnsCache cache;
+    private final Function<DnsRequest, CompletionStage<DnsResponse>> resolver;
+    private final List<DnsRequestFilter> requestFilters;
+    private final List<DnsResponseFilter> responseFilters;
+    private final QueryLogWriter queryLogWriter;
+    private final MetricsRegistry metrics;
+
+    public DnsHandlerPipeline(
+            FilterEngine filterEngine,
+            DnsCache cache,
+            Function<DnsRequest, CompletionStage<DnsResponse>> resolver,
+            List<DnsRequestFilter> requestFilters,
+            List<DnsResponseFilter> responseFilters,
+            QueryLogWriter queryLogWriter,
+            MetricsRegistry metrics) {
+        this.filterEngine = filterEngine;
+        this.cache = cache;
+        this.resolver = resolver;
+        this.requestFilters = requestFilters == null ? List.of() : List.copyOf(requestFilters);
+        this.responseFilters = responseFilters == null ? List.of() : List.copyOf(responseFilters);
+        this.queryLogWriter = queryLogWriter;
+        this.metrics = metrics;
+    }
+
+    public CompletionStage<DnsResponse> handle(DnsExchange exchange) {
+        long start = System.currentTimeMillis();
+        DnsRequest request = exchange.request();
+        metrics.incrementCounter("dns.query.total");
+
+        RequestOutcome outcome = applyRequestFilters(request);
+        if (outcome.dropped()) {
+            metrics.incrementCounter("dns.query.dropped");
+            exchange.drop();
+            return CompletableFuture.completedFuture(null);
+        }
+        DnsRequest current = outcome.request();
+        if (outcome.shortCircuit() != null) {
+            metrics.incrementCounter("dns.query.filter.respond");
+            return CompletableFuture.completedFuture(
+                    finish(exchange, current, outcome.shortCircuit(), start));
+        }
+
+        if (filterEngine != null) {
+            FilterResult filterResult = filterEngine.evaluate(current);
+            if (filterResult instanceof FilterResult.Blocked blocked) {
+                DnsResponse filterResponse = buildFilterResponse(current, blocked);
+                if (blocked.matchedRule() != null) {
+                    exchange.attribute(ATTR_MATCHED_RULE, blocked.matchedRule());
+                }
+                exchange.attribute(ATTR_BLOCKED,
+                        blocked.action().type() == FilterActionType.BLOCK_NXDOMAIN);
+                metrics.incrementCounter(blocked.action().type() == FilterActionType.PASS
+                        ? "dns.query.filter.allow" : "dns.query.blocked");
+                if (blocked.action().type() != FilterActionType.BLOCK_NXDOMAIN) {
+                    metrics.incrementCounter("dns.query.rewritten");
+                }
+                return CompletableFuture.completedFuture(
+                        finish(exchange, current, filterResponse, start));
+            }
+            if (filterResult instanceof FilterResult.Allowed allowed
+                    && allowed.matchedRule() != null) {
+                exchange.attribute(ATTR_MATCHED_RULE, allowed.matchedRule());
+                metrics.incrementCounter("dns.query.filter.allow");
+            }
+        }
+
+        String cacheKey = current.normalizedQname() + "|" + current.qtype().name();
+        DnsResponse cached = cache == null ? null : cache.get(cacheKey);
+        if (cached != null) {
+            metrics.incrementCounter("dns.query.cache.hit");
+            return CompletableFuture.completedFuture(finish(exchange, current, cached, start));
+        }
+
+        return resolver.apply(current)
+                .thenApply(response -> {
+                    if (cache != null) {
+                        cache.put(cacheKey, response, minTtlSeconds(response));
+                    }
+                    return finish(exchange, current, response, start);
+                })
+                .exceptionally(ex -> finish(exchange, current,
+                        DnsResponse.error(current.id(), DnsErrorCode.UPSTREAM_FAILURE), start));
+    }
+
+    private DnsResponse buildFilterResponse(DnsRequest request, FilterResult.Blocked blocked) {
+        FilterAction action = blocked.action();
+        String qname = request.normalizedQname();
+        return switch (action.type()) {
+            case BLOCK_NXDOMAIN -> ResponseFactory.nxdomain(request.id());
+            case REWRITE_A -> request.qtype() == RecordType.A
+                    ? ResponseFactory.noerror(request.id(),
+                    ResponseFactory.a(qname, action.ttl(), action.value()))
+                    : ResponseFactory.noerror(request.id());
+            case REWRITE_AAAA -> request.qtype() == RecordType.AAAA
+                    ? ResponseFactory.noerror(request.id(),
+                    ResponseFactory.aaaa(qname, action.ttl(), action.value()))
+                    : ResponseFactory.noerror(request.id());
+            case CUSTOM_CNAME -> ResponseFactory.noerror(request.id(),
+                    ResponseFactory.cname(qname, action.ttl(), action.value()));
+            case PASS -> DnsResponse.blocked(request.id());
+        };
+    }
+
+    private long minTtlSeconds(DnsResponse response) {
+        long min = -1;
+        for (var record : response.answers()) {
+            if (min < 0 || record.ttl() < min) {
+                min = record.ttl();
+            }
+        }
+        return min;
+    }
+
+    private RequestOutcome applyRequestFilters(DnsRequest request) {
+        DnsRequest current = request;
+        for (DnsRequestFilter filter : requestFilters) {
+            RequestFilterDecision decision = filter.filter(current);
+            if (decision instanceof RequestFilterDecision.Drop) {
+                return new RequestOutcome(current, null, true);
+            }
+            if (decision instanceof RequestFilterDecision.Respond respond) {
+                return new RequestOutcome(current, respond.response(), false);
+            }
+            if (decision instanceof RequestFilterDecision.Continue continueDecision) {
+                current = continueDecision.request();
+            }
+        }
+        return new RequestOutcome(current, null, false);
+    }
+
+    private record RequestOutcome(DnsRequest request, DnsResponse shortCircuit, boolean dropped) {
+    }
+
+    private DnsResponse finish(DnsExchange exchange, DnsRequest request,
+                               DnsResponse response, long startMs) {
+        long elapsed = System.currentTimeMillis() - startMs;
+        metrics.recordLatency("dns.query.latency", elapsed);
+        DnsResponse enriched = new DnsResponse(
+                response.requestId(), response.rcode(), response.answers(),
+                response.fromCache(), response.upstreamAddress(), elapsed);
+        for (DnsResponseFilter filter : responseFilters) {
+            ResponseFilterDecision decision = filter.filter(request, enriched);
+            if (decision instanceof ResponseFilterDecision.Drop) {
+                metrics.incrementCounter("dns.response.dropped");
+                exchange.drop();
+                return null;
+            }
+            if (decision instanceof ResponseFilterDecision.Continue continueDecision) {
+                enriched = continueDecision.response();
+            }
+        }
+        exchange.setResponse(enriched);
+        if (queryLogWriter != null) {
+            Object rule = exchange.attribute(ATTR_MATCHED_RULE);
+            Object blockedFlag = exchange.attribute(ATTR_BLOCKED);
+            queryLogWriter.append(new QueryLogEntry(
+                    startMs, request.clientAddress(), request.qname(), request.qtype().name(),
+                    enriched.rcode().name(),
+                    blockedFlag instanceof Boolean b ? b : enriched.rcode() == DnsErrorCode.FILTERED,
+                    enriched.fromCache(), enriched.upstreamAddress(), elapsed,
+                    rule == null ? "" : String.valueOf(rule)));
+        }
+        return enriched;
+    }
+}

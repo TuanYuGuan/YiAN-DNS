@@ -1,0 +1,653 @@
+package com.example.dns.proxy;
+
+import com.example.dns.api.DnsRequest;
+
+import com.example.dns.cache.CachingDnsCacheProvider;
+import com.example.dns.cache.DnsCache;
+import com.example.dns.config.ConfigValidationException;
+import com.example.dns.config.DnsConfig;
+import com.example.dns.config.DnsConfigManager;
+import com.example.dns.core.codec.DnsjavaCodec;
+import com.example.dns.filter.FilterDecision;
+import com.example.dns.filter.FilterEngine;
+import com.example.dns.filter.FilterResult;
+import com.example.dns.filter.UserAwareFilterEngine;
+import com.example.dns.filter.client.ClientProfile;
+import com.example.dns.filter.client.ClientProfileRegistry;
+import com.example.dns.filter.parse.RuleParser;
+import com.example.dns.filter.rule.FilterRule;
+import com.example.dns.filter.rule.FilterRuleGroup;
+import com.example.dns.filter.rule.RuleGroupType;
+import com.example.dns.logging.QueryLogConfig;
+import com.example.dns.logging.QueryLogService;
+import com.example.dns.metrics.InMemoryMetricsRegistry;
+import com.example.dns.metrics.MetricsRegistry;
+import com.example.dns.plugin.DnsPlugin;
+import com.example.dns.plugin.DnsRequestFilter;
+import com.example.dns.plugin.DnsResponseFilter;
+import com.example.dns.plugin.PluginContext;
+import com.example.dns.plugin.PluginLoader;
+import com.example.dns.upstream.LoadBalanceStrategy;
+import com.example.dns.upstream.UpstreamConfig;
+import com.example.dns.upstream.UpstreamEndpoint;
+import com.example.dns.upstream.UpstreamForwarder;
+import com.example.dns.upstream.UpstreamProtocol;
+import com.example.dns.web.RuleService;
+import com.example.dns.web.WebAdminServer;
+
+import java.io.IOException;
+
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * DNS 服务正式启动入口：配置加载 → 指标 → 查询日志 → 插件 → 过滤引擎 → 缓存 →
+ * 上游转发 → 动态规则 → UDP/TCP 监听 → Web 管理，支持优雅关闭与失败回滚。
+ * 管理面（Web）与数据面（DNS）端口分离，管理面故障不影响查询路径。
+ */
+public final class DnsGatewayApplication implements AutoCloseable {
+
+    public static final int EXIT_OK = 0;
+    public static final int EXIT_STARTUP_FAILURE = 1;
+    public static final int EXIT_CONFIG_ERROR = 2;
+    public static final int EXIT_PORT_IN_USE = 3;
+
+    private static final String[] DEFAULT_CONFIG_FILES = {"config.yaml", "config.yml", "config.json"};
+
+    private final List<Path> configFiles;
+    private final Path ruleFilePath;
+    private final long gracePeriodMs;
+    private final AtomicBoolean started = new AtomicBoolean();
+    private final AtomicBoolean closed = new AtomicBoolean();
+
+    private DnsConfigManager configManager;
+    private MetricsRegistry metrics;
+    private QueryLogService queryLog;
+    private List<DnsPlugin> plugins = List.of();
+    private DelegatingFilterEngine filterEngine;
+    private UpstreamForwarder forwarder;
+    private RuleService ruleService;
+    private UdpDnsProxyServer udpServer;
+    private TcpDnsProxyServer tcpServer;
+    private WebAdminServer webAdmin;
+
+    private DnsGatewayApplication(Builder builder) {
+        this.configFiles = List.copyOf(builder.configFiles);
+        this.ruleFilePath = builder.ruleFilePath == null
+                ? Path.of("data", "filters", "user-rules.tsv") : builder.ruleFilePath;
+        this.gracePeriodMs = builder.gracePeriodMs;
+    }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    /**
+     * 完整启动时序：
+     * 1 配置加载校验 → 2 指标 → 3 查询日志 → 4 插件装载与启动 →
+     * 5 动态规则服务 → 6 过滤引擎（静态名单+动态规则） → 7 缓存 →
+     * 8 上游转发器 → 9 查询流水线 → 10 UDP/TCP 监听 → 11 Web 管理。
+     * 任一环节失败：已启动组件按逆序回滚关闭后抛出。
+     */
+    public synchronized void start() throws ConfigValidationException, GatewayStartupException {
+        if (started.get()) {
+            throw new IllegalStateException("DNS 服务已启动");
+        }
+        try {
+            // 1. 配置加载：分层合并 + 强校验，失败抛出（调用方决定退出策略）
+            configManager = DnsConfigManager.fromFiles(configFiles.toArray(Path[]::new));
+            DnsConfig config = configManager.load();
+
+            // 2. 指标采集
+            metrics = new InMemoryMetricsRegistry();
+
+            // 3. 查询日志：文件存储不可用时降级为内存模式，不阻断启动
+            initQueryLog(config.logging());
+
+            // 4. 插件扩展点：classpath + plugins/ 目录 ServiceLoader 装载；
+            //    单个插件启动失败仅告警跳过，不阻断整体
+            plugins = loadPlugins(config);
+
+            // 5. 动态规则服务（Web 管理端写入，TSV 持久化）
+            ruleService = new RuleService(ruleFilePath);
+
+            // 6. 过滤引擎：全局名单 + 按客户端名单 + 动态规则；
+            //    委托包装以便规则变更时原子替换引擎实例
+            filterEngine = new DelegatingFilterEngine(buildFilterEngine(config, ruleService));
+            ruleService.onChange(() -> filterEngine.swap(buildFilterEngine(configManager.current(), ruleService)));
+
+            // 7. 缓存（enabled=false 时为 null，流水线自动跳过）
+            DnsCache cache = initCache(config.cache());
+
+            // 8. 上游转发器：上游全部不可达不影响启动，运行期由 failover/熔断兜底
+            forwarder = buildForwarder(config.upstreams());
+
+            // 9. 查询流水线 + 编解码 + 消息处理器
+            DnsServerHandler handler = new DnsServerHandler(new DnsjavaCodec(),
+                    new DnsHandlerPipeline(filterEngine, cache, forwarder,
+                            PluginLoader.ofType(plugins, DnsRequestFilter.class),
+                            PluginLoader.ofType(plugins, DnsResponseFilter.class),
+                            queryLog, metrics));
+
+            // 10. UDP/TCP 监听：端口占用快速失败并给出指引
+            DnsConfig.ServerConfig server = config.server();
+            udpServer = new UdpDnsProxyServer(
+                    new InetSocketAddress(server.bindAddress(), server.udpPort()), handler);
+            try {
+                udpServer.start();
+            } catch (IOException e) {
+                throw new PortInUseException("UDP", server.udpPort(), e);
+            }
+            if (server.tcpPort() > 0) {
+                tcpServer = new TcpDnsProxyServer(
+                        new InetSocketAddress(server.bindAddress(), server.tcpPort()), handler);
+                try {
+                    tcpServer.start();
+                } catch (IOException e) {
+                    throw new PortInUseException("TCP", server.tcpPort(), e);
+                }
+            }
+
+            // 11. Web 管理面：独立端口独立线程池，enabled=false 时不启动
+            initWebAdmin(config.web());
+
+            started.set(true);
+            printBanner(config);
+        } catch (ConfigValidationException | RuntimeException e) {
+            close();
+            throw e;
+        } catch (IOException e) {
+            close();
+            throw new GatewayStartupException("启动失败（配置读取错误）: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 优雅关闭（幂等，逆序于启动）：
+     * 停 Web 管理面 → 停 UDP/TCP（不再接受新查询）→ 等待在途查询 →
+     * 停插件 → 关上游转发器 → 排空查询日志落盘。
+     */
+    @Override
+    public synchronized void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        if (webAdmin != null) {
+            try {
+                webAdmin.stop();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 Web 管理端失败: " + e.getMessage());
+            }
+        }
+        if (udpServer != null) {
+            try {
+                udpServer.stop();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 UDP 监听失败: " + e.getMessage());
+            }
+        }
+        if (tcpServer != null) {
+            try {
+                tcpServer.stop();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 TCP 监听失败: " + e.getMessage());
+            }
+        }
+        if (gracePeriodMs > 0 && started.get()) {
+            try {
+                Thread.sleep(gracePeriodMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        try {
+            PluginLoader.stopAll(plugins);
+        } catch (RuntimeException e) {
+            System.err.println("[WARN] 停止插件失败: " + e.getMessage());
+        }
+        if (forwarder != null) {
+            try {
+                forwarder.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭上游转发器失败: " + e.getMessage());
+            }
+        }
+        if (queryLog != null) {
+            try {
+                queryLog.close();
+            } catch (Exception e) {
+                System.err.println("[WARN] 关闭查询日志失败: " + e.getMessage());
+            }
+        }
+        if (started.get()) {
+            System.out.println("DNS 服务已优雅关闭");
+        }
+    }
+
+    public DnsConfigManager configManager() {
+        return configManager;
+    }
+
+    public MetricsRegistry metrics() {
+        return metrics;
+    }
+
+    public QueryLogService queryLog() {
+        return queryLog;
+    }
+
+    public List<DnsPlugin> plugins() {
+        return plugins;
+    }
+
+    public RuleService ruleService() {
+        return ruleService;
+    }
+
+    public UdpDnsProxyServer udpServer() {
+        return udpServer;
+    }
+
+    public TcpDnsProxyServer tcpServer() {
+        return tcpServer;
+    }
+
+    public WebAdminServer webAdmin() {
+        return webAdmin;
+    }
+
+    public boolean isStarted() {
+        return started.get() && !closed.get();
+    }
+
+    private void initQueryLog(DnsConfig.LoggingConfig logging) {
+        if (!logging.queryLogEnabled()) {
+            return;
+        }
+        try {
+            queryLog = QueryLogService.create(new QueryLogConfig(true, logging.queryLogPath(),
+                    logging.retentionDays(), logging.maxEntries(), logging.bufferSize(),
+                    logging.storageType()));
+        } catch (IOException e) {
+            System.err.println("[WARN] 查询日志文件存储不可用，降级为内存模式: " + e.getMessage());
+            queryLog = QueryLogService.inMemory(logging.maxEntries());
+        }
+    }
+
+    private List<DnsPlugin> loadPlugins(DnsConfig config) {
+        List<DnsPlugin> loaded;
+        try {
+            loaded = PluginLoader.loadAll();
+        } catch (IOException e) {
+            System.err.println("[WARN] 插件目录加载失败，跳过插件: " + e.getMessage());
+            return List.of();
+        }
+        Map<String, String> pluginConfig = flattenPluginConfig(config.plugins());
+        List<DnsPlugin> started = new ArrayList<>();
+        for (DnsPlugin plugin : loaded) {
+            try {
+                plugin.start(new SimplePluginContext(pluginConfig));
+                started.add(plugin);
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 插件启动失败已跳过: " + plugin.getName()
+                        + " - " + e.getMessage());
+            }
+        }
+        return List.copyOf(started);
+    }
+
+    private DnsCache initCache(DnsConfig.CacheConfig cacheConfig) {
+        if (!cacheConfig.enabled()) {
+            return null;
+        }
+        return CachingDnsCacheProvider.caffeine(cacheConfig.maxEntries(),
+                cacheConfig.defaultTtlSeconds(), cacheConfig.negativeTtlSeconds()).engine();
+    }
+
+    private UpstreamForwarder buildForwarder(List<DnsConfig.UpstreamEntry> upstreams) {
+        List<UpstreamEndpoint> endpoints = new ArrayList<>();
+        for (DnsConfig.UpstreamEntry entry : upstreams) {
+            try {
+                endpoints.add(toEndpoint(entry));
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 上游条目无效已跳过: " + entry.address()
+                        + " - " + e.getMessage());
+            }
+        }
+        if (endpoints.isEmpty()) {
+            throw new GatewayStartupException("无可用上游服务器（upstreams 全部无效）");
+        }
+        endpoints.sort(Comparator.comparingInt(UpstreamEndpoint::priority));
+        UpstreamConfig upstreamConfig = UpstreamConfig.builder()
+                .endpoints(endpoints)
+                .strategy(LoadBalanceStrategy.ROUND_ROBIN)
+                .build();
+        return new UpstreamForwarder(upstreamConfig);
+    }
+
+    private void initWebAdmin(DnsConfig.WebConfig webConfig) {
+        if (!webConfig.enabled()) {
+            return;
+        }
+        webAdmin = WebAdminServer.builder(
+                        new InetSocketAddress(webConfig.bindAddress(), webConfig.port()))
+                .configManager(configManager)
+                .metrics(metrics)
+                .queryLog(queryLog)
+                .plugins(plugins)
+                .ruleService(ruleService)
+                .build();
+        try {
+            webAdmin.start();
+        } catch (IOException e) {
+            throw new PortInUseException("Web", webConfig.port(), e);
+        }
+    }
+
+    static UpstreamEndpoint toEndpoint(DnsConfig.UpstreamEntry entry) {
+        UpstreamProtocol protocol = UpstreamProtocol.valueOf(
+                entry.protocol().trim().toUpperCase(Locale.ROOT));
+        int defaultPort = switch (protocol) {
+            case UDP, TCP -> 53;
+            case DOT -> 853;
+            case DOH -> 443;
+        };
+        String host = entry.address();
+        int port = defaultPort;
+        int lastColon = host.lastIndexOf(':');
+        if (lastColon > 0 && host.indexOf(':') == lastColon) {
+            String suffix = host.substring(lastColon + 1);
+            if (!suffix.isEmpty() && suffix.chars().allMatch(Character::isDigit)) {
+                port = Integer.parseInt(suffix);
+                host = host.substring(0, lastColon);
+            }
+        }
+        // weight 越大越优先：降序排序后按序号生成 priority（越小越优先）
+        return new UpstreamEndpoint(host, port, protocol, 0,
+                Math.max(0, 100 - entry.weight()), null, null);
+    }
+
+    private FilterEngine buildFilterEngine(DnsConfig config, RuleService dynamicRules) {
+        UserAwareFilterEngine.Builder builder = UserAwareFilterEngine.builder();
+        DnsConfig.FilterConfig filter = config.filter();
+        addGlobalGroups(builder, filter);
+        addClientGroups(builder, filter.clients());
+        addDynamicGroups(builder, dynamicRules);
+        return builder.build();
+    }
+
+    private void addGlobalGroups(UserAwareFilterEngine.Builder builder, DnsConfig.FilterConfig filter) {
+        FilterRuleGroup blocklist = FilterRuleGroup.builder("global-blocklist")
+                .type(RuleGroupType.BLOCKLIST)
+                .addRules(loadRules(filter.blocklistPaths(), "全局黑名单"))
+                .build();
+        if (blocklist.ruleCount() > 0) {
+            builder.addGroup(blocklist);
+        }
+        FilterRuleGroup allowlist = FilterRuleGroup.builder("global-allowlist")
+                .type(RuleGroupType.ALLOWLIST)
+                .addRules(loadRules(filter.allowlistPaths(), "全局白名单"))
+                .build();
+        if (allowlist.ruleCount() > 0) {
+            builder.addGroup(allowlist);
+        }
+        FilterRuleGroup rewrites = FilterRuleGroup.builder("global-rewrites")
+                .type(RuleGroupType.REWRITE)
+                .addRules(loadRules(filter.rewritePaths(), "全局重写"))
+                .build();
+        if (rewrites.ruleCount() > 0) {
+            builder.addGroup(rewrites);
+        }
+    }
+
+    private void addClientGroups(UserAwareFilterEngine.Builder builder,
+                                 List<DnsConfig.ClientRules> clients) {
+        for (DnsConfig.ClientRules clientRules : clients) {
+            List<FilterRuleGroup> groups = new ArrayList<>();
+            FilterRuleGroup block = FilterRuleGroup.builder("client-blocklist")
+                    .type(RuleGroupType.BLOCKLIST)
+                    .addRules(loadRules(clientRules.blocklistPaths(), "客户端黑名单"))
+                    .build();
+            if (block.ruleCount() > 0) {
+                groups.add(block);
+            }
+            FilterRuleGroup allow = FilterRuleGroup.builder("client-allowlist")
+                    .type(RuleGroupType.ALLOWLIST)
+                    .addRules(loadRules(clientRules.allowlistPaths(), "客户端白名单"))
+                    .build();
+            if (allow.ruleCount() > 0) {
+                groups.add(allow);
+            }
+            if (!groups.isEmpty()) {
+                ClientProfile profile = ClientProfile.of("client-" + clientRules.client(), groups);
+                builder.addClientProfile(clientRules.client(), profile, 10);
+            }
+        }
+    }
+
+    private void addDynamicGroups(UserAwareFilterEngine.Builder builder, RuleService dynamicRules) {
+        FilterRuleGroup block = FilterRuleGroup.builder("dynamic-blocklist")
+                .type(RuleGroupType.BLOCKLIST)
+                .addRules(dynamicRules.blockRules())
+                .build();
+        if (block.ruleCount() > 0) {
+            builder.addGroup(block);
+        }
+        FilterRuleGroup allow = FilterRuleGroup.builder("dynamic-allowlist")
+                .type(RuleGroupType.ALLOWLIST)
+                .addRules(dynamicRules.allowRules())
+                .build();
+        if (allow.ruleCount() > 0) {
+            builder.addGroup(allow);
+        }
+    }
+
+    static List<FilterRule> loadRules(List<String> paths, String label) {
+        List<FilterRule> rules = new ArrayList<>();
+        for (String path : paths) {
+            Path file = Path.of(path);
+            if (!Files.exists(file)) {
+                System.err.println("[WARN] " + label + "规则文件不存在已跳过: " + path);
+                continue;
+            }
+            try {
+                String content = Files.readString(file, StandardCharsets.UTF_8);
+                rules.addAll(RuleParser.parseList(content, path));
+            } catch (IOException e) {
+                System.err.println("[WARN] " + label + "规则文件读取失败已跳过: " + path
+                        + " - " + e.getMessage());
+            }
+        }
+        return rules;
+    }
+
+    static Map<String, String> flattenPluginConfig(Map<String, Object> plugins) {
+        Map<String, String> flattened = new LinkedHashMap<>();
+        plugins.forEach((name, value) -> flattenInto(name, value, flattened));
+        return flattened;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void flattenInto(String prefix, Object value, Map<String, String> out) {
+        if (value instanceof Map<?, ?> map) {
+            map.forEach((k, v) -> flattenInto(prefix + "." + k, v, out));
+        } else if (value != null) {
+            out.put(prefix, String.valueOf(value));
+        }
+    }
+
+    private void printBanner(DnsConfig config) {
+            System.out.println("DNS 服务启动完成 (v" + buildVersion() + ")");
+        System.out.println("  DNS UDP  : " + udpServer.localAddress());
+        System.out.println("  DNS TCP  : " + (tcpServer == null ? "已禁用" : tcpServer.localAddress().toString()));
+        System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用"
+                : config.web().bindAddress() + ":" + webAdmin.port()));
+        System.out.println("  上游数量 : " + config.upstreams().size()
+                + "，插件数量: " + plugins.size()
+                + "，缓存: " + (config.cache().enabled()
+                ? "启用(" + config.cache().maxEntries() + " 条)" : "禁用"));
+        System.out.println("  查询日志 : " + (queryLog == null ? "禁用" : config.logging().storageType()
+                + " @" + config.logging().queryLogPath()));
+    }
+
+    /** 解析 main 参数：优先 args[0] 指定的配置文件，否则依次探测默认文件，全部缺失时使用内置默认配置。 */
+    static List<Path> resolveConfigFiles(String[] args) {
+        if (args != null && args.length > 0 && args[0] != null && !args[0].isBlank()) {
+            return List.of(Path.of(args[0]));
+        }
+        List<Path> found = new ArrayList<>();
+        for (String name : DEFAULT_CONFIG_FILES) {
+            Path candidate = Path.of(name);
+            if (Files.exists(candidate)) {
+                found.add(candidate);
+            }
+        }
+        return List.copyOf(found);
+    }
+
+    static String buildVersion() {
+        String version = DnsGatewayApplication.class.getPackage().getImplementationVersion();
+        return version == null ? "development" : version;
+    }
+
+    public static void main(String[] args) {
+        DnsGatewayApplication app = builder()
+                .configFiles(resolveConfigFiles(args))
+                .gracePeriodMs(500)
+                .build();
+        Runtime.getRuntime().addShutdownHook(new Thread(app::close, "dns-gateway-shutdown"));
+        try {
+            app.start();
+        } catch (ConfigValidationException e) {
+            System.err.println("配置校验失败，服务未启动：");
+            e.errors().forEach(err -> System.err.println("  - " + err.path() + ": " + err.message()));
+            System.exit(EXIT_CONFIG_ERROR);
+        } catch (PortInUseException e) {
+            System.err.println("端口被占用，服务未启动：" + e.getMessage());
+            System.err.println("请停止占用该端口的进程（如其他 DNS 服务）或修改配置中的端口后重试。");
+            System.exit(EXIT_PORT_IN_USE);
+        } catch (GatewayStartupException e) {
+            System.err.println("启动失败：" + e.getMessage());
+            if (e.getCause() != null) {
+                e.getCause().printStackTrace();
+            }
+            System.exit(EXIT_STARTUP_FAILURE);
+        } catch (Exception e) {
+            System.err.println("启动失败（未预期异常）：" + e.getMessage());
+            e.printStackTrace();
+            System.exit(EXIT_STARTUP_FAILURE);
+        }
+        // 主线程让位：查询在 UDP/TCP 接受线程与虚拟线程上执行，
+        // SIGINT/Ctrl+C 触发 shutdown hook → close() 优雅关闭后进程退出。
+        try {
+            Thread.currentThread().join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public static final class Builder {
+
+        private List<Path> configFiles = List.of();
+        private Path ruleFilePath;
+        private long gracePeriodMs = 500;
+
+        public Builder configFiles(List<Path> configFiles) {
+            this.configFiles = configFiles == null ? List.of() : configFiles;
+            return this;
+        }
+
+        public Builder ruleFilePath(Path ruleFilePath) {
+            this.ruleFilePath = ruleFilePath;
+            return this;
+        }
+
+        public Builder gracePeriodMs(long gracePeriodMs) {
+            this.gracePeriodMs = Math.max(0, gracePeriodMs);
+            return this;
+        }
+
+        public DnsGatewayApplication build() {
+            return new DnsGatewayApplication(this);
+        }
+    }
+
+    /** 启动失败基类：包装底层 IO/绑定异常，main 据此选择退出码。 */
+    public static class GatewayStartupException extends RuntimeException {
+
+        public GatewayStartupException(String message) {
+            super(message);
+        }
+
+        public GatewayStartupException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** 端口占用：UDP/TCP/Web 绑定失败时抛出，退出码 EXIT_PORT_IN_USE。 */
+    public static final class PortInUseException extends GatewayStartupException {
+
+        public PortInUseException(String transport, int port, Throwable cause) {
+            super(transport + " 端口 " + port + " 绑定失败（可能已被占用）: " + cause.getMessage(), cause);
+
+        }
+    }
+
+    /** 插件上下文：提供 flatten 后的插件配置与标准输出日志。 */
+    static final class SimplePluginContext implements PluginContext {
+
+        private final Map<String, String> config;
+
+        SimplePluginContext(Map<String, String> config) {
+            this.config = Map.copyOf(config);
+        }
+
+        @Override
+        public Map<String, String> pluginConfig() {
+            return config;
+        }
+
+        @Override
+        public void log(String message) {
+            System.out.println("[plugin] " + message);
+        }
+    }
+
+    /** 过滤引擎委托：规则变更时原子替换内部引擎，流水线持有本包装器引用不变。 */
+    static final class DelegatingFilterEngine implements FilterEngine {
+
+        private volatile FilterEngine delegate;
+
+        DelegatingFilterEngine(FilterEngine delegate) {
+            this.delegate = delegate;
+        }
+
+        void swap(FilterEngine next) {
+            this.delegate = next;
+        }
+
+        @Override
+        public FilterDecision evaluate(String normalizedQname) {
+            return delegate.evaluate(normalizedQname);
+        }
+
+        @Override
+        public FilterResult evaluate(DnsRequest request) {
+            return delegate.evaluate(request);
+        }
+
+        @Override
+        public void reload() {
+            delegate.reload();
+        }
+    }
+}

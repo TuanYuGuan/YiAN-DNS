@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.example.dns</groupId>
+        <artifactId>dns-parent</artifactId>
+        <version>YiAn1.0.0-RC1</version>
+    </parent>
+    <artifactId>dns-server-api</artifactId>
+    <name>DNS Server API</name>
+    <description>对外稳定契约：请求/响应模型、错误码、事件类型</description>
+</project>

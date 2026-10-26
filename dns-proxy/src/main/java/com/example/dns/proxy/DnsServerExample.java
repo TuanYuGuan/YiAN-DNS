@@ -1,0 +1,92 @@
+package com.example.dns.proxy;
+
+import com.example.dns.api.DnsRequest;
+import com.example.dns.api.DnsResponse;
+import com.example.dns.cache.SimpleTtlCache;
+import com.example.dns.config.ConfigValidationException;
+import com.example.dns.config.DnsConfigManager;
+import com.example.dns.core.codec.DnsjavaCodec;
+import com.example.dns.core.response.ResponseFactory;
+import com.example.dns.logging.QueryLogConfig;
+import com.example.dns.logging.QueryLogService;
+import com.example.dns.metrics.InMemoryMetricsRegistry;
+import com.example.dns.metrics.MetricsRegistry;
+import com.example.dns.web.WebAdminServer;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+
+/**
+ * 最小可运行示例：UDP + TCP 监听，演示响应构造与完整链路。
+ * 运行：java -cp <classpath> com.example.dns.proxy.DnsServerExample [udpPort]
+ * 规则：refused.* → REFUSED；nx.* → NXDOMAIN；
+ *       cname.demo → CNAME；aaa.* → AAAA；其余 → NOERROR + A 1.2.3.4。
+ * 同时在管理端口（默认 8080，与 DNS 监听端口分离）启动 Web 管理 REST API。
+ */
+public final class DnsServerExample {
+
+    private DnsServerExample() {
+    }
+
+    public static void main(String[] args) throws IOException, ConfigValidationException {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 5353;
+
+        MetricsRegistry metrics = new InMemoryMetricsRegistry();
+        DnsjavaCodec codec = new DnsjavaCodec();
+        QueryLogService queryLog = QueryLogService.create(QueryLogConfig.defaults());
+        DnsConfigManager configManager = DnsConfigManager.fromFiles();
+        configManager.load();
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(
+                null,
+                new SimpleTtlCache(10_000, 60),
+                DnsServerExample::resolve,
+                List.of(),
+                List.of(),
+                queryLog,
+                metrics);
+
+        DnsServerHandler handler = new DnsServerHandler(codec, pipeline);
+        InetSocketAddress bind = new InetSocketAddress("127.0.0.1", port);
+        UdpDnsProxyServer udp = new UdpDnsProxyServer(bind, handler);
+        TcpDnsProxyServer tcp = new TcpDnsProxyServer(bind, handler);
+        udp.start();
+        tcp.start();
+        System.out.println("DNS server started on " + udp.localAddress().getPort()
+                + " (udp+tcp), e.g. dig @127.0.0.1 -p " + udp.localAddress().getPort() + " example.com");
+
+        WebAdminServer webAdmin = WebAdminServer.builder(new InetSocketAddress("127.0.0.1", 8080))
+                .configManager(configManager)
+                .metrics(metrics)
+                .queryLog(queryLog)
+                .build();
+        webAdmin.start();
+        System.out.println("Web admin started on 127.0.0.1:" + webAdmin.port()
+                + " (management plane, separate from DNS port " + udp.localAddress().getPort() + ")");
+    }
+
+    private static CompletionStage<DnsResponse> resolve(DnsRequest request) {
+        String qname = request.normalizedQname().toLowerCase(Locale.ROOT);
+        String id = request.id();
+        if (qname.startsWith("refused.")) {
+            return CompletableFuture.completedFuture(ResponseFactory.refused(id));
+        }
+        if (qname.startsWith("nx.")) {
+            return CompletableFuture.completedFuture(ResponseFactory.nxdomain(id));
+        }
+        if (qname.equals("cname.demo")) {
+            return CompletableFuture.completedFuture(ResponseFactory.noerror(id,
+                    ResponseFactory.cname(qname, 300, "target.example.com"),
+                    ResponseFactory.a("target.example.com", 300, "1.2.3.4")));
+        }
+        if (qname.startsWith("aaa.")) {
+            return CompletableFuture.completedFuture(ResponseFactory.noerror(id,
+                    ResponseFactory.aaaa(qname, 300, "2001:db8::1")));
+        }
+        return CompletableFuture.completedFuture(ResponseFactory.noerror(id,
+                ResponseFactory.a(qname, 300, "1.2.3.4")));
+    }
+}

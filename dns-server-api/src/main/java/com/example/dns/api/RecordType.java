@@ -1,0 +1,34 @@
+package com.example.dns.api;
+
+public enum RecordType {
+    A(1),
+    NS(2),
+    CNAME(5),
+    SOA(6),
+    PTR(12),
+    MX(15),
+    TXT(16),
+    AAAA(28),
+    SRV(33),
+    HTTPS(65),
+    ANY(255);
+
+    private final int code;
+
+    RecordType(int code) {
+        this.code = code;
+    }
+
+    public int code() {
+        return code;
+    }
+
+    public static RecordType fromCode(int code) {
+        for (RecordType type : values()) {
+            if (type.code == code) {
+                return type;
+            }
+        }
+        throw new IllegalArgumentException("未知记录类型编码: " + code);
+    }
+}

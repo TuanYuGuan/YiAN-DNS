@@ -1,0 +1,273 @@
+package com.example.dns.logging;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.LockSupport;
+
+/**
+ * 查询日志核心服务：内存统计 + 内存环形缓冲 + 异步落盘三合一。
+ * <p>
+ * 数据流：append（DNS 处理线程，O(1) 无锁统计）→ 有界队列（背压计数）→ 单写线程批量 drain → QueryLogStore。
+ * 统计：24 个小时桶环形滚动，statistics(topN) 聚合窗口内有效桶，不回读磁盘。
+ * 内存缓冲：固定容量环形数组保留最近 maxEntries 条，供 recentEntries 检索。
+ */
+public final class QueryLogService implements QueryLogWriter {
+
+    private static final long HOUR_MS = 3_600_000L;
+    private static final int BUCKET_COUNT = 24;
+
+    private final QueryLogConfig config;
+    private final QueryLogStore store;
+    private final QueryLogEntry[] ring;
+    private final AtomicInteger ringCursor = new AtomicInteger();
+    private final AtomicLong ringSize = new AtomicLong();
+    private final LongAdder allTimeTotal = new LongAdder();
+    private final LongAdder allTimeBlocked = new LongAdder();
+    private final AtomicLong droppedByBuffer = new AtomicLong();
+    private final BlockingQueue<QueryLogEntry> queue;
+    private final AtomicBoolean running = new AtomicBoolean(true);
+    private final Thread worker;
+    private final HourBucket[] buckets = new HourBucket[BUCKET_COUNT];
+
+    private QueryLogService(QueryLogConfig config, QueryLogStore store) {
+        this.config = config;
+        this.store = store;
+        this.ring = new QueryLogEntry[config.maxEntries()];
+        this.queue = new LinkedBlockingQueue<>(config.bufferSize());
+        for (int i = 0; i < BUCKET_COUNT; i++) {
+            buckets[i] = new HourBucket();
+        }
+        this.worker = Thread.ofVirtual().name("querylog-writer").start(this::drainLoop);
+    }
+
+    public static QueryLogService create(QueryLogConfig config) throws IOException {
+        QueryLogStore store = QueryLogStores.create(config);
+        return new QueryLogService(config, store);
+    }
+
+    public static QueryLogService inMemory(int maxEntries) {
+        return new QueryLogService(QueryLogConfig.memoryOnly(maxEntries), null);
+    }
+
+    public QueryLogConfig config() {
+        return config;
+    }
+
+    @Override
+    public void append(QueryLogEntry entry) {
+        if (!config.enabled() || !running.get() || entry == null) {
+            return;
+        }
+        record(entry);
+        if (!queue.offer(entry)) {
+            droppedByBuffer.incrementAndGet();
+        }
+    }
+
+    private void record(QueryLogEntry entry) {
+        allTimeTotal.increment();
+        if (entry.blocked()) {
+            allTimeBlocked.increment();
+        }
+        int cursor = ringCursor.getAndIncrement() % ring.length;
+        ring[cursor] = entry;
+        ringSize.incrementAndGet();
+
+        long hour = Math.floorDiv(entry.timestampEpochMs(), HOUR_MS);
+        int idx = (int) Math.floorMod(hour, BUCKET_COUNT);
+        HourBucket bucket = buckets[idx];
+        if (bucket.hour != hour) {
+            synchronized (bucket) {
+                if (bucket.hour != hour) {
+                    bucket.reset(hour);
+                }
+            }
+        }
+        bucket.record(entry);
+    }
+
+    public QueryLogStats statistics(int topN) {
+        long now = System.currentTimeMillis();
+        long currentHour = Math.floorDiv(now, HOUR_MS);
+        long oldestHour = currentHour - BUCKET_COUNT + 1;
+        long total = 0;
+        long blocked = 0;
+        long cached = 0;
+        long nx = 0;
+        Map<String, LongAdder> merged = new ConcurrentHashMap<>();
+        for (HourBucket bucket : buckets) {
+            long hour = bucket.hour;
+            if (hour < oldestHour || hour > currentHour) {
+                continue;
+            }
+            total += bucket.total.sum();
+            blocked += bucket.blocked.sum();
+            cached += bucket.cached.sum();
+            nx += bucket.nx.sum();
+            for (Map.Entry<String, LongAdder> e : bucket.domains.entrySet()) {
+                merged.computeIfAbsent(e.getKey(), k -> new LongAdder()).add(e.getValue().sum());
+            }
+        }
+        int limit = Math.max(0, topN);
+        List<QueryLogStats.TopDomain> top = merged.entrySet().stream()
+                .sorted(Map.Entry.<String, LongAdder>comparingByValue(Comparator.comparingLong(LongAdder::sum))
+                        .reversed().thenComparing(Map.Entry.comparingByKey()))
+                .limit(limit)
+                .map(e -> new QueryLogStats.TopDomain(e.getKey(), e.getValue().sum()))
+                .toList();
+        return new QueryLogStats(
+                oldestHour * HOUR_MS,
+                (currentHour + 1) * HOUR_MS,
+                total, blocked, cached, nx,
+                allTimeTotal.sum(), allTimeBlocked.sum(),
+                Math.min(ringSize.get(), ring.length),
+                droppedByBuffer.get(),
+                top);
+    }
+
+    public List<QueryLogEntry> recentEntries(int limit) {
+        int count = (int) Math.min(ringSize.get(), ring.length);
+        if (limit <= 0 || count == 0) {
+            return List.of();
+        }
+        List<QueryLogEntry> result = new ArrayList<>(Math.min(limit, count));
+        int cursor = ringCursor.get();
+        for (int i = 0; i < count && result.size() < limit; i++) {
+            int idx = Math.floorMod(cursor - 1 - i, ring.length);
+            QueryLogEntry entry = ring[idx];
+            if (entry != null) {
+                result.add(entry);
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    public long enqueuedCount() {
+        return queue.size();
+    }
+
+    @Override
+    public void flush() {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (!queue.isEmpty() && System.nanoTime() < deadline) {
+            LockSupport.parkNanos(1_000_000L);
+        }
+        if (store != null) {
+            try {
+                store.flush();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void close() {
+        running.set(false);
+        worker.interrupt();
+        try {
+            worker.join(3_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        drainRemaining();
+        if (store != null) {
+            try {
+                store.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void drainRemaining() {
+        QueryLogEntry entry;
+        while ((entry = queue.poll()) != null) {
+            writeOne(entry);
+        }
+    }
+
+    private void drainLoop() {
+        List<QueryLogEntry> batch = new ArrayList<>(64);
+        while (running.get() || !queue.isEmpty()) {
+            try {
+                QueryLogEntry first = queue.poll(200, TimeUnit.MILLISECONDS);
+                if (first == null) {
+                    if (store != null) {
+                        store.flush();
+                    }
+                    continue;
+                }
+                batch.add(first);
+                queue.drainTo(batch, 63);
+                if (store != null) {
+                    for (QueryLogEntry entry : batch) {
+                        writeOne(entry);
+                    }
+                    store.flush();
+                }
+                batch.clear();
+            } catch (InterruptedException e) {
+                if (!running.get()) {
+                    break;
+                }
+                Thread.currentThread().interrupt();
+                break;
+            } catch (IOException e) {
+                batch.clear();
+            }
+        }
+    }
+
+    private void writeOne(QueryLogEntry entry) {
+        if (store == null) {
+            return;
+        }
+        try {
+            store.append(entry);
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static final class HourBucket {
+        private volatile long hour = Long.MIN_VALUE;
+        private final LongAdder total = new LongAdder();
+        private final LongAdder blocked = new LongAdder();
+        private final LongAdder cached = new LongAdder();
+        private final LongAdder nx = new LongAdder();
+        private final Map<String, LongAdder> domains = new ConcurrentHashMap<>();
+
+        void reset(long hourEpoch) {
+            hour = Long.MIN_VALUE;
+            total.reset();
+            blocked.reset();
+            cached.reset();
+            nx.reset();
+            domains.clear();
+            hour = hourEpoch;
+        }
+
+        void record(QueryLogEntry entry) {
+            total.increment();
+            if (entry.blocked()) {
+                blocked.increment();
+            }
+            if (entry.fromCache()) {
+                cached.increment();
+            }
+            if ("NXDOMAIN".equals(entry.rcode())) {
+                nx.increment();
+            }
+            domains.computeIfAbsent(entry.qname(), k -> new LongAdder()).increment();
+        }
+    }
+}

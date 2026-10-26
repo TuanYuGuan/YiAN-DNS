@@ -1,0 +1,59 @@
+{
+  "server": {
+    "bindAddress": "0.0.0.0",
+    "udpPort": 53,
+    "tcpPort": 53,
+    "threads": 8
+  },
+  "upstreams": [
+    { "address": "223.5.5.5", "protocol": "UDP", "weight": 2 },
+    { "address": "119.29.29.29", "protocol": "UDP", "weight": 1 },
+    { "address": "1.1.1.1", "protocol": "DOT", "weight": 1 }
+  ],
+  "filter": {
+    "blocklists": [
+      "data/filters/ad-hosts.txt",
+      "data/filters/tracker-list.txt"
+    ],
+    "allowlists": [ "data/filters/allow.txt" ],
+    "rewrites": [ "data/filters/rewrites.txt" ],
+    "clients": [
+      {
+        "client": "192.168.2.0/24",
+        "blocklists": [ "data/filters/kid-block.txt" ],
+        "allowlists": [ "data/filters/kid-allow.txt" ]
+      }
+    ]
+  },
+  "cache": {
+    "enabled": true,
+    "maxEntries": 100000,
+    "defaultTtlSeconds": 300,
+    "negativeTtlSeconds": 60
+  },
+  "logging": {
+    "queryLogEnabled": true,
+    "queryLogPath": "data/querylog",
+    "retentionDays": 7,
+    "maxEntries": 100000,
+    "bufferSize": 8192,
+    "storageType": "JSONL",
+    "level": "INFO"
+  },
+  "web": {
+    "enabled": true,
+    "bindAddress": "127.0.0.1",
+    "port": 8080,
+    "adminUsername": "admin",
+    "adminPassword": "admin"
+  },
+  "plugins": {
+    "example-filter": {
+      "enableStats": true,
+      "topN": 20
+    },
+    "rate-limiter": {
+      "qps": 5000
+    }
+  }
+}

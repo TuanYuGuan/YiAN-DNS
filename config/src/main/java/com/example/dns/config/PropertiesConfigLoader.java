@@ -1,0 +1,51 @@
+package com.example.dns.config;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
+
+public final class PropertiesConfigLoader implements ConfigLoader {
+
+    private final Path propertiesFile;
+
+    public PropertiesConfigLoader(Path propertiesFile) {
+        this.propertiesFile = propertiesFile;
+    }
+
+    @Override
+    public DnsConfig load() throws IOException {
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(propertiesFile)) {
+            props.load(in);
+        }
+        var server = new DnsConfig.ServerConfig(
+                props.getProperty("server.bindAddress", "0.0.0.0"),
+                Integer.parseInt(props.getProperty("server.udpPort", "53")),
+                Integer.parseInt(props.getProperty("server.tcpPort", "53")));
+        List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
+        String upstreamsValue = props.getProperty("upstreams", "");
+        for (String item : upstreamsValue.split(",")) {
+            String trimmed = item.trim();
+            if (!trimmed.isEmpty()) {
+                upstreams.add(new DnsConfig.UpstreamEntry(trimmed, "UDP", 1));
+            }
+        }
+        var cache = new DnsConfig.CacheConfig(
+                Boolean.parseBoolean(props.getProperty("cache.enabled", "true")),
+                Integer.parseInt(props.getProperty("cache.maxEntries", "100000")),
+                Long.parseLong(props.getProperty("cache.defaultTtlSeconds", "300")));
+        var logging = new DnsConfig.LoggingConfig(
+                Boolean.parseBoolean(props.getProperty("queryLog.enabled", "true")),
+                props.getProperty("queryLog.path", "data/querylog"),
+                Integer.parseInt(props.getProperty("queryLog.retentionDays", "7")));
+        var web = new DnsConfig.WebConfig(
+                Boolean.parseBoolean(props.getProperty("web.enabled", "true")),
+                props.getProperty("web.bindAddress", "127.0.0.1"),
+                Integer.parseInt(props.getProperty("web.port", "8080")));
+        return new DnsConfig(server, upstreams, List.of(), List.of(), cache, logging, web);
+    }
+}

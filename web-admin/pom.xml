@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.example.dns</groupId>
+        <artifactId>dns-parent</artifactId>
+        <version>YiAn1.0.0-RC1</version>
+    </parent>
+    <artifactId>web-admin</artifactId>
+    <name>DNS Web Admin</name>
+    <description>Web 管理面：JDK HttpServer + REST API + Bearer 鉴权（阶段 9）</description>
+    <dependencies>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>dns-server-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>config</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>metrics</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>filter-engine</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>cache</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>logging</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>plugin-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

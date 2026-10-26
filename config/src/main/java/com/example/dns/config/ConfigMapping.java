@@ -1,0 +1,136 @@
+package com.example.dns.config;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * ConfigNode → DnsConfig 映射：缺失字段回退内置默认值。
+ */
+final class ConfigMapping {
+
+    private ConfigMapping() {
+    }
+
+    static DnsConfig toDnsConfig(ConfigNode tree, DnsConfig defaults) {
+        ConfigNode server = tree.node("server");
+        DnsConfig.ServerConfig serverConfig = new DnsConfig.ServerConfig(
+                server.getString("bindAddress", defaults.server().bindAddress()),
+                server.getInt("udpPort", defaults.server().udpPort()),
+                server.getInt("tcpPort", defaults.server().tcpPort()),
+                server.getInt("threads", defaults.server().threads()));
+
+        List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
+        if (!tree.has("upstreams")) {
+            upstreams.addAll(defaults.upstreams());
+        } else {
+            for (Object item : tree.getList("upstreams")) {
+                if (item instanceof Map<?, ?> map) {
+                    Object address = map.get("address");
+                    if (address == null) {
+                        continue;
+                    }
+                    upstreams.add(new DnsConfig.UpstreamEntry(
+                            String.valueOf(address),
+                            map.get("protocol") == null ? "UDP" : String.valueOf(map.get("protocol")),
+                            asInt(map.get("weight"), 1)));
+                } else if (item != null) {
+                    upstreams.add(new DnsConfig.UpstreamEntry(String.valueOf(item), "UDP", 1));
+                }
+            }
+        }
+
+        ConfigNode filter = tree.node("filter");
+        DnsConfig.FilterConfig filterConfig = new DnsConfig.FilterConfig(
+                filter.has("blocklists") ? filter.getStringList("blocklists")
+                        : defaults.filter().blocklistPaths(),
+                filter.has("allowlists") ? filter.getStringList("allowlists")
+                        : defaults.filter().allowlistPaths(),
+                filter.has("rewrites") ? filter.getStringList("rewrites")
+                        : defaults.filter().rewritePaths(),
+                mapClients(filter));
+
+        ConfigNode cache = tree.node("cache");
+        DnsConfig.CacheConfig cacheConfig = new DnsConfig.CacheConfig(
+                cache.getBoolean("enabled", defaults.cache().enabled()),
+                cache.getInt("maxEntries", defaults.cache().maxEntries()),
+                cache.getLong("defaultTtlSeconds", defaults.cache().defaultTtlSeconds()),
+                cache.getLong("negativeTtlSeconds", defaults.cache().negativeTtlSeconds()));
+
+        ConfigNode logging = tree.node("logging");
+        DnsConfig.LoggingConfig loggingConfig = new DnsConfig.LoggingConfig(
+                logging.getBoolean("queryLogEnabled", defaults.logging().queryLogEnabled()),
+                logging.getString("queryLogPath", defaults.logging().queryLogPath()),
+                logging.getInt("retentionDays", defaults.logging().retentionDays()),
+                logging.getString("level", defaults.logging().level()),
+                logging.getInt("maxEntries", defaults.logging().maxEntries()),
+                logging.getInt("bufferSize", defaults.logging().bufferSize()),
+                logging.getString("storageType", defaults.logging().storageType()));
+
+        ConfigNode web = tree.node("web");
+        DnsConfig.WebConfig webConfig = new DnsConfig.WebConfig(
+                web.getBoolean("enabled", defaults.web().enabled()),
+                web.getString("bindAddress", defaults.web().bindAddress()),
+                web.getInt("port", defaults.web().port()),
+                web.getString("adminUsername", defaults.web().adminUsername()),
+                web.getString("adminPassword", defaults.web().adminPassword()));
+
+        Object plugins = tree.topLevel("plugins");
+        Map<String, Object> pluginSection;
+        if (plugins instanceof Map<?, ?> map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> typed = (Map<String, Object>) map;
+            pluginSection = Map.copyOf(typed);
+        } else {
+            pluginSection = defaults.plugins();
+        }
+
+        return new DnsConfig(serverConfig, upstreams, filterConfig, cacheConfig,
+                loggingConfig, webConfig, pluginSection);
+    }
+
+    private static List<DnsConfig.ClientRules> mapClients(ConfigNode filter) {
+        List<DnsConfig.ClientRules> clients = new ArrayList<>();
+        for (Object item : filter.getList("clients")) {
+            if (!(item instanceof Map<?, ?> map)) {
+                continue;
+            }
+            Object client = map.get("client");
+            if (client == null) {
+                continue;
+            }
+            List<String> blocklists = new ArrayList<>();
+            if (map.get("blocklists") instanceof List<?> list) {
+                for (Object p : list) {
+                    if (p != null) {
+                        blocklists.add(String.valueOf(p));
+                    }
+                }
+            }
+            List<String> allowlists = new ArrayList<>();
+            if (map.get("allowlists") instanceof List<?> list) {
+                for (Object p : list) {
+                    if (p != null) {
+                        allowlists.add(String.valueOf(p));
+                    }
+                }
+            }
+            clients.add(new DnsConfig.ClientRules(String.valueOf(client), blocklists, allowlists));
+        }
+        return clients;
+    }
+
+    private static int asInt(Object value, int defaultValue) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value instanceof String s) {
+            try {
+                return Integer.parseInt(s.trim());
+            } catch (NumberFormatException ex) {
+                return defaultValue;
+            }
+        }
+        return defaultValue;
+    }
+}

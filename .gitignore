@@ -1,0 +1,9 @@
+target/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+data/
+.idea/
+*.iml
+.vscode/
+.m2/

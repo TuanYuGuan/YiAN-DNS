@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.example.dns</groupId>
+        <artifactId>dns-parent</artifactId>
+        <version>YiAn1.0.0-RC1</version>
+    </parent>
+    <artifactId>dns-core</artifactId>
+    <name>DNS Core</name>
+    <description>协议内核：编解码门面、域名工具；后续接入 dnsjava/Netty</description>
+    <dependencies>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>dns-server-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dnsjava</groupId>
+            <artifactId>dnsjava</artifactId>
+        </dependency>
+    </dependencies>
+</project>
