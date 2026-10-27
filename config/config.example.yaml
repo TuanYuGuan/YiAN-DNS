@@ -7,6 +7,21 @@ server:
   udpPort: 53               # UDP 监听端口
   tcpPort: 53               # TCP 监听端口（0 = 禁用 TCP）
   threads: 8                # 工作线程数
+  hostname: ""              # 对外服务域名（如 dns.example.com，可选）：启动时校验证书覆盖该域名，
+                            # 并在横幅输出客户端连接提示（DoH: https://dns.example.com/dns-query）
+  tls:                      # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）
+    certFile: TLS/fullchain.pem   # PEM 全链证书
+    keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
+  dot:                      # DNS over TLS（RFC 7858）
+    enabled: false
+    port: 853
+  doh:                      # DNS over HTTPS（RFC 8484，HTTP/2 ALPN h2）
+    enabled: false
+    port: 443
+    path: /dns-query
+  doq:                      # DNS over QUIC（RFC 9250，ALPN doq；可与 DoT 同端口共存）
+    enabled: false
+    port: 853
 
 upstreams:                  # 上游 DNS
   - address: 223.5.5.5      # 阿里 DNS

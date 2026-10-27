@@ -6,7 +6,7 @@
 
     <groupId>com.example.dns</groupId>
     <artifactId>dns-parent</artifactId>
-    <version>YiAn1.0.0-RC1</version>
+    <version>1.0.1_RC1</version>
     <packaging>pom</packaging>
     <name>DNS Gateway Parent</name>
     <description>类 AdGuard Home 的企业级 DNS 服务系统 - 多模块父工程</description>
@@ -40,6 +40,8 @@
         <junit.version>5.11.3</junit.version>
         <snakeyaml.version>2.3</snakeyaml.version>
         <jackson.version>2.18.2</jackson.version>
+        <kwik.version>0.8.6</kwik.version>
+        <bouncycastle.version>1.78.1</bouncycastle.version>
     </properties>
 
     <dependencyManagement>
@@ -130,7 +132,7 @@
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
-            <!-- ===== 以下依赖按阶段取消注释 =====
+            <!-- netty-bom 已启用（DoT/DoH 服务端传输层：纯 Java，TLS 走 JDK SSLContext，不引入 tcnative 原生库） -->
             <dependency>
                 <groupId>io.netty</groupId>
                 <artifactId>netty-bom</artifactId>
@@ -138,6 +140,19 @@
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
+            <!-- DoQ 服务端：Kwik 纯 Java QUIC 实现（零 native 依赖，全平台含 musl/精简系统可运行） -->
+            <dependency>
+                <groupId>tech.kwik</groupId>
+                <artifactId>kwik</artifactId>
+                <version>${kwik.version}</version>
+            </dependency>
+            <!-- PEM 证书/私钥解析（PKCS#8 + PKCS#1 兼容）；仅引入 bcpkix，由其传递 bcprov/bcutil，不引入全量 BouncyCastle -->
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcpkix-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+            <!-- ===== 以下依赖按阶段取消注释 =====
             <dependency>
                 <groupId>org.slf4j</groupId>
                 <artifactId>slf4j-api</artifactId>

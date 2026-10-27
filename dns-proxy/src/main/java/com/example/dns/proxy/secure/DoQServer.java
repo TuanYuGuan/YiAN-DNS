@@ -1,0 +1,306 @@
+package com.example.dns.proxy.secure;
+
+import com.example.dns.proxy.DnsGatewayApplication;
+import com.example.dns.proxy.DnsServerHandler;
+import net.luminis.quic.QuicConnection;
+import net.luminis.quic.QuicStream;
+import net.luminis.quic.core.Version;
+import net.luminis.quic.log.NullLogger;
+import net.luminis.quic.receive.Receiver;
+import net.luminis.quic.server.ApplicationProtocolConnection;
+import net.luminis.quic.server.ApplicationProtocolConnectionFactory;
+import net.luminis.quic.server.ServerConnection;
+import net.luminis.quic.server.ServerConnector;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
+import java.security.PrivateKey;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.X509Certificate;
+import java.security.interfaces.RSAPrivateKey;
+import java.util.Base64;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * DoQ 服务端（RFC 9250）：QUIC (UDP)，默认端口 853（可与 DoT 同端口共存），ALPN "doq"。
+ * 使用 Kwik（net.luminis.quic，纯 Java QUIC，无任何 native 库）；受 Kwik TlsServerEngineFactory 限制，
+ * 证书须为 RSA 密钥 + PEM（PKCS#8 明文私钥）。
+ * 每条客户端发起的双向流承载一次查询：2 字节大端长度前缀 + 裸 DNS 报文（与 TCP 帧格式一致），
+ * 响应写回同流后半关闭（FIN）；被链路丢弃的查询以 DOQ_REQUEST_DROP(0x07) reset 流表达（RFC 9250 §4.3）。
+ * 查询处理在虚拟线程执行，不阻塞 Kwik 内部 IO 线程。
+ */
+public final class DoQServer implements SecureDnsServer {
+
+    private static final int MAX_MESSAGE_LENGTH = 65_535;
+    private static final String DOQ_ALPN = "doq";
+    /** RFC 9250 §8.4：服务端选择不回答该查询（应用层丢弃）。 */
+    private static final long DOQ_REQUEST_DROP = 0x07;
+
+    private final InetSocketAddress bindAddress;
+    private final DnsServerHandler handler;
+    private final TlsMaterial tlsMaterial;
+
+    private volatile boolean running;
+    private DatagramSocket serverSocket;
+    private ServerConnector serverConnector;
+    private ExecutorService queryExecutor;
+
+    public DoQServer(InetSocketAddress bindAddress, DnsServerHandler handler, TlsMaterial tlsMaterial) {
+        this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
+        this.handler = Objects.requireNonNull(handler, "handler");
+        this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
+    }
+
+    @Override
+    public synchronized void start() {
+        if (running) {
+            throw new IllegalStateException("DoQ 服务已启动");
+        }
+        requireRsaPrivateKey();
+        byte[] certificatePem = toCertificatePem(tlsMaterial.certificateChain());
+        byte[] privateKeyPem = toPrivateKeyPem(tlsMaterial.privateKey());
+        try {
+            serverSocket = new DatagramSocket(bindAddress);
+        } catch (SocketException e) {
+            throw new DnsGatewayApplication.PortInUseException(
+                    "DoQ", bindAddress.getPort(), e);
+        }
+        queryExecutor = Executors.newThreadPerTaskExecutor(
+                Thread.ofVirtual().name("dns-doq-query-", 0).factory());
+        try {
+            serverConnector = new ServerConnector(
+                    serverSocket,
+                    new ByteArrayInputStream(certificatePem),
+                    new ByteArrayInputStream(privateKeyPem),
+                    List.of(Version.QUIC_version_1, Version.QUIC_version_2),
+                    false,
+                    new NullLogger());
+            serverConnector.registerApplicationProtocol(DOQ_ALPN,
+                    new DoqConnectionFactory(handler, queryExecutor));
+            serverConnector.start();
+        } catch (Exception e) {
+            closeServerSocketQuietly();
+            shutdownQueryExecutor();
+            throw new TlsMaterialException("启动 DoQ 服务失败（请检查证书与私钥）: "
+                    + e.getMessage(), e);
+        }
+        running = true;
+    }
+
+    @Override
+    public synchronized void stop() {
+        running = false;
+        if (serverConnector != null) {
+            // Kwik 0.8.6 无公开 stop：必须先经反射将 Receiver 置为关闭态，
+            // 否则随后 close socket 触发其 abortCallback（System.exit(9)）直接杀死 JVM。
+            shutdownReceiver(serverConnector);
+            serverConnector = null;
+        }
+        closeServerSocketQuietly();
+        shutdownQueryExecutor();
+    }
+
+    @Override
+    public InetSocketAddress localAddress() {
+        if (serverSocket != null && serverSocket.isBound()) {
+            return new InetSocketAddress(serverSocket.getLocalAddress(), serverSocket.getLocalPort());
+        }
+        return bindAddress;
+    }
+
+    @Override
+    public String protocol() {
+        return "DoQ";
+    }
+
+    public boolean isRunning() {
+        return running;
+    }
+
+    /** Kwik 仅支持 RSA 私钥（TlsServerEngineFactory 强制转 RSAPrivateKey），提前校验给出明确错误。 */
+    private void requireRsaPrivateKey() {
+        if (!(tlsMaterial.privateKey() instanceof RSAPrivateKey)) {
+            throw new TlsMaterialException("DoQ(Kwik) 仅支持 RSA 私钥，当前私钥算法: "
+                    + tlsMaterial.privateKey().getAlgorithm());
+        }
+    }
+
+    /** 反射关闭 Kwik Receiver：置 isClosing 并打断接收线程，避免 close socket 触发 System.exit(9)。 */
+    private static void shutdownReceiver(ServerConnector connector) {
+        try {
+            Field receiverField = ServerConnector.class.getDeclaredField("receiver");
+            receiverField.setAccessible(true);
+            Receiver receiver = (Receiver) receiverField.get(connector);
+            receiver.shutdown();
+        } catch (ReflectiveOperationException ignored) {
+            // 反射失败时无法安全停机，静默继续；后续 close socket 可能触发 Kwik 内部退出
+        }
+    }
+
+    private void closeServerSocketQuietly() {
+        if (serverSocket != null) {
+            serverSocket.close();
+            serverSocket = null;
+        }
+    }
+
+    private void shutdownQueryExecutor() {
+        if (queryExecutor != null) {
+            queryExecutor.shutdown();
+            queryExecutor = null;
+        }
+    }
+
+    /** 证书链转 PEM（Kwik readCertificates 识别 -----BEGIN CERTIFICATE----- 块并按运行时行尾剥离换行）。 */
+    private static byte[] toCertificatePem(List<X509Certificate> chain) {
+        String newline = System.lineSeparator();
+        StringBuilder pem = new StringBuilder();
+        for (X509Certificate certificate : chain) {
+            try {
+                pem.append("-----BEGIN CERTIFICATE-----").append(newline)
+                        .append(Base64.getMimeEncoder(64, newline.getBytes(StandardCharsets.US_ASCII))
+                                .encodeToString(certificate.getEncoded()))
+                        .append(newline)
+                        .append("-----END CERTIFICATE-----").append(newline);
+            } catch (CertificateEncodingException e) {
+                throw new TlsMaterialException("证书 DER 编码失败: " + e.getMessage(), e);
+            }
+        }
+        return pem.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /** 私钥转 PKCS#8 PEM（Kwik readPrivateKey 仅识别 -----BEGIN PRIVATE KEY----- 块）。 */
+    private static byte[] toPrivateKeyPem(PrivateKey privateKey) {
+        byte[] encoded = privateKey.getEncoded();
+        if (encoded == null || !"PKCS#8".equals(privateKey.getFormat())) {
+            throw new TlsMaterialException("DoQ(Kwik) 要求 PKCS#8 可导出格式私钥，当前格式: "
+                    + privateKey.getFormat());
+        }
+        String newline = System.lineSeparator();
+        String body = Base64.getMimeEncoder(64, newline.getBytes(StandardCharsets.US_ASCII))
+                .encodeToString(encoded);
+        return ("-----BEGIN PRIVATE KEY-----" + newline + body + newline
+                + "-----END PRIVATE KEY-----" + newline).getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /** DoQ 连接工厂：Kwik 每接受一条 QUIC 连接回调一次（ALPN 已由注册限定为 doq）。 */
+    private static final class DoqConnectionFactory implements ApplicationProtocolConnectionFactory {
+
+        private final DnsServerHandler handler;
+        private final ExecutorService executor;
+
+        DoqConnectionFactory(DnsServerHandler handler, ExecutorService executor) {
+            this.handler = handler;
+            this.executor = executor;
+        }
+
+        @Override
+        public ApplicationProtocolConnection createConnection(String alpn, QuicConnection connection) {
+            InetAddress clientInetAddress = connection instanceof ServerConnection serverConnection
+                    ? serverConnection.getInitialClientAddress()
+                    : InetAddress.getLoopbackAddress();
+            InetSocketAddress client = new InetSocketAddress(clientInetAddress, 0);
+            return new DoqProtocolConnection(handler, executor, client);
+        }
+    }
+
+    /**
+     * 单条 QUIC 连接上的 DoQ 协议逻辑（RFC 9250）：
+     * 仅接受客户端发起的双向流；每流读取 2 字节长度前缀 + 一条查询，
+     * 查询在虚拟线程执行，响应写回同流后半关闭（FIN）。
+     */
+    private static final class DoqProtocolConnection implements ApplicationProtocolConnection {
+
+        private final DnsServerHandler handler;
+        private final ExecutorService executor;
+        private final InetSocketAddress client;
+
+        DoqProtocolConnection(DnsServerHandler handler, ExecutorService executor, InetSocketAddress client) {
+            this.handler = handler;
+            this.executor = executor;
+            this.client = client;
+        }
+
+        @Override
+        public void acceptPeerInitiatedStream(QuicStream stream) {
+            if (stream.isUnidirectional()) {
+                // RFC 9250：DoQ 客户端只能发起双向流，单向流属协议错误，直接停止读取
+                stream.abortReading(0);
+                return;
+            }
+            executor.execute(() -> handleStream(stream));
+        }
+
+        private void handleStream(QuicStream stream) {
+            try {
+                byte[] query = readQuery(stream);
+                if (query == null) {
+                    stream.abortReading(0);
+                    return;
+                }
+                byte[] encoded = handler.process(query, client);
+                if (encoded == null) {
+                    stream.resetStream(DOQ_REQUEST_DROP);
+                    return;
+                }
+                if (encoded.length == 0 || encoded.length > MAX_MESSAGE_LENGTH) {
+                    stream.resetStream(DOQ_REQUEST_DROP);
+                    return;
+                }
+                writeResponse(stream, encoded);
+            } catch (IOException e) {
+                // 连接或流已失效：尽力 reset，忽略二次失败
+                tryReset(stream);
+            }
+        }
+
+        /** 读取 2 字节大端长度前缀 + 裸 DNS 报文；非法长度或短读返回 null。 */
+        private static byte[] readQuery(QuicStream stream) throws IOException {
+            InputStream in = stream.getInputStream();
+            int high = in.read();
+            int low = in.read();
+            if (high < 0 || low < 0) {
+                return null;
+            }
+            int length = (high << 8) | low;
+            if (length == 0 || length > MAX_MESSAGE_LENGTH) {
+                return null;
+            }
+            byte[] payload = in.readNBytes(length);
+            if (payload.length != length) {
+                return null;
+            }
+            return payload;
+        }
+
+        /** 响应以 2 字节长度前缀写回同流，flush 后半关闭（FIN），客户端读完即得完整应答。 */
+        private static void writeResponse(QuicStream stream, byte[] encoded) throws IOException {
+            OutputStream out = stream.getOutputStream();
+            int length = encoded.length;
+            out.write((length >> 8) & 0xFF);
+            out.write(length & 0xFF);
+            out.write(encoded);
+            out.flush();
+            out.close();
+        }
+
+        private static void tryReset(QuicStream stream) {
+            try {
+                stream.resetStream(DOQ_REQUEST_DROP);
+            } catch (RuntimeException ignored) {
+                // 连接已彻底关闭时 reset 也会失败，忽略
+            }
+        }
+    }
+}

@@ -27,6 +27,11 @@ import com.example.dns.plugin.DnsRequestFilter;
 import com.example.dns.plugin.DnsResponseFilter;
 import com.example.dns.plugin.PluginContext;
 import com.example.dns.plugin.PluginLoader;
+import com.example.dns.proxy.secure.DoHServer;
+import com.example.dns.proxy.secure.DoQServer;
+import com.example.dns.proxy.secure.DoTServer;
+import com.example.dns.proxy.secure.TlsMaterial;
+import com.example.dns.proxy.secure.TlsMaterialLoader;
 import com.example.dns.upstream.LoadBalanceStrategy;
 import com.example.dns.upstream.UpstreamConfig;
 import com.example.dns.upstream.UpstreamEndpoint;
@@ -79,6 +84,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private RuleService ruleService;
     private UdpDnsProxyServer udpServer;
     private TcpDnsProxyServer tcpServer;
+    private TlsMaterial tlsMaterial;
+    private DoTServer dotServer;
+    private DoHServer dohServer;
+    private DoQServer doqServer;
     private WebAdminServer webAdmin;
 
     private DnsGatewayApplication(Builder builder) {
@@ -96,7 +105,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
      * 完整启动时序：
      * 1 配置加载校验 → 2 指标 → 3 查询日志 → 4 插件装载与启动 →
      * 5 动态规则服务 → 6 过滤引擎（静态名单+动态规则） → 7 缓存 →
-     * 8 上游转发器 → 9 查询流水线 → 10 UDP/TCP 监听 → 11 Web 管理。
+     * 8 上游转发器 → 9 查询流水线 → 10 UDP/TCP 监听 →
+     * 11 安全传输（DoT/DoH/DoQ，按配置启用） → 12 Web 管理。
      * 任一环节失败：已启动组件按逆序回滚关闭后抛出。
      */
     public synchronized void start() throws ConfigValidationException, GatewayStartupException {
@@ -158,7 +168,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 }
             }
 
-            // 11. Web 管理面：独立端口独立线程池，enabled=false 时不启动
+            // 11. 安全传输：DoT/DoH/DoQ 按配置启用；三协议任一启用时加载一次证书共享
+            initSecureTransports(config, handler);
+
+            // 12. Web 管理面：独立端口独立线程池，enabled=false 时不启动
             initWebAdmin(config.web());
 
             started.set(true);
@@ -174,8 +187,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     /**
      * 优雅关闭（幂等，逆序于启动）：
-     * 停 Web 管理面 → 停 UDP/TCP（不再接受新查询）→ 等待在途查询 →
-     * 停插件 → 关上游转发器 → 排空查询日志落盘。
+     * 停 Web 管理面 → 停 DoQ/DoH/DoT（安全传输） → 停 UDP/TCP（不再接受新查询） →
+     * 等待在途查询 → 停插件 → 关上游转发器 → 排空查询日志落盘。
      */
     @Override
     public synchronized void close() {
@@ -187,6 +200,27 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 webAdmin.stop();
             } catch (RuntimeException e) {
                 System.err.println("[WARN] 关闭 Web 管理端失败: " + e.getMessage());
+            }
+        }
+        if (doqServer != null) {
+            try {
+                doqServer.stop();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 DoQ 监听失败: " + e.getMessage());
+            }
+        }
+        if (dohServer != null) {
+            try {
+                dohServer.stop();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 DoH 监听失败: " + e.getMessage());
+            }
+        }
+        if (dotServer != null) {
+            try {
+                dotServer.stop();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 DoT 监听失败: " + e.getMessage());
             }
         }
         if (udpServer != null) {
@@ -262,6 +296,18 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return tcpServer;
     }
 
+    public DoTServer dotServer() {
+        return dotServer;
+    }
+
+    public DoHServer dohServer() {
+        return dohServer;
+    }
+
+    public DoQServer doqServer() {
+        return doqServer;
+    }
+
     public WebAdminServer webAdmin() {
         return webAdmin;
     }
@@ -333,6 +379,48 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .strategy(LoadBalanceStrategy.ROUND_ROBIN)
                 .build();
         return new UpstreamForwarder(upstreamConfig);
+    }
+
+    /**
+     * 安全传输装配：三协议任一启用即加载一次 PEM 证书（TLS/ 目录，配对校验失败抛启动级异常），
+     * 配置了 server.hostname 时校验叶证书覆盖该对外域名（SAN 优先，CN 回退），
+     * DoT/DoH/DoQ 依次启动并共享同一份证书材料；端口占用沿用 PortInUseException 语义，
+     * 任一启动失败由 start() 捕获后统一 close() 逆序回滚。
+     */
+    private void initSecureTransports(DnsConfig config, DnsServerHandler handler) {
+        DnsConfig.ServerConfig server = config.server();
+        DnsConfig.DotConfig dot = server.dot();
+        DnsConfig.DohConfig doh = server.doh();
+        DnsConfig.DoqConfig doq = server.doq();
+        if (!dot.enabled() && !doh.enabled() && !doq.enabled()) {
+            if (!server.hostname().isBlank()) {
+                System.err.println("[WARN] 已配置 server.hostname=" + server.hostname()
+                        + " 但未启用任何安全传输（DoT/DoH/DoQ），域名暂不生效");
+            }
+            return;
+        }
+        tlsMaterial = TlsMaterialLoader.load(server.tls().certFile(), server.tls().keyFile());
+        if (!server.hostname().isBlank() && !tlsMaterial.coversHostname(server.hostname())) {
+            throw new GatewayStartupException("TLS 证书未覆盖对外服务域名 server.hostname="
+                    + server.hostname() + "，证书实际覆盖: " + tlsMaterial.coveredDnsNames()
+                    + "。请更换包含该域名的证书（如 Let's Encrypt）或修正 server.hostname");
+        }
+        if (dot.enabled()) {
+            dotServer = new DoTServer(
+                    new InetSocketAddress(server.bindAddress(), dot.port()), handler, tlsMaterial);
+            dotServer.start();
+        }
+        if (doh.enabled()) {
+            dohServer = new DoHServer(
+                    new InetSocketAddress(server.bindAddress(), doh.port()),
+                    handler, tlsMaterial, doh.path());
+            dohServer.start();
+        }
+        if (doq.enabled()) {
+            doqServer = new DoQServer(
+                    new InetSocketAddress(server.bindAddress(), doq.port()), handler, tlsMaterial);
+            doqServer.start();
+        }
     }
 
     private void initWebAdmin(DnsConfig.WebConfig webConfig) {
@@ -491,6 +579,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
             System.out.println("DNS 服务启动完成 (v" + buildVersion() + ")");
         System.out.println("  DNS UDP  : " + udpServer.localAddress());
         System.out.println("  DNS TCP  : " + (tcpServer == null ? "已禁用" : tcpServer.localAddress().toString()));
+        System.out.println("  DoT      : " + (dotServer == null ? "已禁用"
+                : dotServer.localAddress() + secureClientHint(config, "dot", config.server().dot().port())));
+        System.out.println("  DoH      : " + (dohServer == null ? "已禁用"
+                : dohServer.localAddress() + " " + config.server().doh().path()
+                + dohClientUrl(config)));
+        System.out.println("  DoQ      : " + (doqServer == null ? "已禁用"
+                : doqServer.localAddress() + secureClientHint(config, "doq", config.server().doq().port())));
         System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用"
                 : config.web().bindAddress() + ":" + webAdmin.port()));
         System.out.println("  上游数量 : " + config.upstreams().size()
@@ -499,6 +594,26 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 ? "启用(" + config.cache().maxEntries() + " 条)" : "禁用"));
         System.out.println("  查询日志 : " + (queryLog == null ? "禁用" : config.logging().storageType()
                 + " @" + config.logging().queryLogPath()));
+    }
+
+    /** 安全传输客户端提示：配置了对外域名时输出 " → 域名:端口"，便于运维直接复制给客户端。 */
+    private String secureClientHint(DnsConfig config, String transport, int port) {
+        String hostname = config.server().hostname();
+        if (hostname.isBlank()) {
+            return "";
+        }
+        return " → " + hostname + ":" + port + " (" + transport.toUpperCase(Locale.ROOT) + ")";
+    }
+
+    /** DoH 客户端 URL：https://hostname[:port]/path（端口 443 省略）。 */
+    private String dohClientUrl(DnsConfig config) {
+        String hostname = config.server().hostname();
+        if (hostname.isBlank()) {
+            return "";
+        }
+        int port = config.server().doh().port();
+        String authority = port == 443 ? hostname : hostname + ":" + port;
+        return " → https://" + authority + config.server().doh().path();
     }
 
     /** 解析 main 参数：优先 args[0] 指定的配置文件，否则依次探测默认文件，全部缺失时使用内置默认配置。 */

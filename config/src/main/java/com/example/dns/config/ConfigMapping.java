@@ -14,11 +14,30 @@ final class ConfigMapping {
 
     static DnsConfig toDnsConfig(ConfigNode tree, DnsConfig defaults) {
         ConfigNode server = tree.node("server");
+        ConfigNode tls = server.node("tls");
+        DnsConfig.TlsConfig tlsConfig = new DnsConfig.TlsConfig(
+                tls.getString("certFile", defaults.server().tls().certFile()),
+                tls.getString("keyFile", defaults.server().tls().keyFile()));
+        ConfigNode dot = server.node("dot");
+        DnsConfig.DotConfig dotConfig = new DnsConfig.DotConfig(
+                dot.getBoolean("enabled", defaults.server().dot().enabled()),
+                dot.getInt("port", defaults.server().dot().port()));
+        ConfigNode doh = server.node("doh");
+        DnsConfig.DohConfig dohConfig = new DnsConfig.DohConfig(
+                doh.getBoolean("enabled", defaults.server().doh().enabled()),
+                doh.getInt("port", defaults.server().doh().port()),
+                doh.getString("path", defaults.server().doh().path()));
+        ConfigNode doq = server.node("doq");
+        DnsConfig.DoqConfig doqConfig = new DnsConfig.DoqConfig(
+                doq.getBoolean("enabled", defaults.server().doq().enabled()),
+                doq.getInt("port", defaults.server().doq().port()));
         DnsConfig.ServerConfig serverConfig = new DnsConfig.ServerConfig(
                 server.getString("bindAddress", defaults.server().bindAddress()),
                 server.getInt("udpPort", defaults.server().udpPort()),
                 server.getInt("tcpPort", defaults.server().tcpPort()),
-                server.getInt("threads", defaults.server().threads()));
+                server.getInt("threads", defaults.server().threads()),
+                server.getString("hostname", defaults.server().hostname()),
+                tlsConfig, dotConfig, dohConfig, doqConfig);
 
         List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
         if (!tree.has("upstreams")) {

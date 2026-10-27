@@ -323,4 +323,42 @@ class DnsConfigManagerTest {
                 () -> DnsConfigManager.fromFiles(bad).load());
         assertTrue(ex.errors().stream().anyMatch(e -> e.path().equals("logging.storageType")));
     }
+
+    @Test
+    void 对外服务域名映射与默认值() throws Exception {
+        assertEquals("", DnsConfigManager.fromFiles(
+                writeYaml("no-hostname.yaml", "server:\n  udpPort: 53\n")).load()
+                .server().hostname());
+
+        DnsConfig config = DnsConfigManager.fromFiles(writeYaml("hostname.yaml", """
+                server:
+                  hostname: dns.example.com
+                """)).load();
+        assertEquals("dns.example.com", config.server().hostname());
+        assertEquals("dns.example.com", config.toTree().get("server") instanceof java.util.Map<?, ?> server
+                ? server.get("hostname") : null);
+    }
+
+    @Test
+    void 非法对外服务域名校验失败() throws Exception {
+        for (String bad : new String[]{"https://dns.example.com", "dns example com", "-bad.example.com", "dns..example.com"}) {
+            Path yaml = writeYaml("bad-hostname.yaml", """
+                    server:
+                      hostname: "%s"
+                    """.formatted(bad));
+            ConfigValidationException ex = assertThrows(ConfigValidationException.class,
+                    () -> DnsConfigManager.fromFiles(yaml).load(), "应拒绝非法域名: " + bad);
+            assertTrue(ex.errors().stream().anyMatch(e -> e.path().equals("server.hostname")),
+                    "应报 server.hostname 错误: " + bad);
+        }
+    }
+
+    @Test
+    void 单标签主机名合法() throws Exception {
+        DnsConfig config = DnsConfigManager.fromFiles(writeYaml("lan-hostname.yaml", """
+                server:
+                  hostname: dns.lan
+                """)).load();
+        assertEquals("dns.lan", config.server().hostname());
+    }
 }

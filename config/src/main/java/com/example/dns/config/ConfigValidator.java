@@ -3,21 +3,24 @@ package com.example.dns.config;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
- * 配置强校验：端口范围、上游协议、过滤路径、数值边界。
+ * 配置强校验：端口范围、上游协议、过滤路径、数值边界、安全传输（DoT/DoH/DoQ）端口冲突与路径格式。
  * 校验通过返回空列表；失败由调用方聚合抛出 ConfigValidationException。
  */
 public final class ConfigValidator {
 
     private static final Set<String> ALLOWED_PROTOCOLS = Set.of("UDP", "TCP", "DOT", "DOH");
     private static final Set<String> ALLOWED_STORAGE_TYPES = Set.of("JSONL", "MEMORY");
+    private static final Pattern DOH_PATH_PATTERN = Pattern.compile("^/[a-zA-Z0-9_\\-/]*$");
 
     private ConfigValidator() {
     }
 
     public static void validate(DnsConfig config, List<ConfigError> errors) {
         validateServer(config.server(), errors);
+        validateSecureTransports(config.server(), errors);
         validateUpstreams(config.upstreams(), errors);
         validateFilter(config.filter(), errors);
         validateCache(config.cache(), errors);
@@ -34,6 +37,32 @@ public final class ConfigValidator {
         if (server.threads() <= 0) {
             errors.add(new ConfigError("server.threads", "线程数必须为正整数"));
         }
+        if (!server.hostname().isBlank() && !isValidHostname(server.hostname())) {
+            errors.add(new ConfigError("server.hostname",
+                    "非法的对外服务域名格式: " + server.hostname()
+                            + "（应为纯域名如 dns.example.com，不含协议头/端口/路径/空格）"));
+        }
+    }
+
+    /** DNS 主机名格式：点分标签，标签 1-63 位 ASCII 字母数字或连字符（首尾不得为连字符），总长 ≤253。 */
+    static boolean isValidHostname(String hostname) {
+        if (hostname.isEmpty() || hostname.length() > 253) {
+            return false;
+        }
+        for (String label : hostname.split("\\.", -1)) {
+            if (label.isEmpty() || label.length() > 63 || label.startsWith("-") || label.endsWith("-")) {
+                return false;
+            }
+            for (int i = 0; i < label.length(); i++) {
+                char c = label.charAt(i);
+                boolean asciiAlnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9');
+                if (!asciiAlnum && c != '-') {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static void validateUpstreams(List<DnsConfig.UpstreamEntry> upstreams, List<ConfigError> errors) {
@@ -129,6 +158,71 @@ public final class ConfigValidator {
         }
         if (port < 1 || port > 65535) {
             errors.add(new ConfigError(path, "端口必须在 1-65535 范围内，实际: " + port));
+        }
+    }
+
+    /**
+     * 安全传输校验：启用任一协议（DoT/DoH/DoQ）时证书路径必填、端口合法、
+     * DoH 路径格式拦截；端口冲突按传输族预判——
+     * TCP 族（tcpPort/DoT/DoH）与 UDP 族（udpPort/DoQ）内部同端口必冲突；
+     * 安全协议端口与明文 DNS 端口数字重叠也报错（避免运维混淆）；
+     * 唯一例外：DoT(TCP) 与 DoQ(UDP) 同端口合法（RFC 7858/9250 默认共享 853）。
+     */
+    private static void validateSecureTransports(DnsConfig.ServerConfig server, List<ConfigError> errors) {
+        DnsConfig.TlsConfig tls = server.tls();
+        DnsConfig.DotConfig dot = server.dot();
+        DnsConfig.DohConfig doh = server.doh();
+        DnsConfig.DoqConfig doq = server.doq();
+        boolean anyEnabled = dot.enabled() || doh.enabled() || doq.enabled();
+        if (anyEnabled) {
+            if (tls.certFile() == null || tls.certFile().isBlank()) {
+                errors.add(new ConfigError("server.tls.certFile", "启用 DoT/DoH/DoQ 时证书文件路径不能为空"));
+            }
+            if (tls.keyFile() == null || tls.keyFile().isBlank()) {
+                errors.add(new ConfigError("server.tls.keyFile", "启用 DoT/DoH/DoQ 时私钥文件路径不能为空"));
+            }
+        }
+        if (dot.enabled()) {
+            validatePort("server.dot.port", dot.port(), false, errors);
+            if (dot.port() == server.tcpPort()) {
+                errors.add(new ConfigError("server.dot.port",
+                        "DoT 与 server.tcpPort 均为 TCP 监听且端口相同: " + dot.port()));
+            }
+            if (dot.port() == server.udpPort()) {
+                errors.add(new ConfigError("server.dot.port",
+                        "DoT 端口不得与明文 DNS 端口 server.udpPort 重叠: " + dot.port()));
+            }
+        }
+        if (doh.enabled()) {
+            validatePort("server.doh.port", doh.port(), false, errors);
+            if (doh.port() == server.tcpPort()) {
+                errors.add(new ConfigError("server.doh.port",
+                        "DoH 与 server.tcpPort 均为 TCP 监听且端口相同: " + doh.port()));
+            }
+            if (doh.port() == server.udpPort()) {
+                errors.add(new ConfigError("server.doh.port",
+                        "DoH 端口不得与明文 DNS 端口 server.udpPort 重叠: " + doh.port()));
+            }
+            if (dot.enabled() && doh.port() == dot.port()) {
+                errors.add(new ConfigError("server.doh.port",
+                        "DoH 与 DoT 均为 TCP 监听且端口相同: " + doh.port()));
+            }
+            if (doh.path() == null || !DOH_PATH_PATTERN.matcher(doh.path()).matches()) {
+                errors.add(new ConfigError("server.doh.path",
+                        "DoH 路径必须以 / 开头且仅含字母/数字/下划线/连字符/斜杠，实际: " + doh.path()));
+            }
+        }
+        if (doq.enabled()) {
+            validatePort("server.doq.port", doq.port(), false, errors);
+            if (doq.port() == server.udpPort()) {
+                errors.add(new ConfigError("server.doq.port",
+                        "DoQ 与 server.udpPort 均为 UDP 监听且端口相同: " + doq.port()));
+            }
+            if (doq.port() == server.tcpPort()) {
+                errors.add(new ConfigError("server.doq.port",
+                        "DoQ 端口不得与明文 DNS 端口 server.tcpPort 重叠: " + doq.port()));
+            }
+            // DoT(TCP) 与 DoQ(UDP) 同端口为 RFC 默认用法，不报错
         }
     }
 

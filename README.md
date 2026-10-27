@@ -1,8 +1,8 @@
-# DNS Gateway（YiAn1.0.0-RC1）
+# DNS Gateway（1.0.1_RC1）
 
-类 AdGuard Home 的企业级 DNS 服务系统：UDP/TCP 双栈监听、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
+类 AdGuard Home 的企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：YiAn1.0.0-RC1（内部版本号已写入 jar MANIFEST 与启动横幅）
+- **版本**：1.0.1_RC1（内部版本号已写入 jar MANIFEST 与启动横幅）
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
@@ -15,7 +15,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-YiAn1.0.0-RC1.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.1_RC1.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -24,7 +24,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-YiAn1.0.0-RC1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.1_RC1.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -40,19 +40,20 @@ nslookup baidu.com 127.0.0.1
 | 入口 | 地址 | 说明 |
 |------|------|------|
 | DNS 数据面 | `0.0.0.0:53`（UDP + TCP） | 示例配置默认端口，可改为任意未占用端口 |
+| 安全传输 | DoT `853` / DoH `443` / DoQ `853` | 按需启用（见配置 `server.dot/doh/doq`），证书放运行目录 `TLS/`；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示（如 `https://dns.example.com/dns-query`） |
 | Web 管理 | http://127.0.0.1:8080 | 默认账号 `admin` / `admin`，登录页 `/index.html` |
 | 查询日志 | `data/querylog/` | JSONL 按天轮转文件 |
 
 ### 4. 优雅关闭
 
-前台运行时按 `Ctrl+C` 触发 shutdown hook：依次停止 Web 管理 → UDP/TCP 监听 → 排空在途请求（默认 500ms）→ 停止插件 → 关闭上游连接池 → 落盘查询日志缓冲。
+前台运行时按 `Ctrl+C` 触发 shutdown hook：依次停止 Web 管理 → DoQ/DoH/DoT 安全传输 → UDP/TCP 监听 → 排空在途请求（默认 500ms）→ 停止插件 → 关闭上游连接池 → 落盘查询日志缓冲。
 
 ---
 
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-YiAn1.0.0-RC1.jar [配置文件路径]
+java -jar dns-proxy-1.0.1_RC1.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -75,6 +76,21 @@ server:              # DNS 监听
   bindAddress: 0.0.0.0
   udpPort: 53        # 0 不允许；tcpPort: 0 表示禁用 TCP
   tcpPort: 53
+  hostname: ""        # 对外服务域名（可选，如 dns.example.com）：启动时校验证书 SAN/CN 覆盖该域名，
+                      # 未覆盖则启动失败并列出证书实际域名；横幅输出 DoH/DoT/DoQ 客户端连接提示
+  tls:               # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）
+    certFile: TLS/fullchain.pem   # PEM 全链证书
+    keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
+  dot:               # DNS over TLS（RFC 7858），默认禁用
+    enabled: false
+    port: 853
+  doh:               # DNS over HTTPS（RFC 8484，HTTP/2 ALPN h2），默认禁用
+    enabled: false
+    port: 443
+    path: /dns-query
+  doq:               # DNS over QUIC（RFC 9250，ALPN doq），默认禁用，可与 DoT 同端口共存
+    enabled: false
+    port: 853
 upstreams:           # 上游 DNS（至少一条）
   - address: 223.5.5.5        # 支持 host 或 host:port
     protocol: UDP            # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
@@ -169,10 +185,10 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: YiAn1.0.0-RC1
+Implementation-Version: 1.0.1_RC1
 ```
 
-产物位于 `dns-proxy/target/dns-proxy-YiAn1.0.0-RC1.jar`（约 4.5 MB，内含 11 个内部模块与 dnsjava/Caffeine/SnakeYAML/Jackson 全部依赖），发布时将此 jar 附加到 Release 即可。
+产物位于 `dns-proxy/target/dns-proxy-1.0.1_RC1.jar`（约 18 MB，内含 11 个内部模块与 dnsjava/Caffeine/SnakeYAML/Jackson/Netty/Kwik/BouncyCastle 全部依赖，全程纯 Java 无 native 库），发布时将此 jar 附加到 Release 即可。
 
 ---
 
@@ -191,10 +207,10 @@ Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖�
 | filter-engine | AdGuard 风格规则解析、黑名单/白名单/重写匹配、按客户端分组的过滤引擎 |
 | upstream-resolver | UDP/TCP/DoT/DoH 上游传输、轮询/优先级/failover 负载均衡、熔断健康检查 |
 | cache | Caffeine W-TinyLFU 缓存（per-entry TTL、负缓存、统计） |
-| dns-proxy | UDP/TCP 代理服务器、查询流水线（过滤→缓存→上游）、整体启动入口 |
+| dns-proxy | UDP/TCP/DoT/DoH/DoQ 代理服务器、查询流水线（过滤→缓存→上游）、整体启动入口 |
 | web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话） |
 
-启动入口 `com.example.dns.proxy.DnsGatewayApplication` 按 11 步装配：配置加载 → 指标 → 查询日志 → 插件装载 → 动态规则服务 → 过滤引擎 → 缓存 → 上游转发器 → 查询流水线 → UDP/TCP 监听 → Web 管理。
+启动入口 `com.example.dns.proxy.DnsGatewayApplication` 按 12 步装配：配置加载 → 指标 → 查询日志 → 插件装载 → 动态规则服务 → 过滤引擎 → 缓存 → 上游转发器 → 查询流水线 → UDP/TCP 监听 → 安全传输（DoT/DoH/DoQ） → Web 管理。
 
 ---
 
@@ -211,4 +227,4 @@ Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖�
 
 ## 技术栈
 
-Java 21（虚拟线程）、Maven 3.6+、dnsjava 3.6.1、Caffeine 3.1.8、SnakeYAML 2.3、Jackson 2.18、JUnit 5。骨架代码仅依赖 JDK 标准库（java.net.http / com.sun.net.httpserver / ServiceLoader），Netty/Micrometer/Logback 已在父 POM 预留未启用。
+Java 21（虚拟线程）、Maven 3.6+、dnsjava 3.6.1、Caffeine 3.1.8、SnakeYAML 2.3、Jackson 2.18、Netty 4.1（DoT/DoH 传输 + TLS 走 JDK SSLContext，无 native 依赖）、Kwik 0.8.6（纯 Java QUIC，DoQ）、BouncyCastle bcpkix（PEM 私钥解析）、JUnit 5。安全传输全链路纯 Java，一次打包在任意发行版（含 Alpine/musl）与任意架构（x86/ARM）零 native 依赖直接运行。

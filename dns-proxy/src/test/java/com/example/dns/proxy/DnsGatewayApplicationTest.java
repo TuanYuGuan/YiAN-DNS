@@ -2,6 +2,7 @@ package com.example.dns.proxy;
 
 import com.example.dns.config.ConfigValidationException;
 import com.example.dns.config.DnsConfig;
+import com.example.dns.proxy.secure.SecureDnsTestSupport;
 import com.example.dns.upstream.UpstreamEndpoint;
 import com.example.dns.upstream.UpstreamProtocol;
 import org.junit.jupiter.api.Test;
@@ -216,6 +217,198 @@ class DnsGatewayApplicationTest {
                 "simple", "on"));
         assertEquals("5000", flat.get("rate-limiter.qps"));
         assertEquals("on", flat.get("simple"));
+    }
+
+    @Test
+    void secureTransportsStartWhenEnabledAndReleaseOnClose() throws Exception {
+        int udpPort = pickFreePort();
+        int dotPort = pickFreePort();
+        int dohPort = pickFreePort();
+        int doqPort = pickFreePort();
+        SecureDnsTestSupport.PemFiles pem = SecureDnsTestSupport.writePemFiles(tempDir, "gw-test");
+        Path configFile = tempDir.resolve("secure-config.yaml");
+        Files.writeString(configFile, """
+                server:
+                  bindAddress: 127.0.0.1
+                  udpPort: %d
+                  tcpPort: 0
+                  tls:
+                    certFile: %s
+                    keyFile: %s
+                  dot:
+                    enabled: true
+                    port: %d
+                  doh:
+                    enabled: true
+                    port: %d
+                    path: /dns-query
+                  doq:
+                    enabled: true
+                    port: %d
+                upstreams:
+                  - address: 127.0.0.1:1
+                    protocol: UDP
+                cache:
+                  enabled: false
+                logging:
+                  queryLogEnabled: false
+                web:
+                  enabled: false
+                """.formatted(udpPort, pem.certFile(), pem.keyFile(),
+                dotPort, dohPort, doqPort), StandardCharsets.UTF_8);
+
+        DnsGatewayApplication app = DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .build();
+        app.start();
+        try {
+            assertTrue(app.isStarted());
+            assertNotNull(app.dotServer());
+            assertNotNull(app.dohServer());
+            assertNotNull(app.doqServer());
+            assertEquals(dotPort, app.dotServer().localAddress().getPort());
+            assertEquals(dohPort, app.dohServer().localAddress().getPort());
+            assertEquals(doqPort, app.doqServer().localAddress().getPort());
+            assertEquals("DoT", app.dotServer().protocol());
+            assertEquals("DoH", app.dohServer().protocol());
+            assertEquals("DoQ", app.doqServer().protocol());
+        } finally {
+            app.close();
+        }
+        assertFalse(app.isStarted());
+        // 安全传输端口已释放：TCP 可重绑 DoT/DoH 端口，UDP 可重绑 DoQ 端口
+        try (ServerSocket probe = new ServerSocket(dotPort)) {
+            assertTrue(probe.isBound());
+        }
+        try (DatagramSocket probe = new DatagramSocket(new InetSocketAddress("127.0.0.1", doqPort))) {
+            assertTrue(probe.isBound());
+        }
+    }
+
+    @Test
+    void missingTlsMaterialFailsStartupWhenSecureEnabled() throws Exception {
+        int udpPort = pickFreePort();
+        int dotPort = pickFreePort();
+        Path configFile = tempDir.resolve("secure-missing-cert.yaml");
+        Files.writeString(configFile, """
+                server:
+                  bindAddress: 127.0.0.1
+                  udpPort: %d
+                  tcpPort: 0
+                  tls:
+                    certFile: %s
+                    keyFile: %s
+                  dot:
+                    enabled: true
+                    port: %d
+                upstreams:
+                  - address: 127.0.0.1:1
+                    protocol: UDP
+                web:
+                  enabled: false
+                """.formatted(udpPort, tempDir.resolve("no-such-cert.pem"),
+                tempDir.resolve("no-such-key.pem"), dotPort), StandardCharsets.UTF_8);
+
+        DnsGatewayApplication app = DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .build();
+        assertThrows(RuntimeException.class, app::start);
+        assertFalse(app.isStarted());
+        assertNull(app.dotServer());
+        // UDP 端口已在失败回滚中释放
+        try (DatagramSocket probe = new DatagramSocket(new InetSocketAddress("127.0.0.1", udpPort))) {
+            assertTrue(probe.isBound());
+        }
+    }
+
+    @Test
+    void secureHostnameMatchingSanStartsSuccessfully() throws Exception {
+        int udpPort = pickFreePort();
+        int dotPort = pickFreePort();
+        SecureDnsTestSupport.PemFiles pem = SecureDnsTestSupport.writePemFiles(tempDir, "gw-hostname-ok");
+        Path configFile = tempDir.resolve("secure-hostname-ok.yaml");
+        Files.writeString(configFile, """
+                server:
+                  bindAddress: 127.0.0.1
+                  udpPort: %d
+                  tcpPort: 0
+                  hostname: localhost
+                  tls:
+                    certFile: %s
+                    keyFile: %s
+                  dot:
+                    enabled: true
+                    port: %d
+                upstreams:
+                  - address: 127.0.0.1:1
+                    protocol: UDP
+                cache:
+                  enabled: false
+                logging:
+                  queryLogEnabled: false
+                web:
+                  enabled: false
+                """.formatted(udpPort, pem.certFile(), pem.keyFile(), dotPort), StandardCharsets.UTF_8);
+
+        DnsGatewayApplication app = DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .build();
+        app.start();
+        try {
+            assertTrue(app.isStarted());
+            assertNotNull(app.dotServer());
+            assertEquals("localhost", app.configManager().load().server().hostname());
+        } finally {
+            app.close();
+        }
+    }
+
+    @Test
+    void secureHostnameMismatchFailsStartupAndRollsBack() throws Exception {
+        int udpPort = pickFreePort();
+        int dotPort = pickFreePort();
+        SecureDnsTestSupport.PemFiles pem = SecureDnsTestSupport.writePemFiles(tempDir, "gw-mismatch");
+        Path configFile = tempDir.resolve("secure-mismatch.yaml");
+        Files.writeString(configFile, """
+                server:
+                  bindAddress: 127.0.0.1
+                  udpPort: %d
+                  tcpPort: 0
+                  hostname: dns.example.com
+                  tls:
+                    certFile: %s
+                    keyFile: %s
+                  dot:
+                    enabled: true
+                    port: %d
+                upstreams:
+                  - address: 127.0.0.1:1
+                    protocol: UDP
+                web:
+                  enabled: false
+                """.formatted(udpPort, pem.certFile(), pem.keyFile(), dotPort), StandardCharsets.UTF_8);
+
+        DnsGatewayApplication app = DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .build();
+        DnsGatewayApplication.GatewayStartupException e = assertThrows(
+                DnsGatewayApplication.GatewayStartupException.class, app::start);
+        assertTrue(e.getMessage().contains("server.hostname=dns.example.com"),
+                "错误信息应指出未覆盖域名: " + e.getMessage());
+        assertTrue(e.getMessage().contains("localhost"), "错误信息应列出证书实际域名: " + e.getMessage());
+        assertFalse(app.isStarted());
+        assertNull(app.dotServer());
+        try (DatagramSocket probe = new DatagramSocket(new InetSocketAddress("127.0.0.1", udpPort))) {
+            assertTrue(probe.isBound());
+        }
     }
 
     private Path writeConfig(int udpPort, int tcpPort, int webPort, boolean webEnabled)

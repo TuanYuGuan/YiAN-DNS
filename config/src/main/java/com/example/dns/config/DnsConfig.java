@@ -51,12 +51,29 @@ public record DnsConfig(
                 WebConfig.defaults(), Map.of());
     }
 
-    public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads) {
+    public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
+                               String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq) {
         public ServerConfig {
             bindAddress = bindAddress == null || bindAddress.isBlank() ? "0.0.0.0" : bindAddress;
+            hostname = hostname == null ? "" : hostname.trim();
             if (threads <= 0) {
                 threads = Math.max(4, Runtime.getRuntime().availableProcessors());
             }
+            tls = tls == null ? TlsConfig.defaults() : tls;
+            dot = dot == null ? DotConfig.defaults() : dot;
+            doh = doh == null ? DohConfig.defaults() : doh;
+            doq = doq == null ? DoqConfig.defaults() : doq;
+        }
+
+        public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
+                            TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq) {
+            this(bindAddress, udpPort, tcpPort, threads, "", tls, dot, doh, doq);
+        }
+
+
+        public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads) {
+            this(bindAddress, udpPort, tcpPort, threads,
+                    TlsConfig.defaults(), DotConfig.defaults(), DohConfig.defaults(), DoqConfig.defaults());
         }
 
         public ServerConfig(String bindAddress, int udpPort, int tcpPort) {
@@ -65,6 +82,62 @@ public record DnsConfig(
 
         public static ServerConfig defaults() {
             return new ServerConfig("0.0.0.0", 53, 53, 0);
+        }
+    }
+
+    /** 安全传输证书材料路径：PEM 全链证书 + PEM 私钥，统一放运行目录 TLS/ 下。 */
+    public record TlsConfig(String certFile, String keyFile) {
+        public TlsConfig {
+            certFile = certFile == null || certFile.isBlank() ? "TLS/fullchain.pem" : certFile.trim();
+            keyFile = keyFile == null || keyFile.isBlank() ? "TLS/privkey.pem" : keyFile.trim();
+        }
+
+        public static TlsConfig defaults() {
+            return new TlsConfig("TLS/fullchain.pem", "TLS/privkey.pem");
+        }
+    }
+
+    /** DoT 服务端（RFC 7858）：TCP + TLS，默认端口 853。 */
+    public record DotConfig(boolean enabled, int port) {
+        public DotConfig {
+            if (port <= 0) {
+                port = 853;
+            }
+        }
+
+        public static DotConfig defaults() {
+            return new DotConfig(false, 853);
+        }
+    }
+
+    /** DoH 服务端（RFC 8484）：HTTPS (HTTP/2)，默认端口 443，路径须以 / 开头。 */
+    public record DohConfig(boolean enabled, int port, String path) {
+        public DohConfig {
+            if (port <= 0) {
+                port = 443;
+            }
+            path = path == null || path.isBlank() ? "/dns-query" : path.trim();
+        }
+
+        public DohConfig(boolean enabled, int port) {
+            this(enabled, port, "/dns-query");
+        }
+
+        public static DohConfig defaults() {
+            return new DohConfig(false, 443, "/dns-query");
+        }
+    }
+
+    /** DoQ 服务端（RFC 9250）：QUIC (UDP)，默认端口 853，可与 DoT 同端口共存。 */
+    public record DoqConfig(boolean enabled, int port) {
+        public DoqConfig {
+            if (port <= 0) {
+                port = 853;
+            }
+        }
+
+        public static DoqConfig defaults() {
+            return new DoqConfig(false, 853);
         }
     }
 
@@ -196,11 +269,26 @@ public record DnsConfig(
 
     public Map<String, Object> toTree() {
         Map<String, Object> tree = new LinkedHashMap<>();
-        tree.put("server", new LinkedHashMap<>(Map.of(
-                "bindAddress", server.bindAddress(),
-                "udpPort", server.udpPort(),
-                "tcpPort", server.tcpPort(),
-                "threads", server.threads())));
+        Map<String, Object> serverNode = new LinkedHashMap<>();
+        serverNode.put("bindAddress", server.bindAddress());
+        serverNode.put("udpPort", server.udpPort());
+        serverNode.put("tcpPort", server.tcpPort());
+        serverNode.put("threads", server.threads());
+        serverNode.put("hostname", server.hostname());
+        serverNode.put("tls", new LinkedHashMap<>(Map.of(
+                "certFile", server.tls().certFile(),
+                "keyFile", server.tls().keyFile())));
+        serverNode.put("dot", new LinkedHashMap<>(Map.of(
+                "enabled", server.dot().enabled(),
+                "port", server.dot().port())));
+        serverNode.put("doh", new LinkedHashMap<>(Map.of(
+                "enabled", server.doh().enabled(),
+                "port", server.doh().port(),
+                "path", server.doh().path())));
+        serverNode.put("doq", new LinkedHashMap<>(Map.of(
+                "enabled", server.doq().enabled(),
+                "port", server.doq().port())));
+        tree.put("server", serverNode);
         List<Map<String, Object>> upstreamNodes = new ArrayList<>();
         for (UpstreamEntry entry : upstreams) {
             Map<String, Object> node = new LinkedHashMap<>();

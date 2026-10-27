@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>YiAn1.0.0-RC1</version>
+        <version>1.0.1_RC1</version>
     </parent>
     <artifactId>dns-proxy</artifactId>
     <name>DNS Proxy</name>
@@ -51,6 +51,29 @@
         <dependency>
             <groupId>com.example.dns</groupId>
             <artifactId>web-admin</artifactId>
+        </dependency>
+        <!-- DoT/DoH 服务端：Netty 纯 Java 传输层 + HTTP/2；TLS 使用 JDK SSLContext（不引入 tcnative/BoringSSL） -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-handler</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-codec-http</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-codec-http2</artifactId>
+        </dependency>
+        <!-- DoQ 服务端：Kwik 纯 Java QUIC（无任何 native 库，一次打包全平台直接运行） -->
+        <dependency>
+            <groupId>tech.kwik</groupId>
+            <artifactId>kwik</artifactId>
+        </dependency>
+        <!-- PEM 证书/私钥解析（PKCS#8 + PKCS#1），供 TlsMaterialLoader 使用 -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>

@@ -1,0 +1,252 @@
+package com.example.dns.proxy.secure;
+
+import com.example.dns.api.DnsResponse;
+import com.example.dns.core.codec.DnsjavaCodec;
+import com.example.dns.core.response.ResponseFactory;
+import com.example.dns.metrics.InMemoryMetricsRegistry;
+import com.example.dns.proxy.DnsGatewayApplication;
+import com.example.dns.proxy.DnsHandlerPipeline;
+import com.example.dns.proxy.DnsServerHandler;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.xbill.DNS.DClass;
+
+import org.xbill.DNS.Message;
+import org.xbill.DNS.Name;
+import org.xbill.DNS.Record;
+import org.xbill.DNS.Section;
+import org.xbill.DNS.Type;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class DoTServerTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void answersQueryOverTls() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            assertTrue(server.isRunning());
+            assertEquals("DoT", server.protocol());
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(5_000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                byte[] query = buildQuery().toWire();
+                out.writeShort(query.length);
+                out.write(query);
+                out.flush();
+                int length = in.readUnsignedShort();
+                assertTrue(length > 0, "响应帧长度应为正");
+                byte[] payload = new byte[length];
+                in.readFully(payload);
+                Message response = new Message(payload);
+                assertEquals(0, response.getHeader().getRcode(), "应为 NOERROR");
+                assertEquals(1, response.getSection(Section.ANSWER).size(), "应含 1 条答案");
+                assertEquals("1.2.3.4", response.getSection(Section.ANSWER).get(0).rdataToString());
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void supportsMultipleQueriesOnOneConnection() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(5_000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                for (int i = 0; i < 3; i++) {
+                    Message request = buildQuery();
+                    byte[] query = request.toWire();
+                    out.writeShort(query.length);
+                    out.write(query);
+                    out.flush();
+                    int length = in.readUnsignedShort();
+                    byte[] payload = new byte[length];
+                    in.readFully(payload);
+                    Message response = new Message(payload);
+                    assertEquals(0, response.getHeader().getRcode());
+                    assertEquals(request.getHeader().getID(), response.getHeader().getID(),
+                            "响应应匹配请求 ID");
+                }
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void idleConnectionIsClosed() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial(), 1);
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(5_000);
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                boolean closed;
+                try {
+                    closed = in.read() == -1;
+                } catch (IOException expected) {
+                    closed = true;
+                }
+                assertTrue(closed, "空闲连接应被服务端关闭");
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void zeroLengthFrameClosesConnection() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(5_000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                out.writeShort(0);
+                out.flush();
+                boolean closed;
+                try {
+                    closed = in.read() == -1;
+                } catch (IOException expected) {
+                    closed = true;
+                }
+                assertTrue(closed, "零长度帧应导致服务端关闭连接");
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void portInUseFailsFast() throws Exception {
+        int port = pickFreePort();
+        try (ServerSocket occupied = new ServerSocket()) {
+            occupied.bind(new InetSocketAddress("127.0.0.1", port));
+            DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", port),
+                    newHandler(), generateTlsMaterial());
+            assertThrows(DnsGatewayApplication.PortInUseException.class, server::start);
+            server.stop();
+        }
+    }
+
+    @Test
+    void stopIsIdempotentAndReleasesPort() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        server.start();
+        int port = server.localAddress().getPort();
+        server.stop();
+        server.stop();
+        try (ServerSocket rebound = new ServerSocket()) {
+            rebound.bind(new InetSocketAddress("127.0.0.1", port));
+        }
+    }
+
+    private static DnsServerHandler newHandler() {
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(
+                null, null,
+                request -> CompletableFuture.completedFuture(
+                        ResponseFactory.noerror(request.id(),
+                                ResponseFactory.a(request.normalizedQname(), 60, "1.2.3.4"))),
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+        return new DnsServerHandler(new DnsjavaCodec(), pipeline);
+    }
+
+    private static Message buildQuery() {
+        Record question = Record.newRecord(
+                Name.fromConstantString("www.example.com."), Type.A, DClass.IN);
+        return Message.newQuery(question);
+    }
+
+    private TlsMaterial generateTlsMaterial() throws Exception {
+        Path keyStorePath = tempDir.resolve("dot-test-" + System.nanoTime() + ".p12");
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        String keytool = Path.of(System.getProperty("java.home"), "bin",
+                windows ? "keytool.exe" : "keytool").toString();
+        Process process = new ProcessBuilder(keytool, "-genkeypair", "-alias", "dot-test",
+                        "-keyalg", "RSA", "-keysize", "2048", "-storetype", "PKCS12",
+                        "-keystore", keyStorePath.toString(), "-storepass", "changeit",
+                        "-keypass", "changeit", "-validity", "1", "-dname", "CN=localhost")
+                .redirectErrorStream(true)
+                .start();
+        int exit = process.waitFor();
+        assertEquals(0, exit, "keytool 生成测试证书失败: "
+                + new String(process.getInputStream().readAllBytes()));
+        KeyStore keyStore = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(keyStorePath)) {
+            keyStore.load(in, "changeit".toCharArray());
+        }
+        PrivateKey privateKey = (PrivateKey) keyStore.getKey("dot-test", "changeit".toCharArray());
+        List<X509Certificate> chain = Arrays.stream(keyStore.getCertificateChain("dot-test"))
+                .map(X509Certificate.class::cast)
+                .toList();
+        return new TlsMaterial(privateKey, chain);
+    }
+
+    private static SSLSocket openTrustingSocket(int port) throws Exception {
+        SSLContext clientContext = SSLContext.getInstance("TLS");
+        clientContext.init(null, new TrustManager[]{new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        }}, new SecureRandom());
+        SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
+                .createSocket("127.0.0.1", port);
+        socket.setUseClientMode(true);
+        socket.startHandshake();
+        return socket;
+    }
+
+    private static int pickFreePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+}
