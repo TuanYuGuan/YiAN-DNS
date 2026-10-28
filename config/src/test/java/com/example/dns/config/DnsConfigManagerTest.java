@@ -299,7 +299,55 @@ class DnsConfigManagerTest {
         assertEquals(100_000, config.logging().maxEntries());
         assertEquals(8_192, config.logging().bufferSize());
         assertEquals("JSONL", config.logging().storageType());
-        assertEquals(7, config.logging().retentionDays());
+        assertEquals(168, config.logging().retentionHours());
+        assertEquals("data", config.storage().dataDir());
+    }
+
+    @Test
+    void 保留时长小时存储与天数兼容换算() throws Exception {
+        DnsConfig hours = DnsConfigManager.fromFiles(writeYaml("retention-hours.yaml", """
+                logging:
+                  retentionHours: 720
+                """)).load();
+        assertEquals(720, hours.logging().retentionHours(), "自定义小时数应原样存储");
+
+        DnsConfig days = DnsConfigManager.fromFiles(writeYaml("retention-days.yaml", """
+                logging:
+                  retentionDays: 30
+                """)).load();
+        assertEquals(720, days.logging().retentionHours(), "旧 retentionDays=30 应换算为 720 小时存储");
+
+
+        assertEquals("30 天", RetentionFormatter.format(720));
+        assertEquals("1 天", RetentionFormatter.format(24));
+        assertEquals("1 天", RetentionFormatter.format(12), "不足一天按一天显示");
+        assertEquals("90 天", RetentionFormatter.format(2160));
+        assertEquals("7 天", RetentionFormatter.format(168));
+        assertEquals("1 天 6 小时", RetentionFormatter.format(30));
+    }
+
+    @Test
+    void 存储目录配置映射() throws Exception {
+        DnsConfig config = DnsConfigManager.fromFiles(writeYaml("storage.yaml", """
+                storage:
+                  dataDir: /var/lib/dns-gateway
+                logging:
+                  queryLogPath: querylog
+                """)).load();
+        assertEquals("/var/lib/dns-gateway", config.storage().dataDir());
+        assertEquals("querylog", config.logging().queryLogPath());
+        assertEquals("/var/lib/dns-gateway", config.toTree().get("storage") instanceof java.util.Map<?, ?> storage
+                ? storage.get("dataDir") : null);
+    }
+
+    @Test
+    void 旧查询日志路径前缀自动剥离() throws Exception {
+        DnsConfig config = DnsConfigManager.fromFiles(writeYaml("legacy-path.yaml", """
+                logging:
+                  queryLogPath: data/querylog
+                """)).load();
+        assertEquals("querylog", config.logging().queryLogPath(),
+                "旧 data/querylog 应剥前缀后相对 storage.dataDir 解析");
     }
 
     @Test

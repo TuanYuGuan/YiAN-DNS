@@ -1,122 +1,13 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>DNS 网关管理台</title>
-<style>
-  :root { --bg:#0f1420; --card:#1a2233; --line:#2a3550; --text:#e6ebf5; --muted:#8b96ad; --accent:#4c8dff; --ok:#3ecf8e; --bad:#ff6b6b; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
-  header { display: flex; justify-content: space-between; align-items: center; padding: 16px 28px; border-bottom: 1px solid var(--line); }
-  header h1 { font-size: 18px; font-weight: 600; }
-  header h1 span { color: var(--accent); }
-  main { max-width: 1100px; margin: 0 auto; padding: 24px 28px; display: grid; gap: 20px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
-  .card .label { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
-  .card .value { font-size: 26px; font-weight: 600; }
-  .card .value.ok { color: var(--ok); }
-  .card .value.bad { color: var(--bad); }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-  th { color: var(--muted); font-weight: 500; }
-  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
-  .tag.block { background: rgba(255,107,107,.15); color: var(--bad); }
-  .tag.cache { background: rgba(62,207,142,.15); color: var(--ok); }
-  .tag.pass { background: rgba(76,141,255,.15); color: var(--accent); }
-  form.login { max-width: 340px; margin: 12vh auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 28px; display: grid; gap: 14px; }
-  form.login input { background: var(--bg); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 10px 12px; font-size: 14px; }
-  button { background: var(--accent); border: 0; color: #fff; border-radius: 8px; padding: 10px 14px; font-size: 14px; cursor: pointer; }
-  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--muted); }
-  .row { display: flex; gap: 12px; align-items: center; }
-  .hidden { display: none !important; }
-  small.muted { color: var(--muted); }
-  textarea { width: 100%; min-height: 84px; background: var(--bg); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 10px; font-family: ui-monospace, monospace; font-size: 13px; }
-</style>
-</head>
-<body>
-<form class="login" id="loginForm" onsubmit="return login(event)">
-  <h2>管理员登录</h2>
-  <small class="muted">POST /api/auth/login · Bearer Token 鉴权</small>
-  <input id="username" placeholder="用户名" value="admin" autocomplete="username">
-  <input id="password" type="password" placeholder="密码" value="admin" autocomplete="current-password">
-  <button type="submit">登录</button>
-  <small class="muted" id="loginHint">默认 admin/admin（配置文件 web 段）</small>
-</form>
-
-<div id="app" class="hidden">
-  <header>
-    <h1>DNS <span>网关管理台</span></h1>
-    <div class="row">
-      <small class="muted" id="who"></small>
-      <button class="ghost" onclick="logout()">退出</button>
-    </div>
-  </header>
-  <main>
-    <div class="cards" id="statusCards"></div>
-    <div class="card">
-      <div class="label">热门域名 Top 10（最近 24 小时）· GET /api/stats</div>
-      <table id="topTable"><thead><tr><th>域名</th><th>次数</th></tr></thead><tbody></tbody></table>
-    </div>
-    <div class="card">
-      <div class="label">最近查询 · GET /api/queries</div>
-      <table id="queryTable"><thead><tr><th>时间</th><th>客户端</th><th>域名</th><th>类型</th><th>响应码</th><th>耗时</th><th>命中规则</th></tr></thead><tbody></tbody></table>
-    </div>
-    <div class="card">
-      <div class="label">添加过滤规则 · POST /api/rules</div>
-      <textarea id="ruleInput" placeholder="示例：||ads.example.com^&#10;示例：@@||good.example.com&#10;示例：0.0.0.0 tracker.io"></textarea>
-      <div class="row" style="margin-top:10px">
-        <select id="ruleGroup"><option value="blocklist">黑名单</option><option value="allowlist">白名单</option></select>
-        <button onclick="addRule()">提交规则</button>
-        <small class="muted" id="ruleHint"></small>
-      </div>
-    </div>
-  </main>
-</div>
-
-<script>
-let token = sessionStorage.getItem('dns_admin_token') || '';
-const api = (path, opts = {}) => fetch(path, { ...opts, headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
-
-async function login(e) {
-  e.preventDefault();
-  const res = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: username.value, password: password.value }) });
-  const body = await res.json();
-  if (!res.ok) { loginHint.textContent = body.message || '登录失败'; return false; }
-  token = body.token; sessionStorage.setItem('dns_admin_token', token);
-  showApp(); return false;
-}
-function logout() { api('/api/auth/logout', { method: 'POST' }); token = ''; sessionStorage.clear(); location.reload(); }
-
-async function showApp() {
-  loginForm.classList.add('hidden'); app.classList.remove('hidden');
-  const st = await (await api('/api/status')).json();
-  who.textContent = st.adminUsername + ' @ ' + st.webBindAddress + ':' + st.webPort + '（DNS ' + st.dnsUdpPort + '/udp）';
-  statusCards.innerHTML = [
-    card('DNS UDP 端口', st.dnsUdpPort), card('DNS TCP 端口', st.dnsTcpPort),
-    card('Web 管理端口', st.webPort), card('上游数', st.upstreamCount),
-    card('缓存条目', st.cacheEnabled ? (st.cacheSize + ' / ' + st.cacheMaxEntries) : '已禁用'), card('运行时长(s)', st.uptimeSeconds),
-  ].join('');
-  const stats = await (await api('/api/stats?topN=10')).json();
-  topTable.querySelector('tbody').innerHTML = (stats.topDomains || []).map(d =>
-    `<tr><td>${esc(d.qname)}</td><td>${d.count}</td></tr>`).join('') || '<tr><td colspan="2">暂无数据</td></tr>';
-  const q = await (await api('/api/queries?limit=20')).json();
-  queryTable.querySelector('tbody').innerHTML = (q.items || []).map(i => {
-    const tag = i.blocked ? '<span class="tag block">拦截</span>' : (i.fromCache ? '<span class="tag cache">缓存</span>' : '<span class="tag pass">放行</span>');
-    return `<tr><td>${new Date(i.timestampEpochMs).toLocaleTimeString()}</td><td>${esc(i.clientAddress)}</td><td>${esc(i.qname)}</td><td>${esc(i.qtype)}</td><td>${esc(i.rcode)} ${tag}</td><td>${i.elapsedMs}ms</td><td>${esc(i.matchedRule || '-')}</td></tr>`;
-  }).join('') || '<tr><td colspan="7">暂无查询</td></tr>';
-}
-function card(label, value) { return `<div class="card"><div class="label">${label}</div><div class="value">${value}</div></div>`; }
-function esc(s) { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
-async function addRule() {
-  const res = await api('/api/rules', { method: 'POST', body: JSON.stringify({ content: ruleInput.value, group: ruleGroup.value }) });
-  const body = await res.json();
-  ruleHint.textContent = (body.accepted ? '✓ ' : '✗ ') + body.message;
-  if (body.accepted) { ruleInput.value = ''; }
-}
-if (token) showApp();
-</script>
-</body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>易安云网联DNS网关控制台</title>
+    <script type="module" crossorigin src="./assets/index-BYTpzxP0.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-Cz8Od_p_.css">
+  </head>
+  <body>
+    <div id="app"></div>
+  </body>
 </html>

@@ -18,6 +18,7 @@ import java.util.concurrent.TimeoutException;
 public final class DnsServerHandler {
 
     private static final long HANDLER_TIMEOUT_SECONDS = 10;
+    static final String ATTR_TRANSPORT_PROTOCOL = "transport.protocol";
 
     private final DnsCodec codec;
     private final DnsHandlerPipeline pipeline;
@@ -28,6 +29,11 @@ public final class DnsServerHandler {
     }
 
     public byte[] process(byte[] payload, InetSocketAddress client) {
+        return process(payload, client, null);
+    }
+
+    /** 携带传输协议（UDP/TCP/DoT/DoH/DoQ）处理：写入 exchange 上下文供指标协议占比打点。 */
+    public byte[] process(byte[] payload, InetSocketAddress client, String protocol) {
         DnsRequest request;
         try {
             request = codec.decodeQuery(payload, client.getAddress().getHostAddress(),
@@ -36,6 +42,9 @@ public final class DnsServerHandler {
             return minimalFormerr(payload);
         }
         DnsExchange exchange = new DnsExchange(request, client);
+        if (protocol != null && !protocol.isBlank()) {
+            exchange.attribute(ATTR_TRANSPORT_PROTOCOL, protocol);
+        }
         DnsResponse response;
         try {
             response = pipeline.handle(exchange)

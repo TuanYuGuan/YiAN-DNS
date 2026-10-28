@@ -26,6 +26,7 @@ public final class QueryLogService implements QueryLogWriter {
 
     private static final long HOUR_MS = 3_600_000L;
     private static final int BUCKET_COUNT = 24;
+    private static final long PURGE_INTERVAL_MS = 3_600_000L;
 
     private final QueryLogConfig config;
     private final QueryLogStore store;
@@ -39,6 +40,7 @@ public final class QueryLogService implements QueryLogWriter {
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final Thread worker;
     private final HourBucket[] buckets = new HourBucket[BUCKET_COUNT];
+    private volatile long lastPurgeEpochMs;
 
     private QueryLogService(QueryLogConfig config, QueryLogStore store) {
         this.config = config;
@@ -48,6 +50,7 @@ public final class QueryLogService implements QueryLogWriter {
         for (int i = 0; i < BUCKET_COUNT; i++) {
             buckets[i] = new HourBucket();
         }
+        this.lastPurgeEpochMs = System.currentTimeMillis();
         this.worker = Thread.ofVirtual().name("querylog-writer").start(this::drainLoop);
     }
 
@@ -106,6 +109,7 @@ public final class QueryLogService implements QueryLogWriter {
         long cached = 0;
         long nx = 0;
         Map<String, LongAdder> merged = new ConcurrentHashMap<>();
+        Map<String, LongAdder> mergedBlocked = new ConcurrentHashMap<>();
         for (HourBucket bucket : buckets) {
             long hour = bucket.hour;
             if (hour < oldestHour || hour > currentHour) {
@@ -118,14 +122,13 @@ public final class QueryLogService implements QueryLogWriter {
             for (Map.Entry<String, LongAdder> e : bucket.domains.entrySet()) {
                 merged.computeIfAbsent(e.getKey(), k -> new LongAdder()).add(e.getValue().sum());
             }
+            for (Map.Entry<String, LongAdder> e : bucket.blockedDomains.entrySet()) {
+                mergedBlocked.computeIfAbsent(e.getKey(), k -> new LongAdder()).add(e.getValue().sum());
+            }
         }
         int limit = Math.max(0, topN);
-        List<QueryLogStats.TopDomain> top = merged.entrySet().stream()
-                .sorted(Map.Entry.<String, LongAdder>comparingByValue(Comparator.comparingLong(LongAdder::sum))
-                        .reversed().thenComparing(Map.Entry.comparingByKey()))
-                .limit(limit)
-                .map(e -> new QueryLogStats.TopDomain(e.getKey(), e.getValue().sum()))
-                .toList();
+        List<QueryLogStats.TopDomain> top = toTopDomains(merged, limit);
+        List<QueryLogStats.TopDomain> topBlocked = toTopDomains(mergedBlocked, limit);
         return new QueryLogStats(
                 oldestHour * HOUR_MS,
                 (currentHour + 1) * HOUR_MS,
@@ -133,7 +136,16 @@ public final class QueryLogService implements QueryLogWriter {
                 allTimeTotal.sum(), allTimeBlocked.sum(),
                 Math.min(ringSize.get(), ring.length),
                 droppedByBuffer.get(),
-                top);
+                top, topBlocked);
+    }
+
+    private static List<QueryLogStats.TopDomain> toTopDomains(Map<String, LongAdder> merged, int limit) {
+        return merged.entrySet().stream()
+                .sorted(Map.Entry.<String, LongAdder>comparingByValue(Comparator.comparingLong(LongAdder::sum))
+                        .reversed().thenComparing(Map.Entry.comparingByKey()))
+                .limit(limit)
+                .map(e -> new QueryLogStats.TopDomain(e.getKey(), e.getValue().sum()))
+                .toList();
     }
 
     public List<QueryLogEntry> recentEntries(int limit) {
@@ -204,6 +216,7 @@ public final class QueryLogService implements QueryLogWriter {
                 if (first == null) {
                     if (store != null) {
                         store.flush();
+                        maybePurge();
                     }
                     continue;
                 }
@@ -228,6 +241,19 @@ public final class QueryLogService implements QueryLogWriter {
         }
     }
 
+    /** 运行期周期清理：每小时由写线程触发一次过期文件删除（构造时已清理一次）。 */
+    private void maybePurge() {
+        long now = System.currentTimeMillis();
+        if (now - lastPurgeEpochMs < PURGE_INTERVAL_MS) {
+            return;
+        }
+        lastPurgeEpochMs = now;
+        try {
+            store.purge();
+        } catch (IOException ignored) {
+        }
+    }
+
     private void writeOne(QueryLogEntry entry) {
         if (store == null) {
             return;
@@ -245,6 +271,7 @@ public final class QueryLogService implements QueryLogWriter {
         private final LongAdder cached = new LongAdder();
         private final LongAdder nx = new LongAdder();
         private final Map<String, LongAdder> domains = new ConcurrentHashMap<>();
+        private final Map<String, LongAdder> blockedDomains = new ConcurrentHashMap<>();
 
         void reset(long hourEpoch) {
             hour = Long.MIN_VALUE;
@@ -253,6 +280,7 @@ public final class QueryLogService implements QueryLogWriter {
             cached.reset();
             nx.reset();
             domains.clear();
+            blockedDomains.clear();
             hour = hourEpoch;
         }
 
@@ -260,6 +288,7 @@ public final class QueryLogService implements QueryLogWriter {
             total.increment();
             if (entry.blocked()) {
                 blocked.increment();
+                blockedDomains.computeIfAbsent(entry.qname(), k -> new LongAdder()).increment();
             }
             if (entry.fromCache()) {
                 cached.increment();

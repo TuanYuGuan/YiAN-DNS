@@ -31,10 +31,13 @@
     "defaultTtlSeconds": 300,
     "negativeTtlSeconds": 60
   },
+  "storage": {
+    "dataDir": "data"
+  },
   "logging": {
     "queryLogEnabled": true,
-    "queryLogPath": "data/querylog",
-    "retentionDays": 7,
+    "queryLogPath": "querylog",
+    "retentionHours": 168,
     "maxEntries": 100000,
     "bufferSize": 8192,
     "storageType": "JSONL",

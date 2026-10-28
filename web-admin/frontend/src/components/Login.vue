@@ -1,0 +1,118 @@
+<template>
+  <div class="login-page">
+    <div class="login-card">
+      <div class="login-logo">易安云网联<span>DNS网关控制台</span></div>
+      <div class="login-sub">管理员登录</div>
+      <el-form @submit.prevent="onSubmit">
+        <el-input
+          v-model="username"
+          placeholder="用户名"
+          autocomplete="username"
+          size="large"
+        />
+        <el-input
+          v-model="password"
+          type="password"
+          placeholder="密码"
+          show-password
+          autocomplete="current-password"
+          size="large"
+          @keyup.enter="onSubmit"
+        />
+        <el-button
+          type="primary"
+          size="large"
+          class="login-btn"
+          :loading="loading"
+          native-type="submit"
+          @click="onSubmit"
+        >
+          登录
+        </el-button>
+      </el-form>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { setToken } from '../api/http.js'
+
+const emit = defineEmits(['success'])
+
+const username = ref('admin')
+const password = ref('')
+const loading = ref(false)
+
+async function onSubmit() {
+  if (loading.value) return
+  if (!username.value || !password.value) {
+    ElMessage.warning('请输入用户名和密码')
+    return
+  }
+  loading.value = true
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: username.value, password: password.value })
+    })
+    if (!res.ok) {
+      ElMessage.error('账号或密码错误')
+      return
+    }
+    const data = await res.json()
+    if (!data || !data.token) {
+      ElMessage.error('登录响应缺少 Token')
+      return
+    }
+    setToken(data.token)
+    emit('success')
+  } catch (e) {
+    console.error('[DNS控制台] 登录请求失败:', e)
+    ElMessage.error('网络异常，请稍后重试')
+  } finally {
+    loading.value = false
+  }
+}
+</script>
+
+<style scoped>
+.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #f5f7fb;
+}
+.login-card {
+  width: 360px;
+  background: #fff;
+  border: 1px solid #eef2f7;
+  border-radius: 14px;
+  padding: 36px 32px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+.login-logo {
+  font-size: 17px;
+  font-weight: 700;
+  color: #0f172a;
+  text-align: center;
+}
+.login-logo span {
+  color: #3b82f6;
+}
+.login-sub {
+  margin: 6px 0 24px;
+  text-align: center;
+  font-size: 13px;
+  color: #64748b;
+}
+.login-card :deep(.el-input) {
+  margin-bottom: 14px;
+}
+.login-btn {
+  width: 100%;
+}
+</style>

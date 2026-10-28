@@ -18,7 +18,7 @@ public final class QueryLogStores {
         }
         return switch (config.storageType()) {
             case QueryLogConfig.STORAGE_MEMORY -> new MemoryQueryLogStore();
-            default -> new JsonFileQueryLogStore(Path.of(config.path()), config.retentionDays());
+            default -> new JsonFileQueryLogStore(Path.of(config.path()), config.retentionHours());
         };
     }
 }

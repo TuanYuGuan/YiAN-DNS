@@ -180,6 +180,10 @@ public final class DnsHandlerPipeline {
                                DnsResponse response, long startMs) {
         long elapsed = System.currentTimeMillis() - startMs;
         metrics.recordLatency("dns.query.latency", elapsed);
+        Object protocol = exchange.attribute(DnsServerHandler.ATTR_TRANSPORT_PROTOCOL);
+        if (protocol instanceof String transport && !transport.isBlank()) {
+            metrics.incrementCounter("dns.protocol", transport);
+        }
         DnsResponse enriched = new DnsResponse(
                 response.requestId(), response.rcode(), response.answers(),
                 response.fromCache(), response.upstreamAddress(), elapsed);

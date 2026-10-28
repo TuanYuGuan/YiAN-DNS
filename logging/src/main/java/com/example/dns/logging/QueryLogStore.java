@@ -13,6 +13,10 @@ public interface QueryLogStore extends AutoCloseable {
     default void flush() throws IOException {
     }
 
+    /** 清理超过保留时长（按小时计）的旧数据；默认空实现（内存存储无需清理）。 */
+    default void purge() throws IOException {
+    }
+
     @Override
     void close() throws IOException;
 }

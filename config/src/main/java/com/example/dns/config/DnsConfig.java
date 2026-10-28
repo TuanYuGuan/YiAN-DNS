@@ -8,11 +8,12 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * 全局配置契约：server / upstreams / filter / cache / logging / web / plugins。
+ * 全局配置契约：server / storage / upstreams / filter / cache / logging / web / plugins。
  * 每个子模型自带默认值与轻校验；启动级强校验由 ConfigValidator 统一执行。
  */
 public record DnsConfig(
         ServerConfig server,
+        StorageConfig storage,
         List<UpstreamEntry> upstreams,
         FilterConfig filter,
         CacheConfig cache,
@@ -22,6 +23,7 @@ public record DnsConfig(
 ) {
     public DnsConfig {
         Objects.requireNonNull(server, "server");
+        storage = storage == null ? StorageConfig.defaults() : storage;
         upstreams = upstreams == null ? List.of() : List.copyOf(upstreams);
         filter = filter == null ? FilterConfig.defaults() : filter;
         cache = cache == null ? CacheConfig.defaults() : cache;
@@ -33,7 +35,8 @@ public record DnsConfig(
     public DnsConfig(ServerConfig server, List<UpstreamEntry> upstreams,
                      List<String> blocklistPaths, List<String> allowlistPaths,
                      CacheConfig cache, LoggingConfig logging, WebConfig web) {
-        this(server, upstreams, new FilterConfig(blocklistPaths, allowlistPaths, List.of(), List.of()),
+        this(server, StorageConfig.defaults(), upstreams,
+                new FilterConfig(blocklistPaths, allowlistPaths, List.of(), List.of()),
                 cache, logging, web, Map.of());
     }
 
@@ -46,7 +49,8 @@ public record DnsConfig(
     }
 
     public static DnsConfig defaults() {
-        return new DnsConfig(ServerConfig.defaults(), List.of(UpstreamEntry.defaults()),
+        return new DnsConfig(ServerConfig.defaults(), StorageConfig.defaults(),
+                List.of(UpstreamEntry.defaults()),
                 FilterConfig.defaults(), CacheConfig.defaults(), LoggingConfig.defaults(),
                 WebConfig.defaults(), Map.of());
     }
@@ -141,6 +145,20 @@ public record DnsConfig(
         }
     }
 
+    /**
+     * 数据存储根目录：查询日志等数据的落盘基准。
+     * 相对路径以 Jar 包所在目录为基准解析（跨平台，不硬编码盘符）；绝对路径直接使用。
+     */
+    public record StorageConfig(String dataDir) {
+        public StorageConfig {
+            dataDir = dataDir == null || dataDir.isBlank() ? "data" : dataDir.trim();
+        }
+
+        public static StorageConfig defaults() {
+            return new StorageConfig("data");
+        }
+    }
+
     public record UpstreamEntry(String address, String protocol, int weight) {
         public UpstreamEntry {
             Objects.requireNonNull(address, "address");
@@ -206,19 +224,25 @@ public record DnsConfig(
         }
     }
 
+    /**
+     * 查询日志配置：保留时长统一以小时为单位存储（retentionHours），
+     * 如 24=1天、168=7天、720=30天、2160=90天；终端显示换算见 {@link RetentionFormatter}。
+     */
     public record LoggingConfig(
             boolean queryLogEnabled,
             String queryLogPath,
-            int retentionDays,
+            int retentionHours,
             String level,
             int maxEntries,
             int bufferSize,
             String storageType
     ) {
+        public static final int DEFAULT_RETENTION_HOURS = 168;
+
         public LoggingConfig {
-            queryLogPath = queryLogPath == null || queryLogPath.isBlank() ? "data/querylog" : queryLogPath;
-            if (retentionDays <= 0) {
-                retentionDays = 7;
+            queryLogPath = queryLogPath == null || queryLogPath.isBlank() ? "querylog" : queryLogPath;
+            if (retentionHours <= 0) {
+                retentionHours = DEFAULT_RETENTION_HOURS;
             }
             level = level == null || level.isBlank() ? "INFO" : level.trim().toUpperCase(Locale.ROOT);
             if (maxEntries <= 0) {
@@ -231,16 +255,19 @@ public record DnsConfig(
                     ? "JSONL" : storageType.trim().toUpperCase(Locale.ROOT);
         }
 
+        /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
         public LoggingConfig(boolean queryLogEnabled, String queryLogPath, int retentionDays, String level) {
-            this(queryLogEnabled, queryLogPath, retentionDays, level, 100_000, 8_192, "JSONL");
+            this(queryLogEnabled, queryLogPath, retentionDays * 24, level, 100_000, 8_192, "JSONL");
         }
 
+        /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
         public LoggingConfig(boolean queryLogEnabled, String queryLogPath, int retentionDays) {
             this(queryLogEnabled, queryLogPath, retentionDays, "INFO");
         }
 
         public static LoggingConfig defaults() {
-            return new LoggingConfig(true, "data/querylog", 7, "INFO", 100_000, 8_192, "JSONL");
+            return new LoggingConfig(true, "querylog", DEFAULT_RETENTION_HOURS,
+                    "INFO", 100_000, 8_192, "JSONL");
         }
     }
 
@@ -289,6 +316,9 @@ public record DnsConfig(
                 "enabled", server.doq().enabled(),
                 "port", server.doq().port())));
         tree.put("server", serverNode);
+        Map<String, Object> storageNode = new LinkedHashMap<>();
+        storageNode.put("dataDir", storage.dataDir());
+        tree.put("storage", storageNode);
         List<Map<String, Object>> upstreamNodes = new ArrayList<>();
         for (UpstreamEntry entry : upstreams) {
             Map<String, Object> node = new LinkedHashMap<>();
@@ -321,7 +351,7 @@ public record DnsConfig(
         Map<String, Object> loggingNode = new LinkedHashMap<>();
         loggingNode.put("queryLogEnabled", logging.queryLogEnabled());
         loggingNode.put("queryLogPath", logging.queryLogPath());
-        loggingNode.put("retentionDays", logging.retentionDays());
+        loggingNode.put("retentionHours", logging.retentionHours());
         loggingNode.put("maxEntries", logging.maxEntries());
         loggingNode.put("bufferSize", logging.bufferSize());
         loggingNode.put("storageType", logging.storageType());

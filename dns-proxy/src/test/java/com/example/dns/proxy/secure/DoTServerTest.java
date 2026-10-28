@@ -111,7 +111,7 @@ class DoTServerTest {
     @Test
     void idleConnectionIsClosed() throws Exception {
         DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
-                newHandler(), generateTlsMaterial(), 1);
+                newHandler(), generateTlsMaterial(), 1, null);
         try {
             server.start();
             try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {

@@ -132,11 +132,17 @@ class QueryLogServiceTest {
     void configNormalizesInvalidValues() {
         QueryLogConfig config = new QueryLogConfig(true, " ", -1, -5, -5, "unknown");
         assertEquals("data/querylog", config.path());
-        assertEquals(7, config.retentionDays());
+        assertEquals(168, config.retentionHours());
         assertEquals(100_000, config.maxEntries());
         assertEquals(8_192, config.bufferSize());
         assertEquals(QueryLogConfig.STORAGE_JSONL, config.storageType());
         assertTrue(config.fileBacked());
         assertFalse(QueryLogConfig.memoryOnly(10).fileBacked());
+    }
+
+    @Test
+    void dayBasedConvenienceConstructorConvertsToHours() {
+        QueryLogConfig config = new QueryLogConfig(true, "data/querylog", 30);
+        assertEquals(720, config.retentionHours(), "30 天应换算为 720 小时存储");
     }
 }

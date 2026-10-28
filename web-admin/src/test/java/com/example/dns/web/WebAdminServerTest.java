@@ -226,4 +226,34 @@ class WebAdminServerTest {
         assertTrue(response.headers().firstValue("Content-Type").orElse("").startsWith("text/html"));
         assertTrue(response.body().contains("<!DOCTYPE html>"));
     }
+
+    @Test
+    void bundledAssetsServedWithoutAuth() throws Exception {
+        Path assetsDir = Path.of("src", "main", "resources", "static", "assets");
+        String fileName;
+        try (var stream = java.nio.file.Files.list(assetsDir)) {
+            fileName = stream.map(p -> p.getFileName().toString())
+                    .filter(n -> n.endsWith(".js"))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("static/assets 下应有构建产物 js"));
+        }
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/assets/" + fileName))
+                .GET().build();
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode());
+        assertTrue(response.headers().firstValue("Content-Type").orElse("")
+                .startsWith("application/javascript"));
+        assertFalse(response.body().isEmpty());
+    }
+
+    @Test
+    void unknownOrUnsafeAssetPathsReturn404() throws Exception {
+        HttpRequest missing = HttpRequest.newBuilder(URI.create(baseUrl + "/assets/no-such.js"))
+                .GET().build();
+        assertEquals(404, client.send(missing, HttpResponse.BodyHandlers.ofString()).statusCode());
+
+        HttpRequest traversal = HttpRequest.newBuilder(URI.create(baseUrl + "/assets/../index.html"))
+                .GET().build();
+        assertEquals(404, client.send(traversal, HttpResponse.BodyHandlers.ofString()).statusCode());
+    }
 }

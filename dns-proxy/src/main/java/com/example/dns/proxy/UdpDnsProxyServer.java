@@ -67,7 +67,7 @@ public final class UdpDnsProxyServer implements DnsProxyServer {
     }
 
     private void handle(byte[] payload, InetSocketAddress client) {
-        byte[] encoded = handler.process(payload, client);
+        byte[] encoded = handler.process(payload, client, "UDP");
         if (encoded == null || !running || socket.isClosed()) {
             return;
         }

@@ -3,6 +3,7 @@ package com.example.dns.upstream;
 import com.example.dns.api.DnsErrorCode;
 import com.example.dns.api.DnsRequest;
 import com.example.dns.api.DnsResponse;
+import com.example.dns.metrics.MetricsRegistry;
 import com.example.dns.upstream.health.UpstreamHealth;
 import com.example.dns.upstream.selector.FailoverSelector;
 import com.example.dns.upstream.selector.PrioritySelector;
@@ -49,13 +50,24 @@ public final class UpstreamForwarder
     private final boolean ownsExecutor;
     private final Semaphore concurrency;
     private final UpstreamStats stats = new UpstreamStats();
+    private final MetricsRegistry metrics;
 
     public UpstreamForwarder(UpstreamConfig config) {
-        this(config, DEFAULT_EXECUTOR, false);
+        this(config, null, DEFAULT_EXECUTOR, false);
+    }
+
+    public UpstreamForwarder(UpstreamConfig config, MetricsRegistry metrics) {
+        this(config, metrics, DEFAULT_EXECUTOR, false);
     }
 
     public UpstreamForwarder(UpstreamConfig config, ExecutorService executor, boolean ownsExecutor) {
+        this(config, null, executor, ownsExecutor);
+    }
+
+    public UpstreamForwarder(UpstreamConfig config, MetricsRegistry metrics,
+                             ExecutorService executor, boolean ownsExecutor) {
         this.config = Objects.requireNonNull(config, "config");
+        this.metrics = metrics;
         this.executor = Objects.requireNonNull(executor, "executor");
         this.ownsExecutor = ownsExecutor;
         this.concurrency = new Semaphore(config.maxConcurrent());
@@ -81,6 +93,9 @@ public final class UpstreamForwarder
 
     public CompletionStage<DnsResponse> resolve(DnsRequest request) {
         stats.total.increment();
+        if (metrics != null) {
+            metrics.incrementCounter("dns.upstream.queries");
+        }
         if (!concurrency.tryAcquire()) {
             stats.rejected.increment();
             return CompletableFuture.completedFuture(
@@ -178,6 +193,9 @@ public final class UpstreamForwarder
                 byte[] responseWire = candidate.transport().exchange(wire, timeout);
                 long elapsed = System.currentTimeMillis() - start;
                 stats.lastLatencyMs.set(elapsed);
+                if (metrics != null) {
+                    metrics.recordLatency("dns.upstream.latency", elapsed);
+                }
                 DnsResponse response = parser.parse(
                         responseWire, request.id(), candidate.authority(), elapsed);
                 if (isDeferrableRcode(response.rcode())) {

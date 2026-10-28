@@ -20,12 +20,19 @@ public final class ConfigValidator {
 
     public static void validate(DnsConfig config, List<ConfigError> errors) {
         validateServer(config.server(), errors);
+        validateStorage(config.storage(), errors);
         validateSecureTransports(config.server(), errors);
         validateUpstreams(config.upstreams(), errors);
         validateFilter(config.filter(), errors);
         validateCache(config.cache(), errors);
         validateLogging(config.logging(), errors);
         validateWeb(config.web(), errors);
+    }
+
+    private static void validateStorage(DnsConfig.StorageConfig storage, List<ConfigError> errors) {
+        if (storage.dataDir().isBlank()) {
+            errors.add(new ConfigError("storage.dataDir", "数据存储目录不能为空"));
+        }
     }
 
     private static void validateServer(DnsConfig.ServerConfig server, List<ConfigError> errors) {
@@ -121,8 +128,9 @@ public final class ConfigValidator {
     }
 
     private static void validateLogging(DnsConfig.LoggingConfig logging, List<ConfigError> errors) {
-        if (logging.retentionDays() <= 0) {
-            errors.add(new ConfigError("logging.retentionDays", "日志保留天数必须为正整数"));
+        if (logging.retentionHours() <= 0) {
+            errors.add(new ConfigError("logging.retentionHours",
+                    "日志保留时长（小时）必须为正整数，如 24=1天、168=7天、720=30天、2160=90天"));
         }
         if (logging.maxEntries() <= 0) {
             errors.add(new ConfigError("logging.maxEntries", "查询日志内存最大条目必须为正整数"));

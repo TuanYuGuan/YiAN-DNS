@@ -1,5 +1,6 @@
 package com.example.dns.proxy.secure;
 
+import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
 import io.netty.bootstrap.ServerBootstrap;
@@ -63,6 +64,7 @@ public final class DoHServer implements SecureDnsServer {
     private final TlsMaterial tlsMaterial;
     private final String path;
     private final int idleSeconds;
+    private final ConnectionsTracker connections;
 
     private volatile boolean running;
     private EventLoopGroup bossGroup;
@@ -71,21 +73,28 @@ public final class DoHServer implements SecureDnsServer {
     private ExecutorService queryExecutor;
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler, TlsMaterial tlsMaterial) {
-        this(bindAddress, handler, tlsMaterial, DEFAULT_PATH, DEFAULT_IDLE_SECONDS);
+        this(bindAddress, handler, tlsMaterial, DEFAULT_PATH, DEFAULT_IDLE_SECONDS, null);
     }
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path) {
-        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS);
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, null);
     }
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
-                     TlsMaterial tlsMaterial, String path, int idleSeconds) {
+                     TlsMaterial tlsMaterial, String path, ConnectionsTracker connections) {
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections);
+    }
+
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, int idleSeconds,
+                     ConnectionsTracker connections) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.path = normalizePath(path);
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
+        this.connections = connections;
     }
 
     @Override
@@ -109,6 +118,7 @@ public final class DoHServer implements SecureDnsServer {
                         channel.pipeline()
                                 // SslHandler 必须位于 pipeline 最前端：最先接触 socket 明文字节完成 TLS 握手与 ALPN 协商
                                 .addLast("ssl", sslContext.newHandler(channel.alloc()))
+                                .addLast("connTracker", new ConnectionTrackingHandler(connections))
                                 .addLast("idle", new IdleStateHandler(idleSeconds, 0, 0))
                                 .addLast("idleCloser", new IdleCloserHandler())
                                 .addLast("http2", frameCodec)
@@ -218,6 +228,32 @@ public final class DoHServer implements SecureDnsServer {
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
             ctx.close();
+        }
+    }
+
+    /** TCP 连接级活跃数追踪：channelActive/Inactive 对应一条客户端 TLS 连接的开与关。 */
+    private static final class ConnectionTrackingHandler extends ChannelInboundHandlerAdapter {
+
+        private final ConnectionsTracker connections;
+
+        ConnectionTrackingHandler(ConnectionsTracker connections) {
+            this.connections = connections;
+        }
+
+        @Override
+        public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            if (connections != null) {
+                connections.open("DoH");
+            }
+            super.channelActive(ctx);
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            if (connections != null) {
+                connections.close("DoH");
+            }
+            super.channelInactive(ctx);
         }
     }
 
@@ -336,7 +372,7 @@ public final class DoHServer implements SecureDnsServer {
             executor.execute(() -> {
                 byte[] encoded;
                 try {
-                    encoded = handler.process(payload, client);
+                    encoded = handler.process(payload, client, "DoH");
                 } catch (RuntimeException e) {
                     if (ctx.channel().isActive()) {
                         completeWithStatus(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);

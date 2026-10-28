@@ -17,10 +17,21 @@ public record QueryLogStats(
         long allTimeBlocked,
         long retainedEntries,
         long droppedByBuffer,
-        List<TopDomain> topDomains
+        List<TopDomain> topDomains,
+        List<TopDomain> topBlockedDomains
 ) {
     public QueryLogStats {
         topDomains = topDomains == null ? List.of() : List.copyOf(topDomains);
+        topBlockedDomains = topBlockedDomains == null ? List.of() : List.copyOf(topBlockedDomains);
+    }
+
+    /** 兼容旧 11 参签名（无拦截域名 TopN）。 */
+    public QueryLogStats(long windowStartEpochMs, long windowEndEpochMs,
+                         long total24h, long blocked24h, long cached24h, long nxdomain24h,
+                         long allTimeTotal, long allTimeBlocked, long retainedEntries,
+                         long droppedByBuffer, List<TopDomain> topDomains) {
+        this(windowStartEpochMs, windowEndEpochMs, total24h, blocked24h, cached24h, nxdomain24h,
+                allTimeTotal, allTimeBlocked, retainedEntries, droppedByBuffer, topDomains, List.of());
     }
 
     public double blockRate24h() {

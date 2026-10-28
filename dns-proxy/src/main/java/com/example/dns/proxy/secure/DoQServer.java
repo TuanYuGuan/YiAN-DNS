@@ -249,7 +249,7 @@ public final class DoQServer implements SecureDnsServer {
                     stream.abortReading(0);
                     return;
                 }
-                byte[] encoded = handler.process(query, client);
+                byte[] encoded = handler.process(query, client, "DoQ");
                 if (encoded == null) {
                     stream.resetStream(DOQ_REQUEST_DROP);
                     return;

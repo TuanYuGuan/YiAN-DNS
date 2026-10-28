@@ -1,5 +1,6 @@
 package com.example.dns.proxy.secure;
 
+import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
 import io.netty.bootstrap.ServerBootstrap;
@@ -47,6 +48,7 @@ public final class DoTServer implements SecureDnsServer {
     private final DnsServerHandler handler;
     private final TlsMaterial tlsMaterial;
     private final int idleSeconds;
+    private final ConnectionsTracker connections;
 
     private volatile boolean running;
     private EventLoopGroup bossGroup;
@@ -55,15 +57,21 @@ public final class DoTServer implements SecureDnsServer {
     private ExecutorService queryExecutor;
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler, TlsMaterial tlsMaterial) {
-        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS);
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, null);
     }
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
-                     TlsMaterial tlsMaterial, int idleSeconds) {
+                     TlsMaterial tlsMaterial, ConnectionsTracker connections) {
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections);
+    }
+
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
+        this.connections = connections;
     }
 
     @Override
@@ -91,7 +99,7 @@ public final class DoTServer implements SecureDnsServer {
                                 .addLast("frameDecoder", new LengthFieldBasedFrameDecoder(
                                         MAX_MESSAGE_LENGTH, 0, 2, 0, 2))
                                 .addLast("framePrepender", new LengthFieldPrepender(2))
-                                .addLast("dns", new DoTQueryHandler(handler, queryExecutor));
+                                .addLast("dns", new DoTQueryHandler(handler, queryExecutor, connections));
                     }
                 });
         ChannelFuture bindFuture = bootstrap.bind(bindAddress).awaitUninterruptibly();
@@ -188,10 +196,28 @@ public final class DoTServer implements SecureDnsServer {
 
         private final DnsServerHandler handler;
         private final ExecutorService executor;
+        private final ConnectionsTracker connections;
 
-        DoTQueryHandler(DnsServerHandler handler, ExecutorService executor) {
+        DoTQueryHandler(DnsServerHandler handler, ExecutorService executor, ConnectionsTracker connections) {
             this.handler = handler;
             this.executor = executor;
+            this.connections = connections;
+        }
+
+        @Override
+        public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            if (connections != null) {
+                connections.open("DoT");
+            }
+            super.channelActive(ctx);
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            if (connections != null) {
+                connections.close("DoT");
+            }
+            super.channelInactive(ctx);
         }
 
         @Override
@@ -205,7 +231,7 @@ public final class DoTServer implements SecureDnsServer {
             frame.readBytes(payload);
             InetSocketAddress client = (InetSocketAddress) ctx.channel().remoteAddress();
             executor.execute(() -> {
-                byte[] encoded = handler.process(payload, client);
+                byte[] encoded = handler.process(payload, client, "DoT");
                 if (encoded == null) {
                     return;
                 }

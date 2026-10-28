@@ -21,7 +21,7 @@ class JsonFileQueryLogStoreTest {
 
     @Test
     void appendsJsonLineWithAllFields() throws IOException {
-        try (JsonFileQueryLogStore store = new JsonFileQueryLogStore(tempDir, 7, ZoneOffset.UTC)) {
+        try (JsonFileQueryLogStore store = new JsonFileQueryLogStore(tempDir, 168, ZoneOffset.UTC)) {
             store.append(new QueryLogEntry(1_730_000_000_000L, "192.168.1.2", "ads.example.com", "A",
                     "NXDOMAIN", true, false, "", 3, "||ads.example.com^"));
             store.flush();
@@ -50,15 +50,40 @@ class JsonFileQueryLogStoreTest {
         Path kept = tempDir.resolve(JsonFileQueryLogStore.fileName(today.minusDays(2)));
         Files.writeString(expired, "old\n");
         Files.writeString(kept, "recent\n");
-        try (JsonFileQueryLogStore ignored = new JsonFileQueryLogStore(tempDir, 7, ZoneOffset.UTC)) {
+        try (JsonFileQueryLogStore ignored = new JsonFileQueryLogStore(tempDir, 168, ZoneOffset.UTC)) {
         }
         assertFalse(Files.exists(expired));
         assertTrue(Files.exists(kept));
     }
 
     @Test
+    void purgesByHourGranularityRetention() throws IOException {
+        LocalDate today = LocalDate.now(ZoneOffset.UTC);
+        Path expired = tempDir.resolve(JsonFileQueryLogStore.fileName(today.minusDays(2)));
+        Path kept = tempDir.resolve(JsonFileQueryLogStore.fileName(today));
+        Files.writeString(expired, "old\n");
+        Files.writeString(kept, "recent\n");
+        try (JsonFileQueryLogStore ignored = new JsonFileQueryLogStore(tempDir, 24, ZoneOffset.UTC)) {
+        }
+        assertFalse(Files.exists(expired), "保留 24 小时时 2 天前的文件应删除");
+        assertTrue(Files.exists(kept));
+    }
+
+    @Test
+    void purgeRemovesExpiredFilesAtRuntime() throws IOException {
+        LocalDate today = LocalDate.now(ZoneOffset.UTC);
+        try (JsonFileQueryLogStore store = new JsonFileQueryLogStore(tempDir, 24, ZoneOffset.UTC)) {
+            Path expired = tempDir.resolve(JsonFileQueryLogStore.fileName(today.minusDays(10)));
+            Files.writeString(expired, "old\n");
+            assertTrue(Files.exists(expired), "构造后新出现的文件启动 purge 不会处理");
+            store.purge();
+            assertFalse(Files.exists(expired), "手动 purge 应删除过期文件");
+        }
+    }
+
+    @Test
     void rotatesAcrossDays() throws IOException {
-        try (JsonFileQueryLogStore store = new JsonFileQueryLogStore(tempDir, 7, ZoneOffset.UTC)) {
+        try (JsonFileQueryLogStore store = new JsonFileQueryLogStore(tempDir, 168, ZoneOffset.UTC)) {
             store.append(new QueryLogEntry(1_730_000_000_000L, "c", "a.com", "A", "NOERROR",
                     false, false, "", 1, ""));
             store.append(new QueryLogEntry(1_729_900_000_000L, "c", "b.com", "A", "NOERROR",

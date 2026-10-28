@@ -4,24 +4,26 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * 查询日志运行配置：开关、落盘路径、保留天数、内存最大条目、缓冲大小、存储类型。
+ * 查询日志运行配置：开关、落盘路径、保留时长（小时）、内存最大条目、缓冲大小、存储类型。
+ * 保留时长统一以小时为单位存储（如 168 = 7 天、720 = 30 天、2160 = 90 天）。
  * 存储类型：JSONL（按天轮转的 JSON Lines 文件，默认）或 MEMORY（仅内存队列，不落盘）。
  */
 public record QueryLogConfig(
         boolean enabled,
         String path,
-        int retentionDays,
+        int retentionHours,
         int maxEntries,
         int bufferSize,
         String storageType
 ) {
     public static final String STORAGE_JSONL = "JSONL";
     public static final String STORAGE_MEMORY = "MEMORY";
+    public static final int DEFAULT_RETENTION_HOURS = 168;
 
     public QueryLogConfig {
         path = path == null || path.isBlank() ? "data/querylog" : path.trim();
-        if (retentionDays <= 0) {
-            retentionDays = 7;
+        if (retentionHours <= 0) {
+            retentionHours = DEFAULT_RETENTION_HOURS;
         }
         if (maxEntries <= 0) {
             maxEntries = 100_000;
@@ -36,8 +38,9 @@ public record QueryLogConfig(
         }
     }
 
+    /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
     public QueryLogConfig(boolean enabled, String path, int retentionDays) {
-        this(enabled, path, retentionDays, 100_000, 8_192, STORAGE_JSONL);
+        this(enabled, path, retentionDays * 24, 100_000, 8_192, STORAGE_JSONL);
     }
 
     public boolean fileBacked() {
@@ -45,10 +48,12 @@ public record QueryLogConfig(
     }
 
     public static QueryLogConfig defaults() {
-        return new QueryLogConfig(true, "data/querylog", 7, 100_000, 8_192, STORAGE_JSONL);
+        return new QueryLogConfig(true, "data/querylog", DEFAULT_RETENTION_HOURS,
+                100_000, 8_192, STORAGE_JSONL);
     }
 
     public static QueryLogConfig memoryOnly(int maxEntries) {
-        return new QueryLogConfig(true, "data/querylog", 7, maxEntries, 8_192, STORAGE_MEMORY);
+        return new QueryLogConfig(true, "data/querylog", DEFAULT_RETENTION_HOURS,
+                maxEntries, 8_192, STORAGE_MEMORY);
     }
 }

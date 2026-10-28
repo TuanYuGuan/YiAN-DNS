@@ -13,14 +13,18 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 指标控制器：GET /api/metrics——计数器快照 + 平均延迟 + 24h 查询统计。
+ * 指标控制器：GET /api/metrics——计数器快照 + 平均延迟 + 实时 QPS + 缓存命中率 +
+ * 协议占比（dns.protocol{XXX}） + 上游查询次数/时延 + 24h 查询统计。
  */
 public final class MetricsController {
 
     private static final List<String> KNOWN_COUNTERS = List.of(
             "dns.query.total", "dns.query.blocked", "dns.query.rewritten",
             "dns.query.cache.hit", "dns.query.dropped", "dns.query.filter.allow",
-            "dns.query.filter.respond", "dns.response.dropped");
+            "dns.query.filter.respond", "dns.response.dropped",
+            "dns.upstream.queries");
+
+    private static final List<String> PROTOCOLS = List.of("UDP", "TCP", "DoT", "DoH", "DoQ");
 
     private final MetricsRegistry metrics;
     private final QueryLogService queryLog;
@@ -39,12 +43,31 @@ public final class MetricsController {
         for (String name : KNOWN_COUNTERS) {
             counters.put(name, metrics.getCounterValue(name));
         }
-        double avgLatency = metrics instanceof InMemoryMetricsRegistry inMemory
-                ? inMemory.averageLatency("dns.query.latency") : 0.0;
+        double avgLatency = 0.0;
+        double qps = 0.0;
+        double upstreamAvgLatencyMs = 0.0;
+        if (metrics instanceof InMemoryMetricsRegistry inMemory) {
+            avgLatency = inMemory.averageLatency("dns.query.latency");
+            qps = inMemory.currentQps();
+            upstreamAvgLatencyMs = inMemory.averageLatency("dns.upstream.latency");
+        }
+        long cacheHits = counters.getOrDefault("dns.query.cache.hit", 0L);
+        long queryTotal = counters.getOrDefault("dns.query.total", 0L);
+        double cacheHitRate = queryTotal == 0 ? 0.0 : (double) cacheHits / queryTotal;
+
+        List<MetricsDto.ProtocolCountDto> protocols = PROTOCOLS.stream()
+                .map(p -> new MetricsDto.ProtocolCountDto(
+                        p, metrics.getCounterValue("dns.protocol{" + p + "}")))
+                .filter(p -> p.value() > 0)
+                .toList();
+
         QueryStatsDto stats = queryLog == null
                 ? QueryStatsDto.from(new com.example.dns.logging.QueryLogStats(
                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of()))
                 : QueryStatsDto.from(queryLog.statistics(10));
-        HttpRouter.respondJson(exchange, 200, new MetricsDto(counters, avgLatency, stats));
+        HttpRouter.respondJson(exchange, 200, new MetricsDto(
+                counters, avgLatency, qps, cacheHitRate,
+                counters.getOrDefault("dns.upstream.queries", 0L),
+                upstreamAvgLatencyMs, protocols, stats, stats));
     }
 }

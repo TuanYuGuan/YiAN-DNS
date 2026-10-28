@@ -3,22 +3,26 @@ package com.example.dns.web;
 import com.example.dns.cache.DnsCache;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.logging.QueryLogService;
+import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.metrics.MetricsRegistry;
 import com.example.dns.plugin.DnsPlugin;
 import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.controller.AuthController;
 import com.example.dns.web.controller.ConfigController;
+import com.example.dns.web.controller.ConnectionsController;
 import com.example.dns.web.controller.MetricsController;
 import com.example.dns.web.controller.PluginController;
 import com.example.dns.web.controller.QueryLogController;
 import com.example.dns.web.controller.RuleController;
 import com.example.dns.web.controller.StatusController;
+import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -40,6 +44,7 @@ public final class WebAdminServer implements AdminServer {
     private final AuthService auth;
     private final RuleService ruleService;
     private final DnsCache cache;
+    private final ConnectionsTracker connectionTracker;
     private final Executor executor;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
@@ -53,6 +58,7 @@ public final class WebAdminServer implements AdminServer {
         this.auth = builder.auth;
         this.ruleService = builder.ruleService;
         this.cache = builder.cache;
+        this.connectionTracker = builder.connectionTracker;
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
@@ -75,8 +81,10 @@ public final class WebAdminServer implements AdminServer {
         new PluginController(plugins).register(router);
         new ConfigController(configManager).register(router);
         new MetricsController(metrics, queryLog).register(router);
+        new ConnectionsController(connectionTracker).register(router);
         router.anonymous("GET", "/", this::dashboard);
         router.anonymous("GET", "/index.html", this::dashboard);
+        server.createContext("/assets/", this::staticAsset);
         server.createContext("/", router::dispatch);
         server.start();
     }
@@ -113,6 +121,35 @@ public final class WebAdminServer implements AdminServer {
         HttpRouter.respond(exchange, 200, html, "text/html; charset=utf-8");
     }
 
+    private void staticAsset(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            HttpRouter.respondJson(exchange, 404, ApiError.of("NOT_FOUND", "未知资源"));
+            return;
+        }
+        String path = exchange.getRequestURI().getPath();
+        if (!path.matches("/assets/[A-Za-z0-9._-]+")) {
+            HttpRouter.respondJson(exchange, 404, ApiError.of("NOT_FOUND", "非法资源路径"));
+            return;
+        }
+        byte[] bytes;
+        try (InputStream in = WebAdminServer.class.getResourceAsStream("/static" + path)) {
+            if (in == null) {
+                HttpRouter.respondJson(exchange, 404, ApiError.of("NOT_FOUND", "资源不存在: " + path));
+                return;
+            }
+            bytes = in.readAllBytes();
+        }
+        String contentType = path.endsWith(".js") ? "application/javascript; charset=utf-8"
+                : path.endsWith(".css") ? "text/css; charset=utf-8"
+                : "application/octet-stream";
+        exchange.getResponseHeaders().add("Cache-Control", "public, max-age=31536000, immutable");
+        exchange.getResponseHeaders().add("Content-Type", contentType);
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+
     public static final class Builder {
 
         private final InetSocketAddress bindAddress;
@@ -123,6 +160,7 @@ public final class WebAdminServer implements AdminServer {
         private AuthService auth;
         private RuleService ruleService;
         private DnsCache cache;
+        private ConnectionsTracker connectionTracker;
         private Executor executor;
         private Consumer<RuleService> engineRebuilder;
 
@@ -162,6 +200,11 @@ public final class WebAdminServer implements AdminServer {
 
         public Builder cache(DnsCache cache) {
             this.cache = cache;
+            return this;
+        }
+
+        public Builder connectionTracker(ConnectionsTracker connectionTracker) {
+            this.connectionTracker = connectionTracker;
             return this;
         }
 

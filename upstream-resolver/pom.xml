@@ -21,6 +21,10 @@
             <artifactId>plugin-api</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>metrics</artifactId>
+        </dependency>
+        <dependency>
             <groupId>dnsjava</groupId>
             <artifactId>dnsjava</artifactId>
         </dependency>

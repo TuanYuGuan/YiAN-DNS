@@ -1,5 +1,7 @@
 package com.example.dns.proxy;
 
+import com.example.dns.metrics.ConnectionsTracker;
+
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -19,14 +21,21 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
 
     private final InetSocketAddress bindAddress;
     private final DnsServerHandler handler;
+    private final ConnectionsTracker connections;
     private final AtomicInteger connectionCount = new AtomicInteger();
     private volatile boolean running;
     private ServerSocket serverSocket;
     private Thread acceptThread;
 
     public TcpDnsProxyServer(InetSocketAddress bindAddress, DnsServerHandler handler) {
+        this(bindAddress, handler, null);
+    }
+
+    public TcpDnsProxyServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                             ConnectionsTracker connections) {
         this.bindAddress = bindAddress;
         this.handler = handler;
+        this.connections = connections;
     }
 
     @Override
@@ -68,6 +77,9 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
                 break;
             }
             int conn = connectionCount.incrementAndGet();
+            if (connections != null) {
+                connections.open("TCP");
+            }
             Thread.ofVirtual().name("dns-tcp-conn-" + conn).start(() -> serve(socket));
         }
     }
@@ -91,7 +103,7 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
                 byte[] payload = new byte[length];
                 in.readFully(payload);
 
-                byte[] encoded = handler.process(payload, client);
+                byte[] encoded = handler.process(payload, client, "TCP");
                 if (encoded == null) {
                     continue;
                 }
@@ -104,6 +116,10 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
             }
         } catch (IOException e) {
             // 连接异常/超时：关闭
+        } finally {
+            if (connections != null) {
+                connections.close("TCP");
+            }
         }
     }
 }

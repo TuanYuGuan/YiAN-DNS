@@ -7,6 +7,7 @@ import com.example.dns.cache.DnsCache;
 import com.example.dns.config.ConfigValidationException;
 import com.example.dns.config.DnsConfig;
 import com.example.dns.config.DnsConfigManager;
+import com.example.dns.config.RetentionFormatter;
 import com.example.dns.core.codec.DnsjavaCodec;
 import com.example.dns.filter.FilterDecision;
 import com.example.dns.filter.FilterEngine;
@@ -20,6 +21,7 @@ import com.example.dns.filter.rule.FilterRuleGroup;
 import com.example.dns.filter.rule.RuleGroupType;
 import com.example.dns.logging.QueryLogConfig;
 import com.example.dns.logging.QueryLogService;
+import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.metrics.MetricsRegistry;
 import com.example.dns.plugin.DnsPlugin;
@@ -76,6 +78,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     private DnsConfigManager configManager;
     private MetricsRegistry metrics;
+    private ConnectionsTracker connections;
     private QueryLogService queryLog;
     private List<DnsPlugin> plugins = List.of();
     private DelegatingFilterEngine filterEngine;
@@ -92,8 +95,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     private DnsGatewayApplication(Builder builder) {
         this.configFiles = List.copyOf(builder.configFiles);
-        this.ruleFilePath = builder.ruleFilePath == null
-                ? Path.of("data", "filters", "user-rules.tsv") : builder.ruleFilePath;
+        this.ruleFilePath = builder.ruleFilePath;
         this.gracePeriodMs = builder.gracePeriodMs;
     }
 
@@ -118,18 +120,22 @@ public final class DnsGatewayApplication implements AutoCloseable {
             configManager = DnsConfigManager.fromFiles(configFiles.toArray(Path[]::new));
             DnsConfig config = configManager.load();
 
-            // 2. 指标采集
+            // 2. 指标采集 + 各传输协议活跃连接追踪
             metrics = new InMemoryMetricsRegistry();
+            connections = new ConnectionsTracker();
 
             // 3. 查询日志：文件存储不可用时降级为内存模式，不阻断启动
-            initQueryLog(config.logging());
+            initQueryLog(config);
 
             // 4. 插件扩展点：classpath + plugins/ 目录 ServiceLoader 装载；
             //    单个插件启动失败仅告警跳过，不阻断整体
             plugins = loadPlugins(config);
 
-            // 5. 动态规则服务（Web 管理端写入，TSV 持久化）
-            ruleService = new RuleService(ruleFilePath);
+            // 5. 动态规则服务（Web 管理端写入，TSV 持久化）；未显式指定时落 dataDir/filters 下
+            Path rulesPath = ruleFilePath != null ? ruleFilePath
+                    : AppPaths.resolveDataDir(config.storage().dataDir())
+                    .resolve("filters").resolve("user-rules.tsv");
+            ruleService = new RuleService(rulesPath);
 
             // 6. 过滤引擎：全局名单 + 按客户端名单 + 动态规则；
             //    委托包装以便规则变更时原子替换引擎实例
@@ -140,7 +146,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             cache = initCache(config.cache());
 
             // 8. 上游转发器：上游全部不可达不影响启动，运行期由 failover/熔断兜底
-            forwarder = buildForwarder(config.upstreams());
+            forwarder = buildForwarder(config.upstreams(), metrics);
 
             // 9. 查询流水线 + 编解码 + 消息处理器
             DnsServerHandler handler = new DnsServerHandler(new DnsjavaCodec(),
@@ -160,7 +166,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
             }
             if (server.tcpPort() > 0) {
                 tcpServer = new TcpDnsProxyServer(
-                        new InetSocketAddress(server.bindAddress(), server.tcpPort()), handler);
+                        new InetSocketAddress(server.bindAddress(), server.tcpPort()),
+                        handler, connections);
                 try {
                     tcpServer.start();
                 } catch (IOException e) {
@@ -316,13 +323,20 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return started.get() && !closed.get();
     }
 
-    private void initQueryLog(DnsConfig.LoggingConfig logging) {
+    /**
+     * 查询日志装配：路径以 storage.dataDir 为基准（相对 jar 目录，绝对路径直接用），
+     * 保留时长统一按小时传递；文件存储不可用时降级为内存模式。
+     */
+    private void initQueryLog(DnsConfig config) {
+        DnsConfig.LoggingConfig logging = config.logging();
         if (!logging.queryLogEnabled()) {
             return;
         }
+        Path logDir = AppPaths.resolveQueryLogDir(
+                AppPaths.resolveDataDir(config.storage().dataDir()), logging.queryLogPath());
         try {
-            queryLog = QueryLogService.create(new QueryLogConfig(true, logging.queryLogPath(),
-                    logging.retentionDays(), logging.maxEntries(), logging.bufferSize(),
+            queryLog = QueryLogService.create(new QueryLogConfig(true, logDir.toString(),
+                    logging.retentionHours(), logging.maxEntries(), logging.bufferSize(),
                     logging.storageType()));
         } catch (IOException e) {
             System.err.println("[WARN] 查询日志文件存储不可用，降级为内存模式: " + e.getMessage());
@@ -360,7 +374,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 cacheConfig.defaultTtlSeconds(), cacheConfig.negativeTtlSeconds()).engine();
     }
 
-    private UpstreamForwarder buildForwarder(List<DnsConfig.UpstreamEntry> upstreams) {
+    private UpstreamForwarder buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
+                                             MetricsRegistry metrics) {
         List<UpstreamEndpoint> endpoints = new ArrayList<>();
         for (DnsConfig.UpstreamEntry entry : upstreams) {
             try {
@@ -378,7 +393,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .endpoints(endpoints)
                 .strategy(LoadBalanceStrategy.ROUND_ROBIN)
                 .build();
-        return new UpstreamForwarder(upstreamConfig);
+        return new UpstreamForwarder(upstreamConfig, metrics);
     }
 
     /**
@@ -407,13 +422,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
         }
         if (dot.enabled()) {
             dotServer = new DoTServer(
-                    new InetSocketAddress(server.bindAddress(), dot.port()), handler, tlsMaterial);
+                    new InetSocketAddress(server.bindAddress(), dot.port()),
+                    handler, tlsMaterial, connections);
             dotServer.start();
         }
         if (doh.enabled()) {
             dohServer = new DoHServer(
                     new InetSocketAddress(server.bindAddress(), doh.port()),
-                    handler, tlsMaterial, doh.path());
+                    handler, tlsMaterial, doh.path(), connections);
             dohServer.start();
         }
         if (doq.enabled()) {
@@ -435,6 +451,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .plugins(plugins)
                 .ruleService(ruleService)
                 .cache(cache)
+                .connectionTracker(connections)
                 .build();
         try {
             webAdmin.start();
@@ -593,7 +610,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 + "，缓存: " + (config.cache().enabled()
                 ? "启用(" + config.cache().maxEntries() + " 条)" : "禁用"));
         System.out.println("  查询日志 : " + (queryLog == null ? "禁用" : config.logging().storageType()
-                + " @" + config.logging().queryLogPath()));
+                + " @" + AppPaths.resolveQueryLogDir(
+                AppPaths.resolveDataDir(config.storage().dataDir()), config.logging().queryLogPath())
+                + "，保留 " + RetentionFormatter.format(config.logging().retentionHours())));
     }
 
     /** 安全传输客户端提示：配置了对外域名时输出 " → 域名:端口"，便于运维直接复制给客户端。 */

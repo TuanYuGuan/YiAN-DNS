@@ -55,10 +55,13 @@ cache:
   defaultTtlSeconds: 300    # 正向应答默认 TTL
   negativeTtlSeconds: 60    # NXDOMAIN 负缓存 TTL
 
+storage:                    # 数据存储根目录：查询日志等数据落盘基准
+  dataDir: data             # 相对路径以 Jar 包所在目录为基准解析（默认 <jar目录>/data）；也可填绝对路径
+
 logging:
   queryLogEnabled: true
-  queryLogPath: data/querylog
-  retentionDays: 7
+  queryLogPath: querylog    # 相对 storage.dataDir 的子目录（绝对路径则直接使用）
+  retentionHours: 168       # 保留时长统一以小时存储：24=1天 / 168=7天 / 720=30天 / 2160=90天（或任意自定义小时数）
   maxEntries: 100000        # 内存环形缓冲最大条目
   bufferSize: 8192          # 异步写入队列容量
   storageType: JSONL        # JSONL（按天轮转文件）/ MEMORY（仅内存）

@@ -7,3 +7,4 @@ data/
 *.iml
 .vscode/
 .m2/
+web-admin/src/main/resources/static/assets/

@@ -77,14 +77,19 @@ final class ConfigMapping {
                 cache.getLong("negativeTtlSeconds", defaults.cache().negativeTtlSeconds()));
 
         ConfigNode logging = tree.node("logging");
+        int retentionHours = resolveRetentionHours(logging, defaults.logging().retentionHours());
         DnsConfig.LoggingConfig loggingConfig = new DnsConfig.LoggingConfig(
                 logging.getBoolean("queryLogEnabled", defaults.logging().queryLogEnabled()),
-                logging.getString("queryLogPath", defaults.logging().queryLogPath()),
-                logging.getInt("retentionDays", defaults.logging().retentionDays()),
+                normalizeQueryLogPath(logging.getString("queryLogPath", defaults.logging().queryLogPath())),
+                retentionHours,
                 logging.getString("level", defaults.logging().level()),
                 logging.getInt("maxEntries", defaults.logging().maxEntries()),
                 logging.getInt("bufferSize", defaults.logging().bufferSize()),
                 logging.getString("storageType", defaults.logging().storageType()));
+
+        ConfigNode storage = tree.node("storage");
+        DnsConfig.StorageConfig storageConfig = new DnsConfig.StorageConfig(
+                storage.getString("dataDir", defaults.storage().dataDir()));
 
         ConfigNode web = tree.node("web");
         DnsConfig.WebConfig webConfig = new DnsConfig.WebConfig(
@@ -104,8 +109,34 @@ final class ConfigMapping {
             pluginSection = defaults.plugins();
         }
 
-        return new DnsConfig(serverConfig, upstreams, filterConfig, cacheConfig,
+        return new DnsConfig(serverConfig, storageConfig, upstreams, filterConfig, cacheConfig,
                 loggingConfig, webConfig, pluginSection);
+    }
+
+    /**
+     * 兼容旧配置 retentionDays（自动换算为小时写入内存模型）。
+     * merged 树中 retentionDays 只可能来自用户源（默认 toTree 仅输出 retentionHours），
+     * 故优先检测 retentionDays，避免 merge 进来的默认 retentionHours 覆盖旧配置。
+     */
+    private static int resolveRetentionHours(ConfigNode logging, int defaultHours) {
+        if (logging.has("retentionDays")) {
+            return Math.max(1, logging.getInt("retentionDays", 7)) * 24;
+        }
+        return logging.getInt("retentionHours", defaultHours);
+    }
+
+    /** 兼容旧默认路径 data/querylog：以 data/ 开头的相对路径剥前缀后相对 storage.dataDir 解析。 */
+    private static String normalizeQueryLogPath(String path) {
+        if (path == null || path.isBlank()) {
+            return "querylog";
+        }
+        String trimmed = path.trim();
+        if (trimmed.startsWith("data/") || trimmed.equals("data")) {
+            String stripped = trimmed.substring("data".length());
+            stripped = stripped.startsWith("/") ? stripped.substring(1) : stripped;
+            return stripped.isEmpty() ? "querylog" : stripped;
+        }
+        return trimmed;
     }
 
     private static List<DnsConfig.ClientRules> mapClients(ConfigNode filter) {

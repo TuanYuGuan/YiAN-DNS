@@ -6,30 +6,35 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.stream.Stream;
 
 /**
- * JSON Lines 文件存储：按天轮转 querylog-yyyyMMdd.jsonl，启动时清理超过保留天数的旧文件。
+ * JSON Lines 文件存储：按天轮转 querylog-yyyyMMdd.jsonl，启动时清理超过保留时长（小时）的旧文件，
+ * 运行期由写线程周期调用 {@link #purge()} 清理。
  * 单条日志一行 JSON，字段稳定：ts/client/qname/qtype/rcode/blocked/cached/upstream/elapsed/rule。
- * 由 QueryLogService 写线程独占调用，无需加锁。
+ * 由 QueryLogService 写线程独占调用，append/flush/close 需加锁，purge 由写线程调用。
  */
 public final class JsonFileQueryLogStore implements QueryLogStore {
 
+    private static final int DEFAULT_RETENTION_HOURS = 168;
+
     private final Path directory;
-    private final int retentionDays;
+    private final int retentionHours;
     private final ZoneId zoneId;
     private BufferedWriter writer;
     private LocalDate writerDate;
 
-    public JsonFileQueryLogStore(Path directory, int retentionDays) throws IOException {
-        this(directory, retentionDays, ZoneId.systemDefault());
+    /** 保留时长按小时计（如 168 = 7 天）。 */
+    public JsonFileQueryLogStore(Path directory, int retentionHours) throws IOException {
+        this(directory, retentionHours, ZoneId.systemDefault());
     }
 
-    public JsonFileQueryLogStore(Path directory, int retentionDays, ZoneId zoneId) throws IOException {
+    public JsonFileQueryLogStore(Path directory, int retentionHours, ZoneId zoneId) throws IOException {
         this.directory = directory.toAbsolutePath();
-        this.retentionDays = retentionDays <= 0 ? 7 : retentionDays;
+        this.retentionHours = retentionHours <= 0 ? DEFAULT_RETENTION_HOURS : retentionHours;
         this.zoneId = zoneId;
         Files.createDirectories(this.directory);
         purgeExpired();
@@ -62,8 +67,17 @@ public final class JsonFileQueryLogStore implements QueryLogStore {
         }
     }
 
+    @Override
+    public synchronized void purge() throws IOException {
+        purgeExpired();
+    }
+
     public Path directory() {
         return directory;
+    }
+
+    public int retentionHours() {
+        return retentionHours;
     }
 
     public Path fileFor(LocalDate day) {
@@ -85,17 +99,18 @@ public final class JsonFileQueryLogStore implements QueryLogStore {
         writerDate = day;
     }
 
+    /** 删除"整个文件时间范围都早于 now - retentionHours"的日文件（文件按天粒度，保守保留跨线文件）。 */
     private void purgeExpired() throws IOException {
         if (!Files.isDirectory(directory)) {
             return;
         }
-        LocalDate cutoff = LocalDate.now(zoneId).minusDays(retentionDays);
+        Instant cutoff = Instant.now().minusSeconds(retentionHours * 3600L);
         try (Stream<Path> files = Files.list(directory)) {
             files.filter(p -> p.getFileName().toString().startsWith("querylog-")
                             && p.getFileName().toString().endsWith(".jsonl"))
                     .forEach(p -> {
                         LocalDate day = parseDay(p.getFileName().toString());
-                        if (day != null && day.isBefore(cutoff)) {
+                        if (day != null && dayEnd(day).isBefore(cutoff)) {
                             try {
                                 Files.deleteIfExists(p);
                             } catch (IOException ignored) {
@@ -103,6 +118,11 @@ public final class JsonFileQueryLogStore implements QueryLogStore {
                         }
                     });
         }
+    }
+
+    /** 文件覆盖 [day 00:00, day+1 00:00)，整个文件早于 cutoff 当且仅当次日零点早于 cutoff。 */
+    private Instant dayEnd(LocalDate day) {
+        return day.plusDays(1).atStartOfDay(zoneId).toInstant();
     }
 
     private static LocalDate parseDay(String name) {
