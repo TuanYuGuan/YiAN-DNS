@@ -17,6 +17,10 @@ public interface QueryLogStore extends AutoCloseable {
     default void purge() throws IOException {
     }
 
+    /** 清空已持久化数据（删除日志文件/清空表）；默认空实现。 */
+    default void clear() throws IOException {
+    }
+
     @Override
     void close() throws IOException;
 }

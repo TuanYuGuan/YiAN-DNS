@@ -2,6 +2,7 @@
   "server": {
     "bindAddress": "0.0.0.0",
     "udpPort": 53,
+    "udpEnabled": true,
     "tcpPort": 53,
     "threads": 8
   },
@@ -29,7 +30,9 @@
     "enabled": true,
     "maxEntries": 100000,
     "defaultTtlSeconds": 300,
-    "negativeTtlSeconds": 60
+    "negativeTtlSeconds": 60,
+    "minTtlSeconds": 0,
+    "maxTtlSeconds": 0
   },
   "storage": {
     "dataDir": "data"
@@ -38,6 +41,7 @@
     "queryLogEnabled": true,
     "queryLogPath": "querylog",
     "retentionHours": 168,
+    "statsRetentionHours": 24,
     "maxEntries": 100000,
     "bufferSize": 8192,
     "storageType": "JSONL",

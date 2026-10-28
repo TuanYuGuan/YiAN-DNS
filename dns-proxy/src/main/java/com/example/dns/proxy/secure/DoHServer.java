@@ -8,6 +8,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
@@ -17,8 +18,17 @@ import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
@@ -30,6 +40,7 @@ import io.netty.handler.codec.http2.Http2MultiplexHandler;
 import io.netty.handler.codec.http2.Http2StreamFrame;
 import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.ApplicationProtocolNames;
+import io.netty.handler.ssl.ApplicationProtocolNegotiationHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
@@ -114,22 +125,34 @@ public final class DoHServer implements SecureDnsServer {
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel channel) {
-                        Http2FrameCodec frameCodec = Http2FrameCodecBuilder.forServer().build();
                         channel.pipeline()
                                 // SslHandler 必须位于 pipeline 最前端：最先接触 socket 明文字节完成 TLS 握手与 ALPN 协商
                                 .addLast("ssl", sslContext.newHandler(channel.alloc()))
                                 .addLast("connTracker", new ConnectionTrackingHandler(connections))
                                 .addLast("idle", new IdleStateHandler(idleSeconds, 0, 0))
                                 .addLast("idleCloser", new IdleCloserHandler())
-                                .addLast("http2", frameCodec)
-                                .addLast("multiplex", new Http2MultiplexHandler(
-                                        new ChannelInitializer<Channel>() {
-                                            @Override
-                                            protected void initChannel(Channel streamChannel) {
-                                                streamChannel.pipeline().addLast(
-                                                        new DoHStreamHandler(handler, path, queryExecutor));
-                                            }
-                                        }));
+                                .addLast(new ApplicationProtocolNegotiationHandler(ApplicationProtocolNames.HTTP_1_1) {
+                                    @Override
+                                    protected void configurePipeline(ChannelHandlerContext ctx, String protocol) {
+                                        if (ApplicationProtocolNames.HTTP_2.equals(protocol)) {
+                                            ctx.pipeline().addLast("http2",
+                                                    Http2FrameCodecBuilder.forServer().build());
+                                            ctx.pipeline().addLast("multiplex", new Http2MultiplexHandler(
+                                                    new ChannelInitializer<Channel>() {
+                                                        @Override
+                                                        protected void initChannel(Channel streamChannel) {
+                                                            streamChannel.pipeline().addLast(
+                                                                    new DoHStreamHandler(handler, path, queryExecutor));
+                                                        }
+                                                    }));
+                                            return;
+                                        }
+                                        // HTTP/1.1（含未协商 ALPN 的客户端）：RFC 8484 允许 HTTP/1.1 与 HTTP/2
+                                        ctx.pipeline().addLast(new HttpServerCodec());
+                                        ctx.pipeline().addLast(new HttpObjectAggregator(MAX_MESSAGE_LENGTH + 8192));
+                                        ctx.pipeline().addLast(new DoHHttp1Handler(handler, path, queryExecutor));
+                                    }
+                                });
                     }
                 });
         ChannelFuture bindFuture = bootstrap.bind(bindAddress).awaitUninterruptibly();
@@ -169,7 +192,7 @@ public final class DoHServer implements SecureDnsServer {
         return running;
     }
 
-    /** 以 TlsMaterial 的私钥与证书链构建 JDK 提供者的 SslContext，ALPN 仅协商 h2（HTTP/2）。 */
+    /** 以 TlsMaterial 的私钥与证书链构建 JDK 提供者的 SslContext，ALPN 协商 h2 与 http/1.1。 */
     private SslContext buildSslContext() {
         X509Certificate[] chain = tlsMaterial.certificateChain().toArray(X509Certificate[]::new);
         try {
@@ -179,7 +202,8 @@ public final class DoHServer implements SecureDnsServer {
                             ApplicationProtocolConfig.Protocol.ALPN,
                             ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
                             ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
-                            ApplicationProtocolNames.HTTP_2))
+                            ApplicationProtocolNames.HTTP_2,
+                            ApplicationProtocolNames.HTTP_1_1))
                     .build();
         } catch (Exception e) {
             throw new TlsMaterialException("构建 DoH SSLContext 失败（请检查证书与私钥）: "
@@ -429,6 +453,113 @@ public final class DoHServer implements SecureDnsServer {
                 bodyBuffer.release();
                 bodyBuffer = null;
             }
+        }
+    }
+
+    /**
+     * HTTP/1.1 兼容适配器（RFC 8484 允许 HTTP/1.1）：与 h2 路径相同的 POST/GET 处理逻辑。
+     * FullHttpRequest 由 HttpObjectAggregator 聚合；查询在虚拟线程执行，回写后按 keep-alive 决定连接去留。
+     */
+    private static final class DoHHttp1Handler extends SimpleChannelInboundHandler<FullHttpRequest> {
+
+        private final DnsServerHandler handler;
+        private final String path;
+        private final ExecutorService executor;
+
+        DoHHttp1Handler(DnsServerHandler handler, String path, ExecutorService executor) {
+            this.handler = handler;
+            this.path = path;
+            this.executor = executor;
+        }
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
+            String uri = request.uri();
+            if (!path.equals(stripQuery(uri))) {
+                write(ctx, HttpUtil.isKeepAlive(request), HttpResponseStatus.NOT_FOUND, null);
+                return;
+            }
+            if (HttpMethod.GET.equals(request.method())) {
+                byte[] query = decodeGetQuery(uri);
+                if (query == null || query.length == 0 || query.length > MAX_MESSAGE_LENGTH) {
+                    write(ctx, HttpUtil.isKeepAlive(request), HttpResponseStatus.BAD_REQUEST, null);
+                    return;
+                }
+                process(ctx, request, query);
+                return;
+            }
+            if (HttpMethod.POST.equals(request.method())) {
+                String contentType = request.headers().get(HttpHeaderNames.CONTENT_TYPE);
+                if (contentType == null
+                        || !contentType.toLowerCase(Locale.ROOT).startsWith(DNS_MEDIA_TYPE)) {
+                    write(ctx, HttpUtil.isKeepAlive(request),
+                            HttpResponseStatus.UNSUPPORTED_MEDIA_TYPE, null);
+                    return;
+                }
+                int length = request.content().readableBytes();
+                if (length == 0 || length > MAX_MESSAGE_LENGTH) {
+                    write(ctx, HttpUtil.isKeepAlive(request), HttpResponseStatus.BAD_REQUEST, null);
+                    return;
+                }
+                byte[] payload = new byte[length];
+                request.content().readBytes(payload);
+                process(ctx, request, payload);
+                return;
+            }
+            write(ctx, HttpUtil.isKeepAlive(request), HttpResponseStatus.METHOD_NOT_ALLOWED, null);
+        }
+
+        private void process(ChannelHandlerContext ctx, FullHttpRequest request, byte[] payload) {
+            InetSocketAddress client = (InetSocketAddress) ctx.channel().remoteAddress();
+            boolean keepAlive = HttpUtil.isKeepAlive(request);
+            executor.execute(() -> {
+                byte[] encoded;
+                try {
+                    encoded = handler.process(payload, client, "DoH");
+                } catch (RuntimeException e) {
+                    if (ctx.channel().isActive()) {
+                        write(ctx, keepAlive, HttpResponseStatus.INTERNAL_SERVER_ERROR, null);
+                    }
+                    return;
+                }
+                if (!ctx.channel().isActive()) {
+                    return;
+                }
+                if (encoded == null) {
+                    write(ctx, keepAlive, HttpResponseStatus.NO_CONTENT, null);
+                    return;
+                }
+                if (encoded.length == 0 || encoded.length > MAX_MESSAGE_LENGTH) {
+                    write(ctx, keepAlive, HttpResponseStatus.INTERNAL_SERVER_ERROR, null);
+                    return;
+                }
+                write(ctx, keepAlive, HttpResponseStatus.OK, encoded);
+            });
+        }
+
+        /** 在虚拟线程或 IO 线程写回；body 为 null 表示空响应。 */
+        private static void write(ChannelHandlerContext ctx, boolean keepAlive,
+                                  HttpResponseStatus status, byte[] body) {
+            FullHttpResponse response = new DefaultFullHttpResponse(
+                    HttpVersion.HTTP_1_1, status,
+                    body == null ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(body));
+            if (body != null) {
+                response.headers().set(HttpHeaderNames.CONTENT_TYPE, DNS_MEDIA_TYPE);
+                response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
+            } else {
+                response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
+            }
+            response.headers().set(HttpHeaderNames.CONNECTION,
+                    keepAlive ? HttpHeaderValues.KEEP_ALIVE : HttpHeaderValues.CLOSE);
+            ChannelFuture future = ctx.writeAndFlush(response);
+            if (!keepAlive) {
+                future.addListener(ChannelFutureListener.CLOSE);
+            }
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            ctx.close();
         }
     }
 

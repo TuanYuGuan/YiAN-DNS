@@ -16,13 +16,19 @@ public record MetricsDto(
         double upstreamAvgLatencyMs,
         List<ProtocolCountDto> protocols,
         QueryStatsDto queryStats,
-        QueryStatsDto stats
+        QueryStatsDto stats,
+        List<UpstreamStatDto> upstreams
 ) {
     public MetricsDto {
         counters = counters == null ? Map.of() : Map.copyOf(counters);
         protocols = protocols == null ? List.of() : List.copyOf(protocols);
+        upstreams = upstreams == null ? List.of() : List.copyOf(upstreams);
     }
 
     public record ProtocolCountDto(String name, long value) {
+    }
+
+    /** 单个上游服务器统计：server 形如 host:port，queries 为实际发起次数，avgLatencyMs 为成功应答平均耗时。 */
+    public record UpstreamStatDto(String server, long queries, double avgLatencyMs) {
     }
 }

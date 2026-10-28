@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Predicate;
 
 /**
  * 查询日志核心服务：内存统计 + 内存环形缓冲 + 异步落盘三合一。
@@ -25,7 +26,7 @@ import java.util.concurrent.locks.LockSupport;
 public final class QueryLogService implements QueryLogWriter {
 
     private static final long HOUR_MS = 3_600_000L;
-    private static final int BUCKET_COUNT = 24;
+
     private static final long PURGE_INTERVAL_MS = 3_600_000L;
 
     private final QueryLogConfig config;
@@ -39,7 +40,8 @@ public final class QueryLogService implements QueryLogWriter {
     private final BlockingQueue<QueryLogEntry> queue;
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final Thread worker;
-    private final HourBucket[] buckets = new HourBucket[BUCKET_COUNT];
+    private final int bucketCount;
+    private final HourBucket[] buckets;
     private volatile long lastPurgeEpochMs;
 
     private QueryLogService(QueryLogConfig config, QueryLogStore store) {
@@ -47,7 +49,9 @@ public final class QueryLogService implements QueryLogWriter {
         this.store = store;
         this.ring = new QueryLogEntry[config.maxEntries()];
         this.queue = new LinkedBlockingQueue<>(config.bufferSize());
-        for (int i = 0; i < BUCKET_COUNT; i++) {
+        this.bucketCount = Math.max(1, Math.min(config.statsRetentionHours(), 8760));
+        this.buckets = new HourBucket[bucketCount];
+        for (int i = 0; i < bucketCount; i++) {
             buckets[i] = new HourBucket();
         }
         this.lastPurgeEpochMs = System.currentTimeMillis();
@@ -88,7 +92,7 @@ public final class QueryLogService implements QueryLogWriter {
         ringSize.incrementAndGet();
 
         long hour = Math.floorDiv(entry.timestampEpochMs(), HOUR_MS);
-        int idx = (int) Math.floorMod(hour, BUCKET_COUNT);
+        int idx = (int) Math.floorMod(hour, bucketCount);
         HourBucket bucket = buckets[idx];
         if (bucket.hour != hour) {
             synchronized (bucket) {
@@ -103,7 +107,7 @@ public final class QueryLogService implements QueryLogWriter {
     public QueryLogStats statistics(int topN) {
         long now = System.currentTimeMillis();
         long currentHour = Math.floorDiv(now, HOUR_MS);
-        long oldestHour = currentHour - BUCKET_COUNT + 1;
+        long oldestHour = currentHour - bucketCount + 1;
         long total = 0;
         long blocked = 0;
         long cached = 0;
@@ -149,6 +153,14 @@ public final class QueryLogService implements QueryLogWriter {
     }
 
     public List<QueryLogEntry> recentEntries(int limit) {
+        return recentEntries(limit, entry -> true);
+    }
+
+    /**
+     * 从内存环形缓冲区倒序扫描最近条目，按 filter 过滤，最多返回 limit 条。
+     * 管理面低频查询使用，扫描上限为环形容量（maxEntries）。
+     */
+    public List<QueryLogEntry> recentEntries(int limit, Predicate<QueryLogEntry> filter) {
         int count = (int) Math.min(ringSize.get(), ring.length);
         if (limit <= 0 || count == 0) {
             return List.of();
@@ -158,7 +170,7 @@ public final class QueryLogService implements QueryLogWriter {
         for (int i = 0; i < count && result.size() < limit; i++) {
             int idx = Math.floorMod(cursor - 1 - i, ring.length);
             QueryLogEntry entry = ring[idx];
-            if (entry != null) {
+            if (entry != null && (filter == null || filter.test(entry))) {
                 result.add(entry);
             }
         }
@@ -167,6 +179,29 @@ public final class QueryLogService implements QueryLogWriter {
 
     public long enqueuedCount() {
         return queue.size();
+    }
+
+    /** 清空内存环形缓冲并将落盘数据一并删除（不影响统计计数）。 */
+    public synchronized void clearEntries() throws IOException {
+        java.util.Arrays.fill(ring, null);
+        ringCursor.set(0);
+        ringSize.set(0);
+        queue.clear();
+        if (store != null) {
+            store.clear();
+        }
+    }
+
+    /** 清零统计：小时桶、累计计数、拦截/缓存/域名排行、缓冲丢弃计数。 */
+    public void clearStatistics() {
+        allTimeTotal.reset();
+        allTimeBlocked.reset();
+        droppedByBuffer.set(0);
+        for (HourBucket bucket : buckets) {
+            synchronized (bucket) {
+                bucket.reset(Long.MIN_VALUE);
+            }
+        }
     }
 
     @Override

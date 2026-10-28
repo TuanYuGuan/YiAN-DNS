@@ -189,12 +189,16 @@ public final class UpstreamForwarder
 
         for (int i = 0; i < attempts; i++) {
             long start = System.currentTimeMillis();
+            String endpointKey = endpoint.address() + ":" + endpoint.port();
+            if (metrics != null) {
+                metrics.incrementCounter("dns.upstream.queries", endpointKey);
+            }
             try {
                 byte[] responseWire = candidate.transport().exchange(wire, timeout);
                 long elapsed = System.currentTimeMillis() - start;
                 stats.lastLatencyMs.set(elapsed);
                 if (metrics != null) {
-                    metrics.recordLatency("dns.upstream.latency", elapsed);
+                    metrics.recordLatency("dns.upstream.latency", elapsed, endpointKey);
                 }
                 DnsResponse response = parser.parse(
                         responseWire, request.id(), candidate.authority(), elapsed);

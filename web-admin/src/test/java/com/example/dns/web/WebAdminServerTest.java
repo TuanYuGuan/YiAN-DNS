@@ -1,7 +1,8 @@
 package com.example.dns.web;
 
 import com.example.dns.config.DnsConfigManager;
-import com.example.dns.logging.QueryLogConfig;
+
+import com.example.dns.logging.QueryLogEntry;
 import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.web.http.JsonSupport;
@@ -33,6 +34,8 @@ class WebAdminServerTest {
     Path tempDir;
 
     private WebAdminServer server;
+    private QueryLogService queryLog;
+    private InMemoryMetricsRegistry metrics;
     private HttpClient client;
     private String baseUrl;
     private String token;
@@ -41,10 +44,11 @@ class WebAdminServerTest {
     void setUp() throws Exception {
         DnsConfigManager configManager = DnsConfigManager.fromFiles();
         configManager.load();
-        QueryLogService queryLog = QueryLogService.create(QueryLogConfig.defaults());
+        queryLog = QueryLogService.inMemory(1000);
+        metrics = new InMemoryMetricsRegistry();
         server = WebAdminServer.builder(new InetSocketAddress("127.0.0.1", 0))
                 .configManager(configManager)
-                .metrics(new InMemoryMetricsRegistry())
+                .metrics(metrics)
                 .queryLog(queryLog)
                 .plugins(List.of())
                 .ruleService(new RuleService(tempDir.resolve("user-rules.tsv")))
@@ -133,14 +137,109 @@ class WebAdminServerTest {
     }
 
     @Test
+    void queryListSupportsKeywordStatusAndReasonFilters() throws Exception {
+        queryLog.append(new QueryLogEntry(1_700_000_000_001L, "10.0.0.1", "example.com.", "A",
+                "NOERROR", false, true, "", 3, "", "UDP", "A 93.184.216.34"));
+        queryLog.append(new QueryLogEntry(1_700_000_000_002L, "10.0.0.2", "ads.tracker.com.", "A",
+                "FILTERED", true, false, "", 0, "||ads.tracker.com^", "TCP", ""));
+
+        Map<?, ?> byKeyword = json(get("/api/queries?q=example"));
+        assertEquals(1, ((Number) byKeyword.get("count")).intValue());
+
+        Map<?, ?> byStatus = json(get("/api/queries?status=BLOCKED"));
+        assertEquals(1, ((Number) byStatus.get("count")).intValue());
+        Map<?, ?> blockedItem = firstItem(byStatus);
+        assertEquals("BLOCKED", blockedItem.get("status"));
+        assertEquals("TCP", blockedItem.get("protocol"));
+
+        Map<?, ?> byReason = json(get("/api/queries?reason=缓存"));
+        assertEquals(1, ((Number) byReason.get("count")).intValue());
+        Map<?, ?> cachedItem = firstItem(byReason);
+        assertEquals("缓存命中", cachedItem.get("reason"));
+        assertEquals("UDP", cachedItem.get("protocol"));
+    }
+
+    @Test
+    void queryDetailReturnsSingleEntryOr404() throws Exception {
+        queryLog.append(new QueryLogEntry(1_700_000_000_003L, "10.0.0.3", "detail.example.", "AAAA",
+                "NOERROR", false, false, "223.5.5.5:53", 12, "", "DOT", "AAAA 2606:4700::1"));
+
+        HttpResponse<String> ok = get("/api/queries/detail?id=1700000000003");
+        assertEquals(200, ok.statusCode());
+        Map<?, ?> body = json(ok);
+        assertEquals("detail.example.", body.get("qname"));
+        assertEquals("DOT", body.get("protocol"));
+        assertEquals("PROCESSED", body.get("status"));
+        assertEquals("AAAA 2606:4700::1", body.get("answers"));
+
+        assertEquals(404, get("/api/queries/detail?id=999").statusCode());
+        assertEquals(400, get("/api/queries/detail").statusCode());
+    }
+
+    private Map<?, ?> json(HttpResponse<String> response) throws Exception {
+        return JsonSupport.read(
+                new ByteArrayInputStream(response.body().getBytes(StandardCharsets.UTF_8)), Map.class);
+    }
+
+    private static Map<?, ?> firstItem(Map<?, ?> listResponse) {
+        @SuppressWarnings("unchecked")
+        List<Map<?, ?>> items = (List<Map<?, ?>>) listResponse.get("items");
+        assertFalse(items.isEmpty(), "过滤结果不应为空");
+        return items.get(0);
+    }
+
+    @Test
     void metricsAndPluginsEndpointsReturnJson() throws Exception {
-        HttpResponse<String> metrics = get("/api/metrics");
-        assertEquals(200, metrics.statusCode());
+        HttpResponse<String> metricsResponse = get("/api/metrics");
+        assertEquals(200, metricsResponse.statusCode());
         HttpResponse<String> plugins = get("/api/plugins");
         assertEquals(200, plugins.statusCode());
         Map<?, ?> pluginsBody = JsonSupport.read(
                 new ByteArrayInputStream(plugins.body().getBytes(StandardCharsets.UTF_8)), Map.class);
         assertTrue(pluginsBody.containsKey("plugins"));
+    }
+
+    @Test
+    void metricsAggregatesUpstreamStatsByServer() throws Exception {
+        metrics.incrementCounter("dns.upstream.queries", "223.5.5.5:53");
+        metrics.incrementCounter("dns.upstream.queries", "223.5.5.5:53");
+        metrics.incrementCounter("dns.upstream.queries", "8.8.8.8:53");
+        metrics.recordLatency("dns.upstream.latency", 10, "223.5.5.5:53");
+        metrics.recordLatency("dns.upstream.latency", 30, "223.5.5.5:53");
+        metrics.recordLatency("dns.upstream.latency", 50, "8.8.8.8:53");
+
+        Map<?, ?> body = json(get("/api/metrics"));
+        List<?> upstreams = (List<?>) body.get("upstreams");
+        assertEquals(2, upstreams.size());
+        Map<?, ?> primary = (Map<?, ?>) upstreams.get(0);
+        assertEquals("223.5.5.5:53", primary.get("server"));
+        assertEquals(2, ((Number) primary.get("queries")).intValue());
+        assertEquals(20.0, ((Number) primary.get("avgLatencyMs")).doubleValue(), 0.001);
+        Map<?, ?> secondary = (Map<?, ?>) upstreams.get(1);
+        assertEquals("8.8.8.8:53", secondary.get("server"));
+        assertEquals(1, ((Number) secondary.get("queries")).intValue());
+    }
+
+    @Test
+    void maintenanceEndpointsClearQueryLogAndStats() throws Exception {
+        queryLog.append(new QueryLogEntry(1_700_000_000_010L, "10.0.0.9", "clear.example.", "A",
+                "NOERROR", false, false, "", 1, "", "UDP", ""));
+        metrics.incrementCounter("dns.query.total");
+
+        assertEquals(200, send("POST", "/api/maintenance/clear-query-log", "").statusCode());
+        assertTrue(queryLog.recentEntries(10).isEmpty());
+
+        assertEquals(200, send("POST", "/api/maintenance/clear-stats", "").statusCode());
+        assertEquals(0, queryLog.statistics(10).allTimeTotal());
+        assertEquals(0, metrics.getCounterValue("dns.query.total"));
+    }
+
+    @Test
+    void configExposesNewHotUpdateFields() throws Exception {
+        Map<?, ?> cfg = json(get("/api/config"));
+        assertTrue(((Map<?, ?>) cfg.get("server")).containsKey("udpEnabled"));
+        assertTrue(((Map<?, ?>) cfg.get("cache")).containsKey("maxTtlSeconds"));
+        assertTrue(((Map<?, ?>) cfg.get("logging")).containsKey("statsRetentionHours"));
     }
 
     @Test

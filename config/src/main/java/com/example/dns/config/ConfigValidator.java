@@ -41,6 +41,10 @@ public final class ConfigValidator {
         }
         validatePort("server.udpPort", server.udpPort(), false, errors);
         validatePort("server.tcpPort", server.tcpPort(), true, errors);
+        if (!server.udpEnabled() && server.tcpPort() <= 0) {
+            errors.add(new ConfigError("server.udpEnabled",
+                    "UDP 与 TCP 至少启用一种明文传输协议（当前 UDP 已关闭且 TCP 端口为 0）"));
+        }
         if (server.threads() <= 0) {
             errors.add(new ConfigError("server.threads", "线程数必须为正整数"));
         }
@@ -125,6 +129,16 @@ public final class ConfigValidator {
         if (cache.negativeTtlSeconds() < 0) {
             errors.add(new ConfigError("cache.negativeTtlSeconds", "负缓存 TTL 不能为负"));
         }
+        if (cache.minTtlSeconds() < 0) {
+            errors.add(new ConfigError("cache.minTtlSeconds", "最小缓存 TTL 不能为负（0 表示不限制）"));
+        }
+        if (cache.maxTtlSeconds() < 0) {
+            errors.add(new ConfigError("cache.maxTtlSeconds", "最大缓存 TTL 不能为负（0 表示不限制）"));
+        }
+        if (cache.maxTtlSeconds() > 0 && cache.minTtlSeconds() > cache.maxTtlSeconds()) {
+            errors.add(new ConfigError("cache.minTtlSeconds",
+                    "最小缓存 TTL 不能大于最大缓存 TTL（" + cache.maxTtlSeconds() + "）"));
+        }
     }
 
     private static void validateLogging(DnsConfig.LoggingConfig logging, List<ConfigError> errors) {
@@ -137,6 +151,10 @@ public final class ConfigValidator {
         }
         if (logging.bufferSize() <= 0) {
             errors.add(new ConfigError("logging.bufferSize", "查询日志缓冲大小必须为正整数"));
+        }
+        if (logging.statsRetentionHours() <= 0 || logging.statsRetentionHours() > 8760) {
+            errors.add(new ConfigError("logging.statsRetentionHours",
+                    "统计保存时长（小时）必须在 1-8760 之间，如 24=1天、168=7天"));
         }
         if (!ALLOWED_STORAGE_TYPES.contains(logging.storageType())) {
             errors.add(new ConfigError("logging.storageType",
@@ -196,7 +214,7 @@ public final class ConfigValidator {
                 errors.add(new ConfigError("server.dot.port",
                         "DoT 与 server.tcpPort 均为 TCP 监听且端口相同: " + dot.port()));
             }
-            if (dot.port() == server.udpPort()) {
+            if (server.udpEnabled() && dot.port() == server.udpPort()) {
                 errors.add(new ConfigError("server.dot.port",
                         "DoT 端口不得与明文 DNS 端口 server.udpPort 重叠: " + dot.port()));
             }
@@ -207,7 +225,7 @@ public final class ConfigValidator {
                 errors.add(new ConfigError("server.doh.port",
                         "DoH 与 server.tcpPort 均为 TCP 监听且端口相同: " + doh.port()));
             }
-            if (doh.port() == server.udpPort()) {
+            if (server.udpEnabled() && doh.port() == server.udpPort()) {
                 errors.add(new ConfigError("server.doh.port",
                         "DoH 端口不得与明文 DNS 端口 server.udpPort 重叠: " + doh.port()));
             }
@@ -222,11 +240,11 @@ public final class ConfigValidator {
         }
         if (doq.enabled()) {
             validatePort("server.doq.port", doq.port(), false, errors);
-            if (doq.port() == server.udpPort()) {
+            if (server.udpEnabled() && doq.port() == server.udpPort()) {
                 errors.add(new ConfigError("server.doq.port",
                         "DoQ 与 server.udpPort 均为 UDP 监听且端口相同: " + doq.port()));
             }
-            if (doq.port() == server.tcpPort()) {
+            if (server.tcpPort() > 0 && doq.port() == server.tcpPort()) {
                 errors.add(new ConfigError("server.doq.port",
                         "DoQ 端口不得与明文 DNS 端口 server.tcpPort 重叠: " + doq.port()));
             }

@@ -95,6 +95,48 @@ class QueryLogServiceTest {
     }
 
     @Test
+    void recentEntriesSupportsFilterPredicate() {
+        try (QueryLogService service = QueryLogService.inMemory(100)) {
+            long now = System.currentTimeMillis();
+            service.append(entry(now, "example.com", "NOERROR", false, true, ""));
+            service.append(entry(now, "ads.example.net", "FILTERED", true, false, "||ads.example.net^"));
+            assertEquals(1, service.recentEntries(10, e -> e.qname().equals("example.com")).size());
+            assertEquals(1, service.recentEntries(10, QueryLogEntry::blocked).size());
+            assertTrue(service.recentEntries(10, e -> e.qname().equals("missing.com")).isEmpty());
+        }
+    }
+
+    @Test
+    void statsWindowFollowsConfiguredStatsRetentionHours() throws IOException {
+        QueryLogConfig config = new QueryLogConfig(true, "data/querylog", 168, 100, 64, "MEMORY", 1);
+        try (QueryLogService service = QueryLogService.create(config)) {
+            long now = System.currentTimeMillis();
+            service.append(entry(now - 2 * 3_600_000L, "old.example.com", "NOERROR", false, false, ""));
+            service.append(entry(now, "now.example.com", "NOERROR", false, false, ""));
+            assertEquals(1, service.statistics(10).total24h(), "1 小时统计窗口只应包含当前小时条目");
+        }
+    }
+
+    @Test
+    void clearEntriesAndStatisticsResetMemoryData() throws IOException {
+        try (QueryLogService service = QueryLogService.inMemory(100)) {
+            long now = System.currentTimeMillis();
+            service.append(entry(now, "a.example.com", "NOERROR", false, false, ""));
+            assertEquals(1, service.recentEntries(10).size());
+
+            service.clearEntries();
+            assertTrue(service.recentEntries(10).isEmpty());
+            assertEquals(0, service.statistics(10).retainedEntries());
+
+            service.append(entry(now, "b.example.com", "NOERROR", false, false, ""));
+            service.clearStatistics();
+            QueryLogStats stats = service.statistics(10);
+            assertEquals(0, stats.total24h());
+            assertEquals(0, stats.allTimeTotal());
+        }
+    }
+
+    @Test
     void asynchronouslyPersistsToStoreAndFlushOnClose() throws IOException {
         Path dir = tempDir.resolve("qlog");
         QueryLogConfig config = new QueryLogConfig(true, dir.toString(), 7, 1000, 64, "JSONL");

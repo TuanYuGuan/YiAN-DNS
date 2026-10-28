@@ -72,6 +72,30 @@ public final class JsonFileQueryLogStore implements QueryLogStore {
         purgeExpired();
     }
 
+    /** 关闭当前写入句柄并删除目录下全部 querylog-*.jsonl；后续 append 会自动重新创建文件。 */
+    @Override
+    public synchronized void clear() throws IOException {
+        if (writer != null) {
+            writer.flush();
+            writer.close();
+            writer = null;
+            writerDate = null;
+        }
+        if (!Files.isDirectory(directory)) {
+            return;
+        }
+        try (Stream<Path> files = Files.list(directory)) {
+            files.filter(p -> p.getFileName().toString().startsWith("querylog-")
+                            && p.getFileName().toString().endsWith(".jsonl"))
+                    .forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
+                        }
+                    });
+        }
+    }
+
     public Path directory() {
         return directory;
     }
@@ -152,6 +176,8 @@ public final class JsonFileQueryLogStore implements QueryLogStore {
                 .append(",\"upstream\":\"").append(escape(e.upstream()))
                 .append("\",\"elapsed\":").append(e.elapsedMs())
                 .append(",\"rule\":\"").append(escape(e.matchedRule()))
+                .append("\",\"protocol\":\"").append(escape(e.protocol()))
+                .append("\",\"answers\":\"").append(escape(e.answers()))
                 .append("\"}");
         return sb.toString();
     }

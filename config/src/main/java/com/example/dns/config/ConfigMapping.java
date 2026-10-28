@@ -37,7 +37,8 @@ final class ConfigMapping {
                 server.getInt("tcpPort", defaults.server().tcpPort()),
                 server.getInt("threads", defaults.server().threads()),
                 server.getString("hostname", defaults.server().hostname()),
-                tlsConfig, dotConfig, dohConfig, doqConfig);
+                tlsConfig, dotConfig, dohConfig, doqConfig,
+                server.getBoolean("udpEnabled", defaults.server().udpEnabled()));
 
         List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
         if (!tree.has("upstreams")) {
@@ -74,7 +75,9 @@ final class ConfigMapping {
                 cache.getBoolean("enabled", defaults.cache().enabled()),
                 cache.getInt("maxEntries", defaults.cache().maxEntries()),
                 cache.getLong("defaultTtlSeconds", defaults.cache().defaultTtlSeconds()),
-                cache.getLong("negativeTtlSeconds", defaults.cache().negativeTtlSeconds()));
+                cache.getLong("negativeTtlSeconds", defaults.cache().negativeTtlSeconds()),
+                cache.getLong("minTtlSeconds", defaults.cache().minTtlSeconds()),
+                cache.getLong("maxTtlSeconds", defaults.cache().maxTtlSeconds()));
 
         ConfigNode logging = tree.node("logging");
         int retentionHours = resolveRetentionHours(logging, defaults.logging().retentionHours());
@@ -85,7 +88,8 @@ final class ConfigMapping {
                 logging.getString("level", defaults.logging().level()),
                 logging.getInt("maxEntries", defaults.logging().maxEntries()),
                 logging.getInt("bufferSize", defaults.logging().bufferSize()),
-                logging.getString("storageType", defaults.logging().storageType()));
+                logging.getString("storageType", defaults.logging().storageType()),
+                logging.getInt("statsRetentionHours", defaults.logging().statsRetentionHours()));
 
         ConfigNode storage = tree.node("storage");
         DnsConfig.StorageConfig storageConfig = new DnsConfig.StorageConfig(

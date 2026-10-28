@@ -56,7 +56,8 @@ public record DnsConfig(
     }
 
     public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
-                               String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq) {
+                               String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
+                               boolean udpEnabled) {
         public ServerConfig {
             bindAddress = bindAddress == null || bindAddress.isBlank() ? "0.0.0.0" : bindAddress;
             hostname = hostname == null ? "" : hostname.trim();
@@ -69,9 +70,15 @@ public record DnsConfig(
             doq = doq == null ? DoqConfig.defaults() : doq;
         }
 
+        /** 旧 9 参构造器：默认启用 UDP 监听。 */
+        public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
+                            String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq) {
+            this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq, true);
+        }
+
         public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
                             TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq) {
-            this(bindAddress, udpPort, tcpPort, threads, "", tls, dot, doh, doq);
+            this(bindAddress, udpPort, tcpPort, threads, "", tls, dot, doh, doq, true);
         }
 
 
@@ -202,7 +209,8 @@ public record DnsConfig(
         }
     }
 
-    public record CacheConfig(boolean enabled, int maxEntries, long defaultTtlSeconds, long negativeTtlSeconds) {
+    public record CacheConfig(boolean enabled, int maxEntries, long defaultTtlSeconds,
+                              long negativeTtlSeconds, long minTtlSeconds, long maxTtlSeconds) {
         public CacheConfig {
             if (maxEntries <= 0) {
                 maxEntries = 100_000;
@@ -213,14 +221,28 @@ public record DnsConfig(
             if (negativeTtlSeconds < 0) {
                 negativeTtlSeconds = 60;
             }
+            if (minTtlSeconds < 0) {
+                minTtlSeconds = 0;
+            }
+            if (maxTtlSeconds < 0) {
+                maxTtlSeconds = 0;
+            }
+            if (maxTtlSeconds > 0 && minTtlSeconds > maxTtlSeconds) {
+                minTtlSeconds = maxTtlSeconds;
+            }
+        }
+
+        /** 旧 4 参构造器：不限制 TTL 上下限。 */
+        public CacheConfig(boolean enabled, int maxEntries, long defaultTtlSeconds, long negativeTtlSeconds) {
+            this(enabled, maxEntries, defaultTtlSeconds, negativeTtlSeconds, 0, 0);
         }
 
         public CacheConfig(boolean enabled, int maxEntries, long defaultTtlSeconds) {
-            this(enabled, maxEntries, defaultTtlSeconds, 60);
+            this(enabled, maxEntries, defaultTtlSeconds, 60, 0, 0);
         }
 
         public static CacheConfig defaults() {
-            return new CacheConfig(true, 100_000, 300, 60);
+            return new CacheConfig(true, 100_000, 300, 60, 0, 0);
         }
     }
 
@@ -235,9 +257,11 @@ public record DnsConfig(
             String level,
             int maxEntries,
             int bufferSize,
-            String storageType
+            String storageType,
+            int statsRetentionHours
     ) {
         public static final int DEFAULT_RETENTION_HOURS = 168;
+        public static final int DEFAULT_STATS_RETENTION_HOURS = 24;
 
         public LoggingConfig {
             queryLogPath = queryLogPath == null || queryLogPath.isBlank() ? "querylog" : queryLogPath;
@@ -253,11 +277,22 @@ public record DnsConfig(
             }
             storageType = storageType == null || storageType.isBlank()
                     ? "JSONL" : storageType.trim().toUpperCase(Locale.ROOT);
+            if (statsRetentionHours <= 0) {
+                statsRetentionHours = DEFAULT_STATS_RETENTION_HOURS;
+            }
+        }
+
+        /** 旧 7 参构造器：统计窗口默认 24 小时。 */
+        public LoggingConfig(boolean queryLogEnabled, String queryLogPath, int retentionHours, String level,
+                             int maxEntries, int bufferSize, String storageType) {
+            this(queryLogEnabled, queryLogPath, retentionHours, level, maxEntries, bufferSize, storageType,
+                    DEFAULT_STATS_RETENTION_HOURS);
         }
 
         /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
         public LoggingConfig(boolean queryLogEnabled, String queryLogPath, int retentionDays, String level) {
-            this(queryLogEnabled, queryLogPath, retentionDays * 24, level, 100_000, 8_192, "JSONL");
+            this(queryLogEnabled, queryLogPath, retentionDays * 24, level, 100_000, 8_192, "JSONL",
+                    DEFAULT_STATS_RETENTION_HOURS);
         }
 
         /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
@@ -267,7 +302,7 @@ public record DnsConfig(
 
         public static LoggingConfig defaults() {
             return new LoggingConfig(true, "querylog", DEFAULT_RETENTION_HOURS,
-                    "INFO", 100_000, 8_192, "JSONL");
+                    "INFO", 100_000, 8_192, "JSONL", DEFAULT_STATS_RETENTION_HOURS);
         }
     }
 
@@ -299,6 +334,7 @@ public record DnsConfig(
         Map<String, Object> serverNode = new LinkedHashMap<>();
         serverNode.put("bindAddress", server.bindAddress());
         serverNode.put("udpPort", server.udpPort());
+        serverNode.put("udpEnabled", server.udpEnabled());
         serverNode.put("tcpPort", server.tcpPort());
         serverNode.put("threads", server.threads());
         serverNode.put("hostname", server.hostname());
@@ -347,11 +383,14 @@ public record DnsConfig(
         cacheNode.put("maxEntries", cache.maxEntries());
         cacheNode.put("defaultTtlSeconds", cache.defaultTtlSeconds());
         cacheNode.put("negativeTtlSeconds", cache.negativeTtlSeconds());
+        cacheNode.put("minTtlSeconds", cache.minTtlSeconds());
+        cacheNode.put("maxTtlSeconds", cache.maxTtlSeconds());
         tree.put("cache", cacheNode);
         Map<String, Object> loggingNode = new LinkedHashMap<>();
         loggingNode.put("queryLogEnabled", logging.queryLogEnabled());
         loggingNode.put("queryLogPath", logging.queryLogPath());
         loggingNode.put("retentionHours", logging.retentionHours());
+        loggingNode.put("statsRetentionHours", logging.statsRetentionHours());
         loggingNode.put("maxEntries", logging.maxEntries());
         loggingNode.put("bufferSize", logging.bufferSize());
         loggingNode.put("storageType", logging.storageType());

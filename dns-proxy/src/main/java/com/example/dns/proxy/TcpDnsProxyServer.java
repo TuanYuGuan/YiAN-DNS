@@ -57,6 +57,11 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
         }
         if (acceptThread != null) {
             acceptThread.interrupt();
+            try {
+                acceptThread.join(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

@@ -25,18 +25,31 @@ public final class CaffeineDnsCache implements DnsCache {
     private final Cache<String, CacheEntry> cache;
     private final long defaultTtlSeconds;
     private final long negativeTtlSeconds;
+    private final long minTtlSeconds;
+    private final long maxTtlSeconds;
 
     public CaffeineDnsCache(int maxEntries, long defaultTtlSeconds) {
         this(maxEntries, defaultTtlSeconds, DEFAULT_NEGATIVE_TTL_SECONDS);
     }
 
     public CaffeineDnsCache(int maxEntries, long defaultTtlSeconds, long negativeTtlSeconds) {
+        this(maxEntries, defaultTtlSeconds, negativeTtlSeconds, 0, 0);
+    }
+
+    /**
+     * @param minTtlSeconds TTL 下限（秒），小于该值的应答按该值缓存；0 表示不限制
+     * @param maxTtlSeconds TTL 上限（秒），大于该值的应答截断缓存；0 表示不限制
+     */
+    public CaffeineDnsCache(int maxEntries, long defaultTtlSeconds, long negativeTtlSeconds,
+                            long minTtlSeconds, long maxTtlSeconds) {
         if (maxEntries <= 0) {
             throw new IllegalArgumentException("maxEntries 必须为正数");
         }
         this.defaultTtlSeconds = defaultTtlSeconds > 0 ? defaultTtlSeconds : DEFAULT_TTL_SECONDS;
         this.negativeTtlSeconds = negativeTtlSeconds > 0
                 ? negativeTtlSeconds : DEFAULT_NEGATIVE_TTL_SECONDS;
+        this.minTtlSeconds = Math.max(0, minTtlSeconds);
+        this.maxTtlSeconds = Math.max(0, maxTtlSeconds);
         this.cache = Caffeine.newBuilder()
                 .maximumSize(maxEntries)
                 .expireAfter(new Expiry<String, CacheEntry>() {
@@ -72,6 +85,12 @@ public final class CaffeineDnsCache implements DnsCache {
         long ttl = ttlSeconds > 0
                 ? ttlSeconds
                 : (isNegative(response) ? negativeTtlSeconds : defaultTtlSeconds);
+        if (maxTtlSeconds > 0 && ttl > maxTtlSeconds) {
+            ttl = maxTtlSeconds;
+        }
+        if (minTtlSeconds > 0 && ttl < minTtlSeconds) {
+            ttl = minTtlSeconds;
+        }
         long expiresAt = System.currentTimeMillis() + ttl * 1000;
         cache.put(key, new CacheEntry(response, expiresAt));
     }

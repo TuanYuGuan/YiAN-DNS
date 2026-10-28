@@ -10,6 +10,7 @@ import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.controller.AuthController;
 import com.example.dns.web.controller.ConfigController;
 import com.example.dns.web.controller.ConnectionsController;
+import com.example.dns.web.controller.MaintenanceController;
 import com.example.dns.web.controller.MetricsController;
 import com.example.dns.web.controller.PluginController;
 import com.example.dns.web.controller.QueryLogController;
@@ -82,6 +83,7 @@ public final class WebAdminServer implements AdminServer {
         new ConfigController(configManager).register(router);
         new MetricsController(metrics, queryLog).register(router);
         new ConnectionsController(connectionTracker).register(router);
+        new MaintenanceController(queryLog, metrics).register(router);
         router.anonymous("GET", "/", this::dashboard);
         router.anonymous("GET", "/index.html", this::dashboard);
         server.createContext("/assets/", this::staticAsset);

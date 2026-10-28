@@ -85,6 +85,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private DnsCache cache;
     private UpstreamForwarder forwarder;
     private RuleService ruleService;
+    private DnsServerHandler handler;
+    private DnsHandlerPipeline pipeline;
+    private DnsConfig appliedConfig;
     private UdpDnsProxyServer udpServer;
     private TcpDnsProxyServer tcpServer;
     private TlsMaterial tlsMaterial;
@@ -149,20 +152,22 @@ public final class DnsGatewayApplication implements AutoCloseable {
             forwarder = buildForwarder(config.upstreams(), metrics);
 
             // 9. 查询流水线 + 编解码 + 消息处理器
-            DnsServerHandler handler = new DnsServerHandler(new DnsjavaCodec(),
-                    new DnsHandlerPipeline(filterEngine, cache, forwarder,
-                            PluginLoader.ofType(plugins, DnsRequestFilter.class),
-                            PluginLoader.ofType(plugins, DnsResponseFilter.class),
-                            queryLog, metrics));
+            pipeline = new DnsHandlerPipeline(filterEngine, cache, forwarder,
+                    PluginLoader.ofType(plugins, DnsRequestFilter.class),
+                    PluginLoader.ofType(plugins, DnsResponseFilter.class),
+                    queryLog, metrics);
+            handler = new DnsServerHandler(new DnsjavaCodec(), pipeline);
 
             // 10. UDP/TCP 监听：端口占用快速失败并给出指引
             DnsConfig.ServerConfig server = config.server();
-            udpServer = new UdpDnsProxyServer(
-                    new InetSocketAddress(server.bindAddress(), server.udpPort()), handler);
-            try {
-                udpServer.start();
-            } catch (IOException e) {
-                throw new PortInUseException("UDP", server.udpPort(), e);
+            if (server.udpEnabled()) {
+                udpServer = new UdpDnsProxyServer(
+                        new InetSocketAddress(server.bindAddress(), server.udpPort()), handler);
+                try {
+                    udpServer.start();
+                } catch (IOException e) {
+                    throw new PortInUseException("UDP", server.udpPort(), e);
+                }
             }
             if (server.tcpPort() > 0) {
                 tcpServer = new TcpDnsProxyServer(
@@ -177,6 +182,12 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
             // 11. 安全传输：DoT/DoH/DoQ 按配置启用；三协议任一启用时加载一次证书共享
             initSecureTransports(config, handler);
+
+            // 11.1 运行期热更新监听：上游/缓存即时生效，协议监听热启停
+            appliedConfig = config;
+            configManager.addListener("upstreams", (section, cfg) -> applyUpstreams(cfg));
+            configManager.addListener("cache", (section, cfg) -> applyCache(cfg));
+            configManager.addListener("server", (section, cfg) -> applyServer(cfg));
 
             // 12. Web 管理面：独立端口独立线程池，enabled=false 时不启动
             initWebAdmin(config.web());
@@ -337,7 +348,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         try {
             queryLog = QueryLogService.create(new QueryLogConfig(true, logDir.toString(),
                     logging.retentionHours(), logging.maxEntries(), logging.bufferSize(),
-                    logging.storageType()));
+                    logging.storageType(), logging.statsRetentionHours()));
         } catch (IOException e) {
             System.err.println("[WARN] 查询日志文件存储不可用，降级为内存模式: " + e.getMessage());
             queryLog = QueryLogService.inMemory(logging.maxEntries());
@@ -366,12 +377,169 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return List.copyOf(started);
     }
 
+    // ===== 运行期热更新（Web 管理端 PUT /api/config 触发） =====
+
+    /** 上游变更：重建 UpstreamForwarder 并注入流水线，关闭旧转发器。 */
+    private synchronized void applyUpstreams(DnsConfig config) {
+        UpstreamForwarder previous = forwarder;
+        try {
+            UpstreamForwarder rebuilt = buildForwarder(config.upstreams(), metrics);
+            forwarder = rebuilt;
+            if (pipeline != null) {
+                pipeline.updateResolver(rebuilt);
+            }
+            if (previous != null) {
+                try {
+                    previous.close();
+                } catch (RuntimeException ignored) {
+                }
+            }
+            System.out.println("[HOT] 上游配置已热更新，共 " + config.upstreams().size() + " 个上游");
+        } catch (RuntimeException e) {
+            System.err.println("[WARN] 上游配置热更新失败，保持原上游: " + e.getMessage());
+        }
+    }
+
+    /** 缓存变更：重建缓存引擎并注入流水线（enabled=false 时置空）。 */
+    private synchronized void applyCache(DnsConfig config) {
+        DnsCache rebuilt = initCache(config.cache());
+        cache = rebuilt;
+        if (pipeline != null) {
+            pipeline.updateCache(rebuilt);
+        }
+        System.out.println("[HOT] 缓存配置已热更新: " + (rebuilt == null
+                ? "已关闭" : "启用(" + config.cache().maxEntries() + " 条)"));
+    }
+
+    /** 协议变更：热启停 UDP/TCP/DoT/DoH/DoQ 监听；失败时回滚到上一套已应用配置。 */
+    private synchronized void applyServer(DnsConfig config) {
+        DnsConfig fallback = appliedConfig;
+        try {
+            rebuildTransportServers(config);
+            appliedConfig = config;
+            System.out.println("[HOT] DNS 协议配置已热更新");
+        } catch (RuntimeException e) {
+            System.err.println("[WARN] DNS 协议热更新失败: " + e.getMessage());
+            if (fallback != null) {
+                try {
+                    rebuildTransportServers(fallback);
+                    System.out.println("[HOT] 已回滚到上一套协议监听配置");
+                } catch (RuntimeException rollbackError) {
+                    System.err.println("[ERROR] 协议监听回滚失败: " + rollbackError.getMessage());
+                }
+            }
+        }
+    }
+
+    /** 停旧监听后按新配置重建；任一失败抛 RuntimeException 由 applyServer 回滚。 */
+    private void rebuildTransportServers(DnsConfig config) {
+        DnsConfig.ServerConfig server = config.server();
+        stopTransportServers();
+        if (server.udpEnabled()) {
+            try {
+                udpServer = startUdpWithRetry(server);
+            } catch (IOException e) {
+                throw new PortInUseException("UDP", server.udpPort(), e);
+            }
+            System.out.println("  DNS UDP  : /" + server.bindAddress() + ":" + server.udpPort());
+        }
+        if (server.tcpPort() > 0) {
+            try {
+                tcpServer = startTcpWithRetry(server);
+            } catch (IOException e) {
+                throw new PortInUseException("TCP", server.tcpPort(), e);
+            }
+            System.out.println("  DNS TCP  : /" + server.bindAddress() + ":" + server.tcpPort());
+        }
+        initSecureTransports(config, handler);
+    }
+
+    /** 热重启时旧 socket 释放可能有毫秒级延迟，绑定失败短暂重试。 */
+    private UdpDnsProxyServer startUdpWithRetry(DnsConfig.ServerConfig server) throws IOException {
+        IOException last = null;
+        for (int i = 0; i < 10; i++) {
+            UdpDnsProxyServer udp = new UdpDnsProxyServer(
+                    new InetSocketAddress(server.bindAddress(), server.udpPort()), handler);
+            try {
+                udp.start();
+                return udp;
+            } catch (IOException e) {
+                last = e;
+                sleepQuietly(100L);
+            }
+        }
+        throw last == null ? new IOException("UDP 绑定失败") : last;
+    }
+
+    private TcpDnsProxyServer startTcpWithRetry(DnsConfig.ServerConfig server) throws IOException {
+        IOException last = null;
+        for (int i = 0; i < 10; i++) {
+            TcpDnsProxyServer tcp = new TcpDnsProxyServer(
+                    new InetSocketAddress(server.bindAddress(), server.tcpPort()), handler, connections);
+            try {
+                tcp.start();
+                return tcp;
+            } catch (IOException e) {
+                last = e;
+                sleepQuietly(100L);
+            }
+        }
+        throw last == null ? new IOException("TCP 绑定失败") : last;
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void stopTransportServers() {
+        if (doqServer != null) {
+            try {
+                doqServer.stop();
+            } catch (RuntimeException ignored) {
+            }
+            doqServer = null;
+        }
+        if (dohServer != null) {
+            try {
+                dohServer.stop();
+            } catch (RuntimeException ignored) {
+            }
+            dohServer = null;
+        }
+        if (dotServer != null) {
+            try {
+                dotServer.stop();
+            } catch (RuntimeException ignored) {
+            }
+            dotServer = null;
+        }
+        if (tcpServer != null) {
+            try {
+                tcpServer.stop();
+            } catch (RuntimeException ignored) {
+            }
+            tcpServer = null;
+        }
+        if (udpServer != null) {
+            try {
+                udpServer.stop();
+            } catch (RuntimeException ignored) {
+            }
+            udpServer = null;
+        }
+    }
+
     private DnsCache initCache(DnsConfig.CacheConfig cacheConfig) {
         if (!cacheConfig.enabled()) {
             return null;
         }
         return CachingDnsCacheProvider.caffeine(cacheConfig.maxEntries(),
-                cacheConfig.defaultTtlSeconds(), cacheConfig.negativeTtlSeconds()).engine();
+                cacheConfig.defaultTtlSeconds(), cacheConfig.negativeTtlSeconds(),
+                cacheConfig.minTtlSeconds(), cacheConfig.maxTtlSeconds()).engine();
     }
 
     private UpstreamForwarder buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
@@ -594,7 +762,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     private void printBanner(DnsConfig config) {
             System.out.println("DNS 服务启动完成 (v" + buildVersion() + ")");
-        System.out.println("  DNS UDP  : " + udpServer.localAddress());
+        System.out.println("  DNS UDP  : " + (udpServer == null ? "已禁用" : udpServer.localAddress()));
         System.out.println("  DNS TCP  : " + (tcpServer == null ? "已禁用" : tcpServer.localAddress().toString()));
         System.out.println("  DoT      : " + (dotServer == null ? "已禁用"
                 : dotServer.localAddress() + secureClientHint(config, "dot", config.server().dot().port())));

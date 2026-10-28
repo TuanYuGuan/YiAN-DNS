@@ -5,6 +5,7 @@
 server:
   bindAddress: 0.0.0.0      # DNS 监听地址
   udpPort: 53               # UDP 监听端口
+  udpEnabled: true          # UDP 监听开关（false 时不启动 UDP；TCP/DoT/DoH 至少启用一种）
   tcpPort: 53               # TCP 监听端口（0 = 禁用 TCP）
   threads: 8                # 工作线程数
   hostname: ""              # 对外服务域名（如 dns.example.com，可选）：启动时校验证书覆盖该域名，
@@ -54,6 +55,8 @@ cache:
   maxEntries: 100000        # W-TinyLFU 容量
   defaultTtlSeconds: 300    # 正向应答默认 TTL
   negativeTtlSeconds: 60    # NXDOMAIN 负缓存 TTL
+  minTtlSeconds: 0          # 最小缓存 TTL（低于该值提升到该值；0 = 不限制）
+  maxTtlSeconds: 0          # 最大缓存 TTL（高于该值截断到该值；0 = 不限制）
 
 storage:                    # 数据存储根目录：查询日志等数据落盘基准
   dataDir: data             # 相对路径以 Jar 包所在目录为基准解析（默认 <jar目录>/data）；也可填绝对路径
@@ -62,6 +65,7 @@ logging:
   queryLogEnabled: true
   queryLogPath: querylog    # 相对 storage.dataDir 的子目录（绝对路径则直接使用）
   retentionHours: 168       # 保留时长统一以小时存储：24=1天 / 168=7天 / 720=30天 / 2160=90天（或任意自定义小时数）
+  statsRetentionHours: 24   # 统计数据窗口（小时）：24=最近1天 / 168=最近7天
   maxEntries: 100000        # 内存环形缓冲最大条目
   bufferSize: 8192          # 异步写入队列容量
   storageType: JSONL        # JSONL（按天轮转文件）/ MEMORY（仅内存）

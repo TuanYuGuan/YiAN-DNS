@@ -87,6 +87,39 @@ class DoHServerTest {
     }
 
     @Test
+    void supportsHttp11PostAndGet() throws Exception {
+        DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
+                SecureDnsTestSupport.newFixedAResponseHandler(), tlsMaterial());
+        try {
+            server.start();
+            HttpClient client = newHttp11Client();
+            byte[] query = SecureDnsTestSupport.buildQuery().toWire();
+            HttpRequest post = HttpRequest.newBuilder()
+                    .uri(dohUri(server, "/dns-query"))
+                    .header("Content-Type", DNS_MEDIA_TYPE)
+                    .timeout(Duration.ofSeconds(5))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(query))
+                    .build();
+            HttpResponse<byte[]> postResponse = client.send(post, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, postResponse.statusCode());
+            assertEquals(HttpClient.Version.HTTP_1_1, postResponse.version());
+            Message dns = new Message(postResponse.body());
+            assertEquals(0, dns.getHeader().getRcode());
+            assertEquals("1.2.3.4", dns.getSection(Section.ANSWER).get(0).rdataToString());
+
+            String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(query);
+            HttpRequest get = HttpRequest.newBuilder()
+                    .uri(URI.create(dohUri(server, "/dns-query") + "?dns=" + encoded))
+                    .timeout(Duration.ofSeconds(5))
+                    .GET()
+                    .build();
+            assertEquals(200, client.send(get, HttpResponse.BodyHandlers.ofByteArray()).statusCode());
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
     void wrongPathReturns404() throws Exception {
         DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
                 SecureDnsTestSupport.newFixedAResponseHandler(), tlsMaterial());
@@ -179,6 +212,30 @@ class DoHServerTest {
         return HttpClient.newBuilder()
                 .sslContext(clientContext)
                 .version(HttpClient.Version.HTTP_2)
+                .connectTimeout(Duration.ofSeconds(5))
+                .build();
+    }
+
+    /** HTTP/1.1 客户端（不启用 h2 ALPN），验证 RFC 8484 的 HTTP/1.1 兼容路径。 */
+    private static HttpClient newHttp11Client() throws Exception {
+        SSLContext clientContext = SSLContext.getInstance("TLS");
+        clientContext.init(null, new TrustManager[]{new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        }}, new SecureRandom());
+        return HttpClient.newBuilder()
+                .sslContext(clientContext)
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
     }

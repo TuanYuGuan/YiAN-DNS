@@ -35,7 +35,20 @@ export async function request(path, options = {}) {
     throw new Error(`401 Unauthorized: ${rest.method || 'GET'} ${path}`)
   }
   if (!res.ok) {
-    throw new Error(`${rest.method || 'GET'} ${path} -> HTTP ${res.status}`)
+    let detail = ''
+    try {
+      const body = await res.text()
+      if (body) {
+        const parsed = JSON.parse(body)
+        detail = parsed?.message
+          || (Array.isArray(parsed?.errors) && parsed.errors.length
+            ? parsed.errors.map(e => e.message || e.field).join('；')
+            : '')
+      }
+    } catch {
+      // 非 JSON 错误体：保留状态码提示
+    }
+    throw new Error(`${rest.method || 'GET'} ${path} -> HTTP ${res.status}${detail ? '：' + detail : ''}`)
   }
   const text = await res.text()
   return text ? JSON.parse(text) : null

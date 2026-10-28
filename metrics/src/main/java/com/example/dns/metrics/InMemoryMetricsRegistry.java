@@ -31,8 +31,32 @@ public final class InMemoryMetricsRegistry implements MetricsRegistry {
 
     @Override
     public void recordLatency(String name, long millis) {
-        latencySum.computeIfAbsent(name, k -> new LongAdder()).add(millis);
-        latencyCount.computeIfAbsent(name, k -> new LongAdder()).increment();
+        recordLatency(name, millis, new String[0]);
+    }
+
+    @Override
+    public void recordLatency(String name, long millis, String... tags) {
+        String key = qualify(name, tags);
+        latencySum.computeIfAbsent(key, k -> new LongAdder()).add(millis);
+        latencyCount.computeIfAbsent(key, k -> new LongAdder()).increment();
+    }
+
+    /** 当前已登记的计数器名称快照（含带标签键，如 dns.upstream.queries{223.5.5.5:53}）。 */
+    public java.util.Set<String> counterNames() {
+        return java.util.Set.copyOf(counters.keySet());
+    }
+
+    /** 清空全部计数器、时延聚合与 QPS 滑窗（管理端"清除统计数据"）。 */
+    public void clear() {
+        counters.clear();
+        latencySum.clear();
+        latencyCount.clear();
+        for (SecondBucket bucket : qpsBuckets) {
+            synchronized (bucket) {
+                bucket.second = 0;
+                bucket.count.reset();
+            }
+        }
     }
 
     @Override

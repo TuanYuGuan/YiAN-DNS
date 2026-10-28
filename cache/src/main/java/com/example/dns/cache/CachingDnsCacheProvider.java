@@ -35,6 +35,15 @@ public final class CachingDnsCacheProvider implements DnsCacheProvider {
                 new CaffeineDnsCache(maxEntries, defaultTtlSeconds, negativeTtlSeconds));
     }
 
+    /** 带 TTL 上下限的构造：minTtlSeconds/maxTtlSeconds 为 0 表示不限制。 */
+    public static CachingDnsCacheProvider caffeine(int maxEntries, long defaultTtlSeconds,
+                                                   long negativeTtlSeconds,
+                                                   long minTtlSeconds, long maxTtlSeconds) {
+        return new CachingDnsCacheProvider(
+                new CaffeineDnsCache(maxEntries, defaultTtlSeconds, negativeTtlSeconds,
+                        minTtlSeconds, maxTtlSeconds));
+    }
+
     public DnsCache engine() {
         return cache;
     }

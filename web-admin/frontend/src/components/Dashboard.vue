@@ -56,7 +56,20 @@
           <el-col :xs="24" :md="12">
             <div class="panel">
               <div class="panel-title">上游查询次数和时延</div>
-              <ChartCard :option="upstreamOption" height="300px" />
+              <el-table
+                :data="metrics.upstreams"
+                size="small"
+                height="240"
+                empty-text="暂无上游数据"
+                class="upstream-table"
+                :default-sort="{ prop: 'queries', order: 'descending' }"
+              >
+                <el-table-column prop="server" label="上游服务器" min-width="150" show-overflow-tooltip />
+                <el-table-column prop="queries" label="查询次数" width="110" align="right" sortable />
+                <el-table-column prop="avgLatencyMs" label="响应时间" width="120" align="right" sortable>
+                  <template #default="{ row }">{{ formatLatency(row.avgLatencyMs) }}</template>
+                </el-table-column>
+              </el-table>
             </div>
           </el-col>
         </el-row>
@@ -76,59 +89,9 @@
         </el-row>
       </template>
 
-      <template v-else-if="activeNav === 'settings'">
-        <el-row :gutter="20" class="card-row">
-          <el-col :xs="24" :md="12">
-            <div class="panel panel-form">
-              <div class="panel-title">数据存储</div>
-              <el-form :model="settingsForm" label-width="140px" @submit.prevent>
-                <el-form-item label="数据目录">
-                  <el-input v-model="settingsForm.dataDir" placeholder="data（相对 Jar 目录）" />
-                  <div class="form-tip">相对路径以 Jar 包所在目录为基准，默认 data；也可填绝对路径</div>
-                </el-form-item>
-                <el-form-item label="查询日志路径">
-                  <el-input v-model="settingsForm.queryLogPath" placeholder="querylog（相对数据目录）" />
-                  <div class="form-tip">相对数据目录的子目录；绝对路径则直接使用</div>
-                </el-form-item>
-                <el-form-item label="日志保留时长">
-                  <el-select v-model="settingsForm.retentionChoice" class="retention-select">
-                    <el-option v-for="o in retentionOptions" :key="o.value" :label="o.label" :value="o.value" />
-                    <el-option label="自定义" value="custom" />
-                  </el-select>
-                  <el-input-number
-                    v-if="settingsForm.retentionChoice === 'custom'"
-                    v-model="settingsForm.customRetentionHours"
-                    :min="1" :max="8760" controls-position="right"
-                    class="custom-retention"
-                  />
-                  <span v-if="settingsForm.retentionChoice === 'custom'" class="retention-hint">
-                    小时（{{ formatRetention(settingsForm.customRetentionHours) }}）
-                  </span>
-                </el-form-item>
-                <el-form-item>
-                  <el-button type="primary" :loading="settingsSaving" @click="saveSettings">
-                    保存配置
-                  </el-button>
-                  <el-button @click="loadSettings">重置</el-button>
-                </el-form-item>
-              </el-form>
-            </div>
-          </el-col>
-          <el-col :xs="24" :md="12">
-            <div class="panel panel-form">
-              <div class="panel-title">说明</div>
-              <ul class="settings-notes">
-                <li>保留时长统一以小时写入配置文件（24=1天、168=7天、720=30天、2160=90天）。</li>
-                <li>不足 1 天按 1 天显示；1-29 天整数天按"N 天"显示；≥30 天按天显示。</li>
-                <li>存储目录与日志路径修改在下次重启后完全生效。</li>
-                <li>配置校验失败时返回字段级错误，当前配置保持不变。</li>
-              </ul>
-            </div>
-          </el-col>
-        </el-row>
-      </template>
+      <SettingsPanel v-else-if="activeNav === 'settings'" />
 
-      <el-empty v-else description="查询日志页面（开发中）" />
+      <QuerySettings v-else />
     </main>
   </div>
 </template>
@@ -139,6 +102,8 @@ import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
 import StatCard from './StatCard.vue'
 import ChartCard from './ChartCard.vue'
+import QuerySettings from './QuerySettings.vue'
+import SettingsPanel from './SettingsPanel.vue'
 import { request, clearToken } from '../api/http.js'
 
 const emit = defineEmits(['logout'])
@@ -153,22 +118,10 @@ const metrics = reactive({
   topDomains: [],
   topBlocked: [],
   protocols: [],
-  upstream: { labels: [], counts: [], latencies: [] }
+  upstreams: []
 })
 const connections = reactive({ TCP: 0, DoT: 0, DoH: 0, totalActive: 0 })
-const retentionOptions = [
-  { label: '1 天', value: 24 },
-  { label: '7 天', value: 168 },
-  { label: '30 天', value: 720 },
-  { label: '90 天', value: 2160 }
-]
-const settingsForm = reactive({
-  dataDir: 'data',
-  queryLogPath: 'querylog',
-  retentionChoice: 168,
-  customRetentionHours: 24
-})
-const settingsSaving = ref(false)
+
 let timer = null
 
 const fmt = n => Number(n).toLocaleString('zh-CN')
@@ -187,17 +140,6 @@ const connectionCards = computed(() => [
   { name: '总活跃连接', value: connections.totalActive || 0 }
 ])
 
-function formatRetention(hours) {
-  const h = Math.max(1, Number(hours) || 1)
-  if (h < 24) return '1 天'
-  if (h >= 720) {
-    if (h % 24 === 0) return (h / 24) + ' 天'
-    return (h / 24).toFixed(1) + ' 天'
-  }
-  const days = Math.floor(h / 24)
-  const rest = h % 24
-  return rest === 0 ? days + ' 天' : days + ' 天 ' + rest + ' 小时'
-}
 
 const barOption = (rows, colorStops) => ({
   tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
@@ -257,61 +199,15 @@ const protocolsOption = computed(() => ({
   ]
 }))
 
-const upstreamOption = computed(() => ({
-  tooltip: { trigger: 'axis' },
-  legend: { top: 4, textStyle: { color: '#475569' } },
-  grid: { left: 56, right: 56, top: 44, bottom: 28 },
-  xAxis: {
-    type: 'category',
-    data: metrics.upstream.labels,
-    axisLabel: { color: '#64748b' },
-    axisLine: { lineStyle: { color: '#cbd5e1' } }
-  },
-  yAxis: [
-    {
-      type: 'value',
-      name: '次数',
-      splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } },
-      axisLabel: { color: '#64748b' },
-      nameTextStyle: { color: '#94a3b8' }
-    },
-    {
-      type: 'value',
-      name: '时延(ms)',
-      splitLine: { show: false },
-      axisLabel: { color: '#64748b' },
-      nameTextStyle: { color: '#94a3b8' }
-    }
-  ],
-  series: [
-    {
-      name: '上游查询次数',
-      type: 'line',
-      smooth: true,
-      symbol: 'none',
-      data: metrics.upstream.counts,
-      lineStyle: { width: 2, color: '#3b82f6' },
-      areaStyle: {
-        color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-          { offset: 0, color: 'rgba(59,130,246,0.35)' },
-          { offset: 1, color: 'rgba(59,130,246,0.02)' }
-        ])
-      }
-    },
-    {
-      name: '平均时延',
-      type: 'line',
-      smooth: true,
-      symbol: 'none',
-      yAxisIndex: 1,
-      data: metrics.upstream.latencies,
-      lineStyle: { width: 2, color: '#f59e0b' }
-    }
-  ]
-}))
 
 const finiteNumber = (...candidates) =>
   candidates.find(v => typeof v === 'number' && Number.isFinite(v))
+
+function formatLatency(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '-'
+  return `${n.toFixed(1)} ms`
+}
 
 function pushTrend(key, value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return
@@ -349,20 +245,12 @@ function applyMetrics(data) {
     pushTrend('hitRate', hitRate)
   }
 
-  const latency = finiteNumber(data.upstreamAvgLatencyMs, data.avgLatencyMs, counters['dns.upstream.latency.avg'])
-  if (latency != null) {
-    metrics.upstream = { ...metrics.upstream, latencies: [...metrics.upstream.latencies.slice(-29), latency] }
-  }
-
-  const upstreamCounts = finiteNumber(data.upstreamQueries, counters['dns.upstream.queries'])
-  if (upstreamCounts != null) {
-    metrics.upstream = { ...metrics.upstream, counts: [...metrics.upstream.counts.slice(-29), upstreamCounts] }
-  }
-  if (metrics.upstream.counts.length > metrics.upstream.labels.length) {
-    const now = new Date()
-    const label = [now.getHours(), now.getMinutes(), now.getSeconds()]
-      .map(v => String(v).padStart(2, '0')).join(':')
-    metrics.upstream = { ...metrics.upstream, labels: [...metrics.upstream.labels.slice(-29), label] }
+  if (Array.isArray(data.upstreams)) {
+    metrics.upstreams = data.upstreams.map(u => ({
+      server: u.server || u.address || '-',
+      queries: Number(u.queries ?? 0),
+      avgLatencyMs: Number(u.avgLatencyMs ?? 0)
+    }))
   }
 
   if (Array.isArray(data.protocols)) {
@@ -440,59 +328,8 @@ async function fetchPlugins() {
   return request('/api/plugins')
 }
 
-async function fetchConfig() {
-  return request('/api/config')
-}
-
-async function updateConfig(patch) {
-  return request('/api/config', {
-    method: 'PUT',
-    body: JSON.stringify(patch)
-  })
-}
-
-async function loadSettings() {
-  try {
-    const cfg = await fetchConfig()
-    settingsForm.dataDir = cfg.storage?.dataDir ?? 'data'
-    settingsForm.queryLogPath = cfg.logging?.queryLogPath ?? 'querylog'
-    const hours = Number(cfg.logging?.retentionHours ?? 168)
-    const preset = retentionOptions.find(o => o.value === hours)
-    if (preset) {
-      settingsForm.retentionChoice = preset.value
-    } else {
-      settingsForm.retentionChoice = 'custom'
-      settingsForm.customRetentionHours = hours
-    }
-  } catch (e) {
-    console.warn('[DNS控制台] 加载配置失败:', e)
-  }
-}
-
-async function saveSettings() {
-  const hours = settingsForm.retentionChoice === 'custom'
-    ? Math.max(1, Math.round(settingsForm.customRetentionHours || 1))
-    : settingsForm.retentionChoice
-  settingsSaving.value = true
-  try {
-    await updateConfig({
-      storage: { dataDir: settingsForm.dataDir },
-      logging: { queryLogPath: settingsForm.queryLogPath, retentionHours: hours }
-    })
-    ElMessage.success('配置已保存' + (hours < 24 ? '（保留时长不足 1 天按 1 天执行）' : ''))
-  } catch (e) {
-    console.error('[DNS控制台] 保存配置失败:', e)
-    ElMessage.error('配置保存失败：' + e.message)
-  } finally {
-    settingsSaving.value = false
-  }
-}
-
 function onNavSelect(index) {
   activeNav.value = index
-  if (index === 'settings') {
-    loadSettings()
-  }
 }
 
 onMounted(() => {
@@ -672,5 +509,12 @@ onBeforeUnmount(() => {
   color: #64748b;
   font-size: 13px;
   line-height: 2;
+}
+.upstream-table :deep(.el-table__cell) {
+  height: 40px;
+  padding: 0;
+}
+.upstream-table :deep(.el-table__header-wrapper) {
+  flex-shrink: 0;
 }
 </style>

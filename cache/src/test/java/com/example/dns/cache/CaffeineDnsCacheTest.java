@@ -55,6 +55,26 @@ class CaffeineDnsCacheTest {
     }
 
     @Test
+    void maxTtlClampsLongTtl() throws InterruptedException {
+        CaffeineDnsCache cache = new CaffeineDnsCache(100, 300, 60, 0, 1);
+        cache.put("a.test|A", noerror("r1"), 60);
+        assertEquals(DnsErrorCode.NOERROR, cache.get("a.test|A").rcode());
+
+        Thread.sleep(1_200);
+        assertNull(cache.get("a.test|A"), "超过最大 TTL 的条目应被截断为 1 秒后过期");
+    }
+
+    @Test
+    void minTtlPromotesShortTtl() throws InterruptedException {
+        CaffeineDnsCache cache = new CaffeineDnsCache(100, 300, 60, 2, 0);
+        cache.put("a.test|A", noerror("r1"), 1);
+
+        Thread.sleep(1_100);
+        assertEquals(DnsErrorCode.NOERROR, cache.get("a.test|A").rcode(),
+                "低于最小 TTL 的条目应被提升为 2 秒");
+    }
+
+    @Test
     void entryExpiresAfterTtl() throws InterruptedException {
         CaffeineDnsCache cache = new CaffeineDnsCache(100, 300);
         cache.put("a.test|A", noerror("r1"), 1);

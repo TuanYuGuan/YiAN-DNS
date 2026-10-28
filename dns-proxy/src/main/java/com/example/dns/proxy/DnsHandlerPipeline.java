@@ -4,6 +4,7 @@ import com.example.dns.api.DnsErrorCode;
 import com.example.dns.api.DnsRequest;
 import com.example.dns.api.DnsResponse;
 import com.example.dns.api.RecordType;
+import com.example.dns.api.ResolvedRecord;
 import com.example.dns.cache.DnsCache;
 import com.example.dns.core.exchange.DnsExchange;
 import com.example.dns.core.response.ResponseFactory;
@@ -36,8 +37,8 @@ public final class DnsHandlerPipeline {
     static final String ATTR_BLOCKED = "querylog.blocked";
 
     private final FilterEngine filterEngine;
-    private final DnsCache cache;
-    private final Function<DnsRequest, CompletionStage<DnsResponse>> resolver;
+    private volatile DnsCache cache;
+    private volatile Function<DnsRequest, CompletionStage<DnsResponse>> resolver;
     private final List<DnsRequestFilter> requestFilters;
     private final List<DnsResponseFilter> responseFilters;
     private final QueryLogWriter queryLogWriter;
@@ -58,6 +59,16 @@ public final class DnsHandlerPipeline {
         this.responseFilters = responseFilters == null ? List.of() : List.copyOf(responseFilters);
         this.queryLogWriter = queryLogWriter;
         this.metrics = metrics;
+    }
+
+    /** 运行期热替换缓存实例（配置变更时由网关调用）；传 null 表示关闭缓存。 */
+    public void updateCache(DnsCache newCache) {
+        this.cache = newCache;
+    }
+
+    /** 运行期热替换上游解析器（重建 UpstreamForwarder 后由网关调用）。 */
+    public void updateResolver(Function<DnsRequest, CompletionStage<DnsResponse>> newResolver) {
+        this.resolver = newResolver;
     }
 
     public CompletionStage<DnsResponse> handle(DnsExchange exchange) {
@@ -181,8 +192,10 @@ public final class DnsHandlerPipeline {
         long elapsed = System.currentTimeMillis() - startMs;
         metrics.recordLatency("dns.query.latency", elapsed);
         Object protocol = exchange.attribute(DnsServerHandler.ATTR_TRANSPORT_PROTOCOL);
-        if (protocol instanceof String transport && !transport.isBlank()) {
-            metrics.incrementCounter("dns.protocol", transport);
+        String transport = "";
+        if (protocol instanceof String name && !name.isBlank()) {
+            transport = name;
+            metrics.incrementCounter("dns.protocol", name);
         }
         DnsResponse enriched = new DnsResponse(
                 response.requestId(), response.rcode(), response.answers(),
@@ -207,8 +220,24 @@ public final class DnsHandlerPipeline {
                     enriched.rcode().name(),
                     blockedFlag instanceof Boolean b ? b : enriched.rcode() == DnsErrorCode.FILTERED,
                     enriched.fromCache(), enriched.upstreamAddress(), elapsed,
-                    rule == null ? "" : String.valueOf(rule)));
+                    rule == null ? "" : String.valueOf(rule),
+                    transport, answersSummary(enriched.answers())));
         }
         return enriched;
+    }
+
+    /** 应答记录摘要：每条 "TYPE value"，以 "; " 分隔；无应答返回空串。 */
+    private static String answersSummary(List<ResolvedRecord> answers) {
+        if (answers == null || answers.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (ResolvedRecord answer : answers) {
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(answer.type().name()).append(' ').append(answer.value());
+        }
+        return sb.toString();
     }
 }

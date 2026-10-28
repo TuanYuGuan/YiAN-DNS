@@ -8,6 +8,7 @@ import com.example.dns.web.dto.QueryStatsDto;
 import com.example.dns.web.http.HttpRouter;
 import com.sun.net.httpserver.HttpExchange;
 
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,10 +47,24 @@ public final class MetricsController {
         double avgLatency = 0.0;
         double qps = 0.0;
         double upstreamAvgLatencyMs = 0.0;
+        List<MetricsDto.UpstreamStatDto> upstreams = List.of();
         if (metrics instanceof InMemoryMetricsRegistry inMemory) {
             avgLatency = inMemory.averageLatency("dns.query.latency");
             qps = inMemory.currentQps();
             upstreamAvgLatencyMs = inMemory.averageLatency("dns.upstream.latency");
+            String prefix = "dns.upstream.queries{";
+            upstreams = inMemory.counterNames().stream()
+                    .filter(name -> name.startsWith(prefix) && name.endsWith("}"))
+                    .map(name -> {
+                        String server = name.substring(prefix.length(), name.length() - 1);
+                        return new MetricsDto.UpstreamStatDto(
+                                server,
+                                metrics.getCounterValue(name),
+                                inMemory.averageLatency("dns.upstream.latency{" + server + "}"));
+                    })
+                    .sorted(Comparator.comparingLong(MetricsDto.UpstreamStatDto::queries).reversed()
+                            .thenComparing(MetricsDto.UpstreamStatDto::server))
+                    .toList();
         }
         long cacheHits = counters.getOrDefault("dns.query.cache.hit", 0L);
         long queryTotal = counters.getOrDefault("dns.query.total", 0L);
@@ -68,6 +83,6 @@ public final class MetricsController {
         HttpRouter.respondJson(exchange, 200, new MetricsDto(
                 counters, avgLatency, qps, cacheHitRate,
                 counters.getOrDefault("dns.upstream.queries", 0L),
-                upstreamAvgLatencyMs, protocols, stats, stats));
+                upstreamAvgLatencyMs, protocols, stats, stats, upstreams));
     }
 }
