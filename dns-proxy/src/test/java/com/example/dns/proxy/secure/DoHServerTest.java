@@ -7,19 +7,29 @@ import org.xbill.DNS.Message;
 import org.xbill.DNS.Section;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.SocketException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Locale;
+
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -182,6 +192,108 @@ class DoHServerTest {
         try (ServerSocket rebound = new ServerSocket()) {
             rebound.bind(SecureDnsTestSupport.localhost(port));
         }
+    }
+
+    @Test
+    void servesHttp11OverTls12() throws Exception {
+        DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
+                SecureDnsTestSupport.newFixedAResponseHandler(), tlsMaterial());
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocketTls12(server.localAddress().getPort())) {
+                assertEquals("TLSv1.2", socket.getSession().getProtocol(),
+                        "服务端显式声明 TLSv1.2，仅支持 TLSv1.2 的客户端应握手成功");
+                byte[] query = SecureDnsTestSupport.buildQuery().toWire();
+                String header = "POST /dns-query HTTP/1.1\r\n"
+                        + "Host: localhost\r\n"
+                        + "Content-Type: application/dns-message\r\n"
+                        + "Content-Length: " + query.length + "\r\n"
+                        + "Connection: close\r\n\r\n";
+                OutputStream out = socket.getOutputStream();
+                out.write(header.getBytes(StandardCharsets.US_ASCII));
+                out.write(query);
+                out.flush();
+                BufferedReader reader = new BufferedReader(new InputStreamReader(
+                        socket.getInputStream(), StandardCharsets.ISO_8859_1));
+                assertEquals("HTTP/1.1 200 OK", reader.readLine());
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void rejectsAlpnWithoutCommonProtocolWithExplicitAlert() throws Exception {
+        DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
+                SecureDnsTestSupport.newFixedAResponseHandler(), tlsMaterial());
+        try {
+            server.start();
+            int port = server.localAddress().getPort();
+            // 服务端 selector 无交集时由 JDK 发送 no_application_protocol alert 或直接终止连接，
+            // 两种表现都必须是"连接被拒绝"，而不是握手成功后静默保持。
+            IOException error = assertThrows(IOException.class, () -> {
+                try (SSLSocket socket = openTrustingSocketWithAlpn(port, new String[]{"h3"})) {
+                    socket.getOutputStream().write(1);
+                }
+            });
+            String message = error.getMessage() == null ? "" : error.getMessage().toLowerCase(Locale.ROOT);
+            assertTrue(error instanceof SocketException
+                            || message.contains("no_application_protocol")
+                            || message.contains("application protocol"),
+                    "ALPN 无交集应明确终止连接: " + error);
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static SSLSocket openTrustingSocketWithAlpn(int port, String[] protocols) throws Exception {
+        SSLContext clientContext = SSLContext.getInstance("TLS");
+        clientContext.init(null, new TrustManager[]{new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        }}, new SecureRandom());
+        SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
+                .createSocket("127.0.0.1", port);
+        socket.setUseClientMode(true);
+        SSLParameters parameters = socket.getSSLParameters();
+        parameters.setApplicationProtocols(protocols);
+        socket.setSSLParameters(parameters);
+        socket.startHandshake();
+        return socket;
+    }
+
+    private static SSLSocket openTrustingSocketTls12(int port) throws Exception {
+        SSLContext clientContext = SSLContext.getInstance("TLS");
+        clientContext.init(null, new TrustManager[]{new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        }}, new SecureRandom());
+        SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
+                .createSocket("127.0.0.1", port);
+        socket.setUseClientMode(true);
+        socket.setEnabledProtocols(new String[]{"TLSv1.2"});
+        socket.startHandshake();
+        return socket;
     }
 
     private TlsMaterial tlsMaterial() throws Exception {

@@ -13,6 +13,8 @@ server:
   tls:                      # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）
     certFile: TLS/fullchain.pem   # PEM 全链证书
     keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
+    minVersion: TLSv1.2           # 最低 TLS 版本：TLSv1.2 / TLSv1.3（不支持 TLSv1/TLSv1.1）
+    legacyRsaCompat: false        # 兼容老旧客户端（默认关闭）：仅 TLSv1.2 时有效，开启需重启生效
   dot:                      # DNS over TLS（RFC 7858）
     enabled: false
     port: 853
@@ -34,6 +36,9 @@ upstreams:                  # 上游 DNS
   - address: 1.1.1.1        # Cloudflare DoT
     protocol: DOT
     weight: 1
+
+upstream:                   # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
+  strategy: ROUND_ROBIN     # ROUND_ROBIN 负载均衡 / PARALLEL 并行请求
 
 filter:                     # 过滤规则（AdGuard Home 风格分层名单）
   blocklists:               # 全局黑名单

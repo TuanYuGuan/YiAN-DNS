@@ -1,5 +1,6 @@
 package com.example.dns.web.controller;
 
+import com.example.dns.config.ConfigPersistenceException;
 import com.example.dns.config.ConfigValidationException;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.web.dto.ApiError;
@@ -8,6 +9,7 @@ import com.example.dns.web.dto.ValidationError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
 import com.sun.net.httpserver.HttpExchange;
+
 
 import java.util.Map;
 
@@ -51,6 +53,8 @@ public final class ConfigController {
         } catch (ConfigValidationException e) {
             HttpRouter.respondJson(exchange, 400,
                     ConfigUpdateResponse.failed(ValidationError.fromConfigErrors(e.errors())));
+        } catch (ConfigPersistenceException e) {
+            HttpRouter.respondJson(exchange, 500, ApiError.of("PERSIST_FAILED", e.getMessage()));
         }
     }
 }

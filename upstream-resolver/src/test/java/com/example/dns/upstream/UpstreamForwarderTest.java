@@ -276,6 +276,80 @@ class UpstreamForwarderTest {
     }
 
     @Test
+    void sequentialStrategyUsesConfiguredOrder() throws Exception {
+        try (MockDnsUpstream first = MockDnsUpstream.udp(Rcode.NOERROR, "1.0.0.1");
+             MockDnsUpstream second = MockDnsUpstream.udp(Rcode.NOERROR, "2.0.0.2")) {
+            UpstreamConfig config = UpstreamConfig.builder()
+                    .endpoint(UpstreamEndpoint.udp("127.0.0.1", first.port()))
+                    .endpoint(UpstreamEndpoint.udp("127.0.0.1", second.port()))
+                    .strategy(LoadBalanceStrategy.SEQUENTIAL)
+                    .endpointTimeout(500)
+                    .build();
+            try (UpstreamForwarder forwarder = new UpstreamForwarder(config)) {
+                for (int i = 0; i < 3; i++) {
+                    DnsResponse response = forwarder
+                            .resolve(MockDnsUpstream.dnsRequest("seq-" + i,
+                                    MockDnsUpstream.buildQuery("seq-" + i)))
+                            .toCompletableFuture().get(3, TimeUnit.SECONDS);
+                    assertEquals("1.0.0.1", response.answers().getFirst().value());
+                }
+                assertEquals(3, first.udpCount());
+                assertEquals(0, second.udpCount(), "顺序策略应始终先使用列表首个上游");
+            }
+        }
+    }
+
+    @Test
+    void randomStrategySpreadsBetweenUpstreams() throws Exception {
+        try (MockDnsUpstream first = MockDnsUpstream.udp(Rcode.NOERROR, "3.0.0.1");
+             MockDnsUpstream second = MockDnsUpstream.udp(Rcode.NOERROR, "4.0.0.2")) {
+            UpstreamConfig config = UpstreamConfig.builder()
+                    .endpoint(UpstreamEndpoint.udp("127.0.0.1", first.port()))
+                    .endpoint(UpstreamEndpoint.udp("127.0.0.1", second.port()))
+                    .strategy(LoadBalanceStrategy.RANDOM)
+                    .endpointTimeout(500)
+                    .build();
+            try (UpstreamForwarder forwarder = new UpstreamForwarder(config)) {
+                for (int i = 0; i < 20; i++) {
+                    DnsResponse response = forwarder
+                            .resolve(MockDnsUpstream.dnsRequest("rand-" + i,
+                                    MockDnsUpstream.buildQuery("rand-" + i)))
+                            .toCompletableFuture().get(3, TimeUnit.SECONDS);
+                    assertEquals(DnsErrorCode.NOERROR, response.rcode());
+                }
+                assertTrue(first.udpCount() > 0 && second.udpCount() > 0,
+                        "随机策略应在多个上游间分散查询");
+                assertEquals(20, first.udpCount() + second.udpCount());
+            }
+        }
+    }
+
+    @Test
+    void parallelStrategyQueriesAllUpstreamsAndUsesFastestResponse() throws Exception {
+        try (MockDnsUpstream fast = MockDnsUpstream.udp(Rcode.NOERROR, "9.9.9.9", 0, false);
+             MockDnsUpstream slow = MockDnsUpstream.udp(Rcode.NOERROR, "8.8.8.8", 300, false)) {
+            UpstreamConfig config = UpstreamConfig.builder()
+                    .endpoint(UpstreamEndpoint.udp("127.0.0.1", slow.port()))
+                    .endpoint(UpstreamEndpoint.udp("127.0.0.1", fast.port()))
+                    .strategy(LoadBalanceStrategy.PARALLEL)
+                    .endpointTimeout(1_000)
+                    .totalTimeout(2_000)
+                    .build();
+            try (UpstreamForwarder forwarder = new UpstreamForwarder(config)) {
+                DnsResponse response = forwarder
+                        .resolve(MockDnsUpstream.dnsRequest("parallel.test",
+                                MockDnsUpstream.buildQuery("parallel.test")))
+                        .toCompletableFuture().get(3, TimeUnit.SECONDS);
+                assertEquals(DnsErrorCode.NOERROR, response.rcode());
+                assertEquals("9.9.9.9", response.answers().getFirst().value(),
+                        "同时查询应采用最先返回的成功应答");
+                assertEquals(1, fast.udpCount());
+                assertEquals(1, slow.udpCount(), "同时查询必须向所有上游各发一次");
+            }
+        }
+    }
+
+    @Test
     void configProviderExposesUpstreamServers() {
         UpstreamConfig config = UpstreamConfig.builder()
                 .endpoint(UpstreamEndpoint.udp("8.8.8.8", 53))

@@ -7,6 +7,7 @@ import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsHandlerPipeline;
 import com.example.dns.proxy.DnsServerHandler;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.xbill.DNS.DClass;
@@ -18,6 +19,7 @@ import org.xbill.DNS.Section;
 import org.xbill.DNS.Type;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
@@ -156,6 +158,79 @@ class DoTServerTest {
     }
 
     @Test
+
+    void negotiatesTls12WhenClientRequiresIt() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort(), "TLSv1.2")) {
+                assertEquals("TLSv1.2", socket.getSession().getProtocol(),
+                        "服务端显式声明 TLSv1.2，仅支持 TLSv1.2 的客户端应握手成功");
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+
+    void dotAlwaysUsesTls12RegardlessOfConfiguredMinVersion() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial(), null, "TLSv1.3");
+        try {
+            server.start();
+            int port = server.localAddress().getPort();
+            try (SSLSocket socket = openTrustingSocket(port, "TLSv1.2")) {
+                assertEquals("TLSv1.2", socket.getSession().getProtocol(),
+                        "DoT 必须强制纯 TLSv1.2，即使 server.tls.minVersion 配置为 TLSv1.3");
+            }
+            assertThrows(Exception.class, () -> {
+                try (SSLSocket ignored = openTrustingSocket(port, "TLSv1.3")) {
+                    ignored.getOutputStream().write(1);
+                }
+            });
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void ignoresClientAlpnExtension() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(
+                    server.localAddress().getPort(), new String[]{"TLSv1.2"}, "dot")) {
+                String negotiated = socket.getApplicationProtocol();
+                assertTrue(negotiated == null || negotiated.isEmpty(),
+                        "DoT 必须彻底忽略客户端 ALPN 扩展，不得协商任何协议: " + negotiated);
+                assertEquals("TLSv1.2", socket.getSession().getProtocol());
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void rejectsLegacyTlsVersions() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            int port = server.localAddress().getPort();
+            assertThrows(Exception.class, () -> {
+                try (SSLSocket ignored = openTrustingSocket(port, "TLSv1.1")) {
+                    ignored.getOutputStream().write(1);
+                }
+            });
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
     void portInUseFailsFast() throws Exception {
         int port = pickFreePort();
         try (ServerSocket occupied = new ServerSocket()) {
@@ -222,6 +297,16 @@ class DoTServerTest {
     }
 
     private static SSLSocket openTrustingSocket(int port) throws Exception {
+        return openTrustingSocket(port, new String[0]);
+    }
+
+    private static SSLSocket openTrustingSocket(int port, String... protocols) throws Exception {
+        return openTrustingSocket(port, protocols, new String[0]);
+    }
+
+    private static SSLSocket openTrustingSocket(int port, String[] protocols, String... alpnProtocols)
+            throws Exception {
+
         SSLContext clientContext = SSLContext.getInstance("TLS");
         clientContext.init(null, new TrustManager[]{new X509TrustManager() {
             @Override
@@ -240,6 +325,15 @@ class DoTServerTest {
         SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
                 .createSocket("127.0.0.1", port);
         socket.setUseClientMode(true);
+        if (protocols.length > 0) {
+            socket.setEnabledProtocols(protocols);
+        }
+        if (alpnProtocols.length > 0) {
+            SSLParameters parameters = socket.getSSLParameters();
+            parameters.setApplicationProtocols(alpnProtocols);
+            socket.setSSLParameters(parameters);
+        }
+
         socket.startHandshake();
         return socket;
     }

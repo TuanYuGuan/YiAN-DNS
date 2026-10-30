@@ -1,0 +1,180 @@
+package com.example.dns.proxy.secure;
+
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.handler.ssl.ApplicationProtocolConfig;
+import io.netty.handler.ssl.IdentityCipherSuiteFilter;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.ssl.SslProvider;
+
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLEngine;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 统一 TLS 策略：显式声明 TLSv1.2 / TLSv1.3。
+ * 默认只下发现代 ECDHE/AEAD 套件，不修改 JDK 安全属性；
+ * 仅当 legacyRsaCompat=true 时，额外下发 TLS_RSA_* 套件并放宽
+ * {@code jdk.tls.disabledAlgorithms}（SSLv3/TLSv1/TLSv1.1 始终封杀）。
+ * 全程使用 JDK SSLProvider，无 native 依赖。
+ */
+public final class TlsPolicy {
+
+    public static final String TLS_1_2 = "TLSv1.2";
+    public static final String TLS_1_3 = "TLSv1.3";
+
+    /** 握手超时：超时后由 SslHandler 关闭连接，避免半开 TLS 连接长期占用资源。 */
+    public static final long HANDSHAKE_TIMEOUT_MS = 10_000L;
+
+    /** close_notify 发送与等待对端的上限，避免关闭/关停阶段无限等待对端响应。 */
+    public static final long CLOSE_NOTIFY_FLUSH_TIMEOUT_MS = 1_000L;
+    public static final long CLOSE_NOTIFY_READ_TIMEOUT_MS = 1_000L;
+
+    static {
+        // JDK 服务端默认签发 TLS1.3 session ticket（无 per-SSLContext 关闭 API）。
+        // 该属性只影响本 JVM 的 TLS 服务端且需在首个 SSLSessionContext 创建前设置，
+        // 与 TLS 算法禁用列表无关，不会放宽任何协议/套件限制。
+        System.setProperty("jdk.tls.server.enableSessionTicketExtension", "false");
+    }
+
+    private static final List<String> SUPPORTED_VERSIONS = List.of(TLS_1_2, TLS_1_3);
+
+    /**
+     * 现代安全套件：TLS 1.3 三套 AEAD + TLS 1.2 的 ECDHE 前向保密套件。
+     * 全部为 JDK 21+ 默认启用、未进入禁用列表的算法；运行环境不支持的条目会被安全过滤。
+     */
+    private static final List<String> MODERN_CIPHER_SUITES = List.of(
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256");
+
+    /**
+     * 兼容老旧客户端时追加的 RSA 密钥交换套件（无前向保密，仅 AES、不含 3DES/RC4）。
+     * 仅在 legacyRsaCompat=true 且最低版本为 TLSv1.2 时才会被协商。
+     */
+    private static final List<String> LEGACY_RSA_CIPHER_SUITES = List.of(
+            "TLS_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_RSA_WITH_AES_256_CBC_SHA256",
+            "TLS_RSA_WITH_AES_128_CBC_SHA256",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_CBC_SHA");
+
+    private TlsPolicy() {
+    }
+
+    public static List<String> supportedVersions() {
+        return SUPPORTED_VERSIONS;
+    }
+
+    /** 规范化最低版本：仅接受 TLSv1.2 / TLSv1.3，其余（含 TLSv1/TLSv1.1）一律回退 TLSv1.2。 */
+    public static String normalize(String minVersion) {
+        String value = minVersion == null ? "" : minVersion.trim();
+        for (String version : SUPPORTED_VERSIONS) {
+            if (version.equalsIgnoreCase(value)) {
+                return version;
+            }
+        }
+        return TLS_1_2;
+    }
+
+    /** 从最低版本到 TLSv1.3 的协议数组。 */
+    public static String[] protocols(String minVersion) {
+        String normalized = normalize(minVersion);
+        int index = SUPPORTED_VERSIONS.indexOf(normalized);
+        return SUPPORTED_VERSIONS.subList(Math.max(0, index), SUPPORTED_VERSIONS.size())
+                .toArray(String[]::new);
+    }
+
+    public static List<String> cipherSuites() {
+        return MODERN_CIPHER_SUITES;
+    }
+
+    /** 兼容模式下返回现代套件 + TLS_RSA_* 子集。 */
+    public static List<String> cipherSuites(boolean legacyRsaCompat) {
+        if (!legacyRsaCompat) {
+            return MODERN_CIPHER_SUITES;
+        }
+        List<String> suites = new ArrayList<>(MODERN_CIPHER_SUITES);
+        suites.addAll(LEGACY_RSA_CIPHER_SUITES);
+        return List.copyOf(suites);
+    }
+
+    /**
+     * 构建 JDK 提供者的服务端 SslContext（纯 Java，无 native 依赖）。
+     * ALPN 配置为 null 时显式禁用应用层协议协商（DoT）；DoH 传入 h2 / http/1.1。
+     */
+    public static SslContext serverContext(TlsMaterial material, String minVersion,
+                                           ApplicationProtocolConfig applicationProtocol) {
+        return serverContext(material, minVersion, false, applicationProtocol);
+    }
+
+    public static SslContext serverContext(TlsMaterial material, String minVersion,
+                                           boolean legacyRsaCompat,
+                                           ApplicationProtocolConfig applicationProtocol) {
+        return build(material, protocols(minVersion), legacyRsaCompat, applicationProtocol);
+    }
+
+    /** 仅启用 TLSv1.2（DoT 固定纯 TLS1.2 使用），不包含 TLSv1.3。 */
+    public static SslContext tls12OnlyContext(TlsMaterial material, boolean legacyRsaCompat,
+                                              ApplicationProtocolConfig applicationProtocol) {
+        return build(material, new String[]{TLS_1_2}, legacyRsaCompat, applicationProtocol);
+    }
+
+    private static SslContext build(TlsMaterial material, String[] protocols,
+                                    boolean legacyRsaCompat,
+                                    ApplicationProtocolConfig applicationProtocol) {
+        TlsSecurityPolicy.applyLegacyRsaCompat(legacyRsaCompat);
+
+        // 显式传入包含完整证书链的 KeyManagerFactory：不依赖 Netty 内部链提取，
+        // 确保叶证书 + 中间证书全部随握手发送（Java 默认不会自动补全缺失的中间证书）。
+        KeyManagerFactory keyManagerFactory = material.keyManagerFactory();
+        SslContextBuilder builder = SslContextBuilder.forServer(keyManagerFactory)
+                .sslProvider(SslProvider.JDK)
+                .protocols(protocols)
+                .ciphers(cipherSuites(legacyRsaCompat), IdentityCipherSuiteFilter.INSTANCE)
+                // 彻底关闭 TLS 会话缓存/复用：
+                // Netty 的 0 表示"使用默认值"，JDK 的 0 表示"无限制"，故取最小值 1（1 条 / 1 秒）；
+                // TLS1.3 session ticket 已在类初始化时通过 jdk.tls.server.enableSessionTicketExtension 关闭。
+                .sessionCacheSize(1)
+                .sessionTimeout(1)
+                // 未指定应用层协议时彻底禁用 ALPN（DoT 不协商任何应用层协议，也不回应客户端 ALPN 扩展）
+                .applicationProtocolConfig(applicationProtocol == null
+                        ? ApplicationProtocolConfig.DISABLED : applicationProtocol);
+        try {
+            return builder.build();
+        } catch (Exception e) {
+            throw new TlsMaterialException("构建 TLS 上下文失败（请检查证书与私钥）: "
+                    + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 创建服务端 SslHandler：会话缓存已在 SslContextBuilder 中限制为 1 条 / 1 秒，
+     * TLS1.3 session ticket 已通过 JVM 属性关闭；此处统一设置握手与 close_notify 有限超时，
+     * 避免默认 10 秒握手超时后在关闭路径上等待对端导致卡死。
+     */
+    public static SslHandler newServerHandler(SslContext sslContext, ByteBufAllocator alloc,
+                                              String transport) {
+        SSLEngine engine = sslContext.newEngine(alloc);
+        engine.setUseClientMode(false);
+        return configureServerHandler(new SslHandler(engine), transport);
+    }
+
+    /** 对已创建的 SslHandler 应用统一超时策略（DoH 需要先安装 ALPN selector）。 */
+    public static SslHandler configureServerHandler(SslHandler sslHandler, String transport) {
+        sslHandler.setHandshakeTimeoutMillis(HANDSHAKE_TIMEOUT_MS);
+        sslHandler.setCloseNotifyFlushTimeoutMillis(CLOSE_NOTIFY_FLUSH_TIMEOUT_MS);
+        sslHandler.setCloseNotifyReadTimeoutMillis(CLOSE_NOTIFY_READ_TIMEOUT_MS);
+        return sslHandler;
+    }
+}

@@ -43,18 +43,22 @@ import io.netty.handler.ssl.ApplicationProtocolNames;
 import io.netty.handler.ssl.ApplicationProtocolNegotiationHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
-import io.netty.handler.ssl.SslProvider;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
+import io.netty.util.AttributeKey;
 
 import java.net.InetSocketAddress;
-import java.security.cert.X509Certificate;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+
+import javax.net.ssl.SSLEngine;
 
 /**
  * DoH 服务端（RFC 8484）：HTTPS + HTTP/2（ALPN h2），默认端口 443，路径默认 /dns-query。
@@ -68,7 +72,12 @@ public final class DoHServer implements SecureDnsServer {
     private static final int MAX_MESSAGE_LENGTH = 65_535;
     private static final int DEFAULT_IDLE_SECONDS = 30;
     private static final String DEFAULT_PATH = "/dns-query";
+    private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.2";
     private static final String DNS_MEDIA_TYPE = "application/dns-message";
+    private static final Set<String> SUPPORTED_ALPN_PROTOCOLS =
+            Set.of(ApplicationProtocolNames.HTTP_2, ApplicationProtocolNames.HTTP_1_1);
+    private static final AttributeKey<String> ALPN_NO_COMMON_PROTOCOL =
+            AttributeKey.valueOf("doh.alpn.noCommonProtocol");
 
     private final InetSocketAddress bindAddress;
     private final DnsServerHandler handler;
@@ -76,6 +85,8 @@ public final class DoHServer implements SecureDnsServer {
     private final String path;
     private final int idleSeconds;
     private final ConnectionsTracker connections;
+    private final String minTlsVersion;
+    private final boolean legacyRsaCompat;
 
     private volatile boolean running;
     private EventLoopGroup bossGroup;
@@ -84,28 +95,60 @@ public final class DoHServer implements SecureDnsServer {
     private ExecutorService queryExecutor;
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler, TlsMaterial tlsMaterial) {
-        this(bindAddress, handler, tlsMaterial, DEFAULT_PATH, DEFAULT_IDLE_SECONDS, null);
+        this(bindAddress, handler, tlsMaterial, DEFAULT_PATH, DEFAULT_IDLE_SECONDS, null,
+                DEFAULT_MIN_TLS_VERSION);
     }
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path) {
-        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, null);
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, null,
+                DEFAULT_MIN_TLS_VERSION);
     }
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, ConnectionsTracker connections) {
-        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections);
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections,
+                DEFAULT_MIN_TLS_VERSION);
+    }
+
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, ConnectionsTracker connections,
+                     String minTlsVersion) {
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
+                false);
+    }
+
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, ConnectionsTracker connections,
+                     String minTlsVersion, boolean legacyRsaCompat) {
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
+                legacyRsaCompat);
     }
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
                      ConnectionsTracker connections) {
+        this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, DEFAULT_MIN_TLS_VERSION,
+                false);
+    }
+
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, int idleSeconds,
+                     ConnectionsTracker connections, String minTlsVersion) {
+        this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, minTlsVersion, false);
+    }
+
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, int idleSeconds,
+                     ConnectionsTracker connections, String minTlsVersion, boolean legacyRsaCompat) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.path = normalizePath(path);
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
         this.connections = connections;
+        this.minTlsVersion = TlsPolicy.normalize(minTlsVersion);
+        this.legacyRsaCompat = legacyRsaCompat && TlsPolicy.TLS_1_2.equals(this.minTlsVersion);
     }
 
     @Override
@@ -126,8 +169,11 @@ public final class DoHServer implements SecureDnsServer {
                     @Override
                     protected void initChannel(SocketChannel channel) {
                         channel.pipeline()
-                                // SslHandler 必须位于 pipeline 最前端：最先接触 socket 明文字节完成 TLS 握手与 ALPN 协商
-                                .addLast("ssl", sslContext.newHandler(channel.alloc()))
+                                // SslHandler 必须位于 pipeline 最前端：最先接触 socket 明文字节完成 TLS 握手与 ALPN 协商。
+                                // 自定义 ALPN selector 只选双方都支持的协议；无交集时记录 channel 属性，
+                                // 握手后由 ApplicationProtocolNegotiationHandler 记录告警并关闭，避免静默丢弃。
+                                .addLast("ssl", newAlpnSslHandler(sslContext, channel))
+                                .addLast("tlsLogger", new TlsHandshakeLogger("DoH"))
                                 .addLast("connTracker", new ConnectionTrackingHandler(connections))
                                 .addLast("idle", new IdleStateHandler(idleSeconds, 0, 0))
                                 .addLast("idleCloser", new IdleCloserHandler())
@@ -145,12 +191,30 @@ public final class DoHServer implements SecureDnsServer {
                                                                     new DoHStreamHandler(handler, path, queryExecutor));
                                                         }
                                                     }));
+                                            // 连接级 HTTP/2 异常（如 preface 非法）记录限流日志后关闭，避免 Netty 尾部堆栈刷屏
+                                            ctx.pipeline().addLast("h2ExceptionLogger",
+                                                    new ConnectionExceptionHandler("DoH"));
                                             return;
                                         }
-                                        // HTTP/1.1（含未协商 ALPN 的客户端）：RFC 8484 允许 HTTP/1.1 与 HTTP/2
-                                        ctx.pipeline().addLast(new HttpServerCodec());
-                                        ctx.pipeline().addLast(new HttpObjectAggregator(MAX_MESSAGE_LENGTH + 8192));
-                                        ctx.pipeline().addLast(new DoHHttp1Handler(handler, path, queryExecutor));
+                                        if (protocol == null || ApplicationProtocolNames.HTTP_1_1.equals(protocol)) {
+                                            String noCommonProtocol = ctx.channel().attr(ALPN_NO_COMMON_PROTOCOL).get();
+                                            if (noCommonProtocol != null) {
+                                                SecureTransportLog.alpnMismatch("DoH", ctx.channel(),
+                                                        "客户端提供 [" + noCommonProtocol
+                                                                + "]，服务端仅支持 h2/http/1.1");
+                                                ctx.close();
+                                                return;
+                                            }
+                                            // HTTP/1.1（含未协商 ALPN 的客户端）：RFC 8484 允许 HTTP/1.1 与 HTTP/2
+                                            ctx.pipeline().addLast(new HttpServerCodec());
+                                            ctx.pipeline().addLast(new HttpObjectAggregator(MAX_MESSAGE_LENGTH + 8192));
+                                            ctx.pipeline().addLast(new DoHHttp1Handler(handler, path, queryExecutor));
+                                            return;
+                                        }
+                                        // 服务端 selector 只选择双方都支持的协议，此处为防御性兜底：不再静默回落 HTTP/1.1
+                                        SecureTransportLog.alpnMismatch("DoH", ctx.channel(),
+                                                "协商到不支持的协议 [" + protocol + "]");
+                                        ctx.close();
                                     }
                                 });
                     }
@@ -169,7 +233,7 @@ public final class DoHServer implements SecureDnsServer {
     public synchronized void stop() {
         running = false;
         if (serverChannel != null) {
-            serverChannel.close().awaitUninterruptibly(3, TimeUnit.SECONDS);
+            closeServerChannel(serverChannel);
             serverChannel = null;
         }
         shutdownResources();
@@ -192,39 +256,72 @@ public final class DoHServer implements SecureDnsServer {
         return running;
     }
 
-    /** 以 TlsMaterial 的私钥与证书链构建 JDK 提供者的 SslContext，ALPN 协商 h2 与 http/1.1。 */
+    /** JDK 提供者的 SslContext：TLSv1.2/TLSv1.3 + 现代套件。
+     *  ALPN 协议选择由 {@link #newAlpnSslHandler(SslContext, SocketChannel)} 中的 selector 完成；
+     *  客户端未提供 ALPN 时 NO_ADVERTISE 不回扩展，由 pipeline 回落到 HTTP/1.1。 */
     private SslContext buildSslContext() {
-        X509Certificate[] chain = tlsMaterial.certificateChain().toArray(X509Certificate[]::new);
-        try {
-            return SslContextBuilder.forServer(tlsMaterial.privateKey(), chain)
-                    .sslProvider(SslProvider.JDK)
-                    .applicationProtocolConfig(new ApplicationProtocolConfig(
-                            ApplicationProtocolConfig.Protocol.ALPN,
-                            ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
-                            ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
-                            ApplicationProtocolNames.HTTP_2,
-                            ApplicationProtocolNames.HTTP_1_1))
-                    .build();
-        } catch (Exception e) {
-            throw new TlsMaterialException("构建 DoH SSLContext 失败（请检查证书与私钥）: "
-                    + e.getMessage(), e);
+        return TlsPolicy.serverContext(tlsMaterial, minTlsVersion, legacyRsaCompat,
+                new ApplicationProtocolConfig(
+                ApplicationProtocolConfig.Protocol.ALPN,
+                ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
+                ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
+                ApplicationProtocolNames.HTTP_2,
+                ApplicationProtocolNames.HTTP_1_1));
+    }
+
+    /** 创建 SslHandler 并安装显式 ALPN selector：只接受双方都支持的协议。 */
+    private static SslHandler newAlpnSslHandler(SslContext sslContext, SocketChannel channel) {
+        SSLEngine engine = sslContext.newEngine(channel.alloc());
+        engine.setUseClientMode(false);
+        // 会话缓存已由 TlsPolicy 限制为 1 条/1 秒且关闭 TLS1.3 ticket；此处仅安装 ALPN selector。
+        engine.setHandshakeApplicationProtocolSelector(
+                (ignored, offeredProtocols) -> selectAlpnProtocol(channel, offeredProtocols));
+        return TlsPolicy.configureServerHandler(new SslHandler(engine), "DoH");
+    }
+
+    /**
+     * 选择双方都支持的 ALPN 协议（按客户端偏好顺序）；客户端未提供 ALPN 时返回 null（回落 HTTP/1.1），
+     * 完全不匹配时返回 null 并记录客户端协议列表，交给 pipeline 记录告警并关闭连接。
+     */
+    private static String selectAlpnProtocol(SocketChannel channel, List<String> offeredProtocols) {
+        if (offeredProtocols == null || offeredProtocols.isEmpty()) {
+            return null;
         }
+        for (String protocol : offeredProtocols) {
+            if (SUPPORTED_ALPN_PROTOCOLS.contains(protocol)) {
+                return protocol;
+            }
+        }
+        channel.attr(ALPN_NO_COMMON_PROTOCOL).set(String.join(",", offeredProtocols));
+        return null;
     }
 
     private void shutdownResources() {
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully(0, 3, TimeUnit.SECONDS)
-                    .awaitUninterruptibly(3, TimeUnit.SECONDS);
-            bossGroup = null;
-        }
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully(0, 3, TimeUnit.SECONDS)
-                    .awaitUninterruptibly(3, TimeUnit.SECONDS);
-            workerGroup = null;
-        }
+        shutdownGroup(bossGroup);
+        bossGroup = null;
+        shutdownGroup(workerGroup);
+        workerGroup = null;
         if (queryExecutor != null) {
             queryExecutor.shutdown();
             queryExecutor = null;
+        }
+    }
+
+    /** 不在 Netty IO 线程上阻塞等待关闭，避免事件循环与关闭路径互相等待。 */
+    private static void closeServerChannel(Channel channel) {
+        var future = channel.close();
+        if (!channel.eventLoop().inEventLoop()) {
+            future.awaitUninterruptibly(3, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void shutdownGroup(EventLoopGroup group) {
+        if (group == null) {
+            return;
+        }
+        var future = group.shutdownGracefully(0, 3, TimeUnit.SECONDS);
+        if (!group.next().inEventLoop()) {
+            future.awaitUninterruptibly(3, TimeUnit.SECONDS);
         }
     }
 
@@ -251,6 +348,23 @@ public final class DoHServer implements SecureDnsServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            SecureTransportLog.connectionIssue("DoH", ctx.channel(), cause);
+            ctx.close();
+        }
+    }
+
+    /** 连接级异常统一记录后关闭，避免 Netty 未处理异常堆栈刷屏。 */
+    private static final class ConnectionExceptionHandler extends ChannelInboundHandlerAdapter {
+
+        private final String transport;
+
+        ConnectionExceptionHandler(String transport) {
+            this.transport = transport;
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            SecureTransportLog.connectionIssue(transport, ctx.channel(), cause);
             ctx.close();
         }
     }
@@ -445,6 +559,7 @@ public final class DoHServer implements SecureDnsServer {
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
             releaseBody();
+            SecureTransportLog.connectionIssue("DoH", ctx.channel(), cause);
             ctx.close();
         }
 
@@ -559,6 +674,7 @@ public final class DoHServer implements SecureDnsServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            SecureTransportLog.connectionIssue("DoH", ctx.channel(), cause);
             ctx.close();
         }
     }

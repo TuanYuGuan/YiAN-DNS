@@ -15,6 +15,7 @@ public record DnsConfig(
         ServerConfig server,
         StorageConfig storage,
         List<UpstreamEntry> upstreams,
+        UpstreamPolicy upstream,
         FilterConfig filter,
         CacheConfig cache,
         LoggingConfig logging,
@@ -25,6 +26,7 @@ public record DnsConfig(
         Objects.requireNonNull(server, "server");
         storage = storage == null ? StorageConfig.defaults() : storage;
         upstreams = upstreams == null ? List.of() : List.copyOf(upstreams);
+        upstream = upstream == null ? UpstreamPolicy.defaults() : upstream;
         filter = filter == null ? FilterConfig.defaults() : filter;
         cache = cache == null ? CacheConfig.defaults() : cache;
         logging = logging == null ? LoggingConfig.defaults() : logging;
@@ -32,10 +34,17 @@ public record DnsConfig(
         plugins = plugins == null ? Map.of() : Map.copyOf(plugins);
     }
 
+    /** 旧 8 参构造器：上游查询方式回退默认轮询。 */
+    public DnsConfig(ServerConfig server, StorageConfig storage, List<UpstreamEntry> upstreams,
+                     FilterConfig filter, CacheConfig cache, LoggingConfig logging, WebConfig web,
+                     Map<String, Object> plugins) {
+        this(server, storage, upstreams, UpstreamPolicy.defaults(), filter, cache, logging, web, plugins);
+    }
+
     public DnsConfig(ServerConfig server, List<UpstreamEntry> upstreams,
                      List<String> blocklistPaths, List<String> allowlistPaths,
                      CacheConfig cache, LoggingConfig logging, WebConfig web) {
-        this(server, StorageConfig.defaults(), upstreams,
+        this(server, StorageConfig.defaults(), upstreams, UpstreamPolicy.defaults(),
                 new FilterConfig(blocklistPaths, allowlistPaths, List.of(), List.of()),
                 cache, logging, web, Map.of());
     }
@@ -50,7 +59,7 @@ public record DnsConfig(
 
     public static DnsConfig defaults() {
         return new DnsConfig(ServerConfig.defaults(), StorageConfig.defaults(),
-                List.of(UpstreamEntry.defaults()),
+                List.of(UpstreamEntry.defaults()), UpstreamPolicy.defaults(),
                 FilterConfig.defaults(), CacheConfig.defaults(), LoggingConfig.defaults(),
                 WebConfig.defaults(), Map.of());
     }
@@ -96,15 +105,63 @@ public record DnsConfig(
         }
     }
 
-    /** 安全传输证书材料路径：PEM 全链证书 + PEM 私钥，统一放运行目录 TLS/ 下。 */
-    public record TlsConfig(String certFile, String keyFile) {
+    /**
+     * 安全传输证书材料路径：PEM 全链证书 + PEM 私钥，统一放运行目录 TLS/ 下。
+     * minVersion：服务端允许的最低 TLS 版本，仅支持 TLSv1.2 / TLSv1.3（默认 TLSv1.2）；
+     * TLSv1/TLSv1.1 已淘汰且被 JDK 21+ 安全默认禁用，不做兼容。
+     * legacyRsaCompat：是否兼容老旧客户端（默认 false）。开启后服务端额外下发 TLS_RSA_* 套件
+     * 并动态移除 JDK 禁用列表中的 TLS_RSA_* 条目，但 SSLv3/TLSv1/TLSv1.1 始终封杀；
+     * 仅在最低版本为 TLSv1.2 时有效（TLS 1.3 不支持 RSA 密钥交换）。
+     * 注意：DoQ（QUIC）协议规范仅支持 TLS 1.3，不受该值影响。
+     */
+    public record TlsConfig(String certFile, String keyFile, String minVersion,
+                            boolean legacyRsaCompat) {
+
+        public static final String DEFAULT_MIN_VERSION = "TLSv1.2";
+
+        private static final List<String> SUPPORTED_VERSIONS = List.of("TLSv1.2", "TLSv1.3");
+
         public TlsConfig {
             certFile = certFile == null || certFile.isBlank() ? "TLS/fullchain.pem" : certFile.trim();
             keyFile = keyFile == null || keyFile.isBlank() ? "TLS/privkey.pem" : keyFile.trim();
+            minVersion = minVersion == null || minVersion.isBlank()
+                    ? DEFAULT_MIN_VERSION : minVersion.trim();
         }
 
+        /** 旧 2 参构造器：最低 TLS 版本默认 TLSv1.2，不开启老旧客户端兼容。 */
+        public TlsConfig(String certFile, String keyFile) {
+            this(certFile, keyFile, DEFAULT_MIN_VERSION, false);
+        }
+
+        /** 旧 3 参构造器：不开启老旧客户端兼容。 */
+        public TlsConfig(String certFile, String keyFile, String minVersion) {
+            this(certFile, keyFile, minVersion, false);
+        }
+
+        /** 从最低版本开始到 TLSv1.3 的协议列表。 */
+        public List<String> enabledProtocols() {
+            int index = SUPPORTED_VERSIONS.indexOf(minVersion);
+            return List.copyOf(SUPPORTED_VERSIONS.subList(Math.max(0, index), SUPPORTED_VERSIONS.size()));
+        }
+
+        public static List<String> supportedVersions() {
+            return SUPPORTED_VERSIONS;
+        }
+
+        /** 判断原始配置值是否为受支持的最低版本（供校验器给出明确错误）。 */
+        public static boolean isSupportedVersion(String raw) {
+            String value = raw == null ? "" : raw.trim();
+            for (String version : SUPPORTED_VERSIONS) {
+                if (version.equalsIgnoreCase(value)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+
         public static TlsConfig defaults() {
-            return new TlsConfig("TLS/fullchain.pem", "TLS/privkey.pem");
+            return new TlsConfig("TLS/fullchain.pem", "TLS/privkey.pem", DEFAULT_MIN_VERSION, false);
         }
     }
 
@@ -340,7 +397,9 @@ public record DnsConfig(
         serverNode.put("hostname", server.hostname());
         serverNode.put("tls", new LinkedHashMap<>(Map.of(
                 "certFile", server.tls().certFile(),
-                "keyFile", server.tls().keyFile())));
+                "keyFile", server.tls().keyFile(),
+                "minVersion", server.tls().minVersion(),
+                "legacyRsaCompat", server.tls().legacyRsaCompat())));
         serverNode.put("dot", new LinkedHashMap<>(Map.of(
                 "enabled", server.dot().enabled(),
                 "port", server.dot().port())));
@@ -364,6 +423,9 @@ public record DnsConfig(
             upstreamNodes.add(node);
         }
         tree.put("upstreams", upstreamNodes);
+        Map<String, Object> upstreamNode = new LinkedHashMap<>();
+        upstreamNode.put("strategy", upstream.strategy());
+        tree.put("upstream", upstreamNode);
         Map<String, Object> filterNode = new LinkedHashMap<>();
         filterNode.put("blocklists", new ArrayList<>(filter.blocklistPaths()));
         filterNode.put("allowlists", new ArrayList<>(filter.allowlistPaths()));

@@ -17,7 +17,9 @@ final class ConfigMapping {
         ConfigNode tls = server.node("tls");
         DnsConfig.TlsConfig tlsConfig = new DnsConfig.TlsConfig(
                 tls.getString("certFile", defaults.server().tls().certFile()),
-                tls.getString("keyFile", defaults.server().tls().keyFile()));
+                tls.getString("keyFile", defaults.server().tls().keyFile()),
+                tls.getString("minVersion", defaults.server().tls().minVersion()),
+                tls.getBoolean("legacyRsaCompat", defaults.server().tls().legacyRsaCompat()));
         ConfigNode dot = server.node("dot");
         DnsConfig.DotConfig dotConfig = new DnsConfig.DotConfig(
                 dot.getBoolean("enabled", defaults.server().dot().enabled()),
@@ -59,6 +61,10 @@ final class ConfigMapping {
                 }
             }
         }
+
+        ConfigNode upstreamNode = tree.node("upstream");
+        UpstreamPolicy upstreamPolicy = new UpstreamPolicy(
+                upstreamNode.getString("strategy", defaults.upstream().strategy()));
 
         ConfigNode filter = tree.node("filter");
         DnsConfig.FilterConfig filterConfig = new DnsConfig.FilterConfig(
@@ -113,8 +119,8 @@ final class ConfigMapping {
             pluginSection = defaults.plugins();
         }
 
-        return new DnsConfig(serverConfig, storageConfig, upstreams, filterConfig, cacheConfig,
-                loggingConfig, webConfig, pluginSection);
+        return new DnsConfig(serverConfig, storageConfig, upstreams, upstreamPolicy, filterConfig,
+                cacheConfig, loggingConfig, webConfig, pluginSection);
     }
 
     /**

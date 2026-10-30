@@ -43,8 +43,10 @@ public final class TlsMaterialLoader {
         checkReadableFile(keyFile, "私钥");
         List<X509Certificate> chain = loadCertificateChain(certFile);
         PrivateKey privateKey = loadPrivateKey(keyFile);
-        verifyKeyPair(privateKey, chain.get(0), certFile, keyFile);
-        return new TlsMaterial(privateKey, chain);
+        X509Certificate leaf = findMatchingLeaf(privateKey, chain, certFile, keyFile);
+        List<X509Certificate> ordered = orderChain(leaf, chain);
+        warnIfChainIncomplete(ordered, certFile);
+        return new TlsMaterial(privateKey, ordered);
     }
 
     private static void checkReadableFile(Path file, String label) {
@@ -106,6 +108,66 @@ public final class TlsMaterialLoader {
         } catch (IOException e) {
             throw new TlsMaterialException("读取私钥文件失败: " + keyFile + " - " + e.getMessage(), e);
 
+        }
+    }
+
+    /**
+     * 在证书文件中定位与私钥匹配的叶证书（不假设 PEM 顺序），
+     * 随后按 issuer/subject 关系重排为「叶 → 中间证书 → 根」，
+     * 服务端按该顺序发送完整证书链，避免客户端因链不完整报错。
+     */
+    private static X509Certificate findMatchingLeaf(PrivateKey privateKey,
+                                                    List<X509Certificate> chain,
+                                                    Path certFile, Path keyFile) {
+        for (X509Certificate candidate : chain) {
+            try {
+                verifyKeyPair(privateKey, candidate, certFile, keyFile);
+                return candidate;
+            } catch (TlsMaterialException ignored) {
+                // 继续尝试链中其他证书，最终全部不匹配再抛出统一错误
+            }
+        }
+        throw new TlsMaterialException("证书链中没有与私钥匹配的叶证书: "
+                + certFile + " / " + keyFile);
+    }
+
+    private static List<X509Certificate> orderChain(X509Certificate leaf,
+                                                    List<X509Certificate> chain) {
+        List<X509Certificate> ordered = new ArrayList<>();
+        ordered.add(leaf);
+        List<X509Certificate> remaining = new ArrayList<>(chain);
+        remaining.remove(leaf);
+        X509Certificate current = leaf;
+        while (!isSelfSigned(current)) {
+            X509Certificate issuer = null;
+            for (X509Certificate candidate : remaining) {
+                if (candidate.getSubjectX500Principal().equals(current.getIssuerX500Principal())) {
+                    issuer = candidate;
+                    break;
+                }
+            }
+            if (issuer == null) {
+                break;
+            }
+            ordered.add(issuer);
+            remaining.remove(issuer);
+            current = issuer;
+        }
+        // 保留无法链接的证书（如交叉签名链），不丢弃用户提供的材料
+        ordered.addAll(remaining);
+        return List.copyOf(ordered);
+    }
+
+    private static boolean isSelfSigned(X509Certificate certificate) {
+        return certificate.getSubjectX500Principal()
+                .equals(certificate.getIssuerX500Principal());
+    }
+
+    private static void warnIfChainIncomplete(List<X509Certificate> chain, Path certFile) {
+        if (chain.size() == 1 && !isSelfSigned(chain.get(0))) {
+            System.err.println("[WARN] 证书文件仅包含叶证书，未包含签发它的中间证书: " + certFile
+                    + "。Java/Netty 不会自动补全中间证书，客户端可能因证书链不完整而校验失败；"
+                    + "请提供 fullchain.pem（叶证书 + 中间证书，按顺序拼接）");
         }
     }
 

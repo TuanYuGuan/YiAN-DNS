@@ -11,6 +11,9 @@
     { "address": "119.29.29.29", "protocol": "UDP", "weight": 1 },
     { "address": "1.1.1.1", "protocol": "DOT", "weight": 1 }
   ],
+  "upstream": {
+    "strategy": "ROUND_ROBIN"
+  },
   "filter": {
     "blocklists": [
       "data/filters/ad-hosts.txt",

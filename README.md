@@ -1,8 +1,8 @@
-# DNS Gateway（1.0.1_RC1）
+# DNS Gateway（1.0.1_RC2）
 
 类 AdGuard Home 的企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：1.0.1_RC1（内部版本号已写入 jar MANIFEST 与启动横幅）
+- **版本**：1.0.1_RC2（内部版本号已写入 jar MANIFEST 与启动横幅）
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
@@ -15,7 +15,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.1_RC1.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.1_RC2.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -24,7 +24,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.0.1_RC1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.1_RC2.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -40,7 +40,7 @@ nslookup baidu.com 127.0.0.1
 | 入口 | 地址 | 说明 |
 |------|------|------|
 | DNS 数据面 | `0.0.0.0:53`（UDP + TCP） | 示例配置默认端口，可改为任意未占用端口 |
-| 安全传输 | DoT `853` / DoH `443` / DoQ `853` | 按需启用（见配置 `server.dot/doh/doq`），证书放运行目录 `TLS/`；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示（如 `https://dns.example.com/dns-query`） |
+| 安全传输 | DoT `853` / DoH `443` / DoQ `853` | 按需启用（见配置 `server.dot/doh/doq`），证书放运行目录 `TLS/`；DoT 固定纯 TLS 1.2 且不协商 ALPN，DoH 默认仅 TLS 1.2/1.3 + 现代 ECDHE/AEAD 套件；默认不修改 JDK 安全属性，仅当显式开启 `server.tls.legacyRsaCompat` 时才临时放宽 TLS_RSA_*（SSLv3/TLSv1/TLSv1.1 始终封杀）；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示 |
 | Web 管理 | http://127.0.0.1:8080 | 默认账号 `admin` / `admin`，登录页 `/index.html` |
 | 查询日志 | `data/querylog/` | JSONL 按天轮转文件 |
 
@@ -53,7 +53,7 @@ nslookup baidu.com 127.0.0.1
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.0.1_RC1.jar [配置文件路径]
+java -jar dns-proxy-1.0.1_RC2.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -81,10 +81,16 @@ server:              # DNS 监听
   tls:               # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）
     certFile: TLS/fullchain.pem   # PEM 全链证书
     keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
+    minVersion: TLSv1.2           # DoH 最低 TLS 版本：TLSv1.2（默认）/ TLSv1.3（最高安全）
+                                  # DoT 固定纯 TLSv1.2 且彻底禁用 ALPN（不受本项影响）；DoQ 固定 TLS 1.3
+                                  # 所有协议均不支持已淘汰的 TLSv1/TLSv1.1
+    legacyRsaCompat: false        # 兼容老旧客户端（默认 false）：开启后额外下发 TLS_RSA_* 并放宽
+                                  # JDK 禁用列表，仅建议用于无法升级的老设备；SSLv3/TLSv1/TLSv1.1
+                                  # 始终封杀。需 TLSv1.2；开启需重启服务完全生效，关闭立即生效
   dot:               # DNS over TLS（RFC 7858），默认禁用
     enabled: false
     port: 853
-  doh:               # DNS over HTTPS（RFC 8484，HTTP/2 ALPN h2），默认禁用
+  doh:               # DNS over HTTPS（RFC 8484，HTTP/2 h2 与 HTTP/1.1 均支持），默认禁用
     enabled: false
     port: 443
     path: /dns-query
@@ -95,6 +101,8 @@ upstreams:           # 上游 DNS（至少一条）
   - address: 223.5.5.5        # 支持 host 或 host:port
     protocol: UDP            # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
     weight: 2                # 越大越优先（映射为内部 priority）
+upstream:            # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
+  strategy: ROUND_ROBIN      # ROUND_ROBIN 负载均衡 / PARALLEL 并行请求
 filter:              # AdGuard 风格规则（文件不存在则告警跳过）
   blocklists: [data/filters/ad-hosts.txt]   # 全局黑名单（||domain^、hosts IP 行等）
   allowlists: [data/filters/allow.txt]      # 全局白名单（@@ 例外优先于黑名单）
@@ -122,6 +130,8 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
     qps: 5000
 ```
 
+> **配置持久化**：Web 管理端保存的设置先做整体校验，通过后按扩展名（YAML/JSON）原子写回启动时使用的配置文件，再切换运行期配置；写盘失败则本次保存整体不生效，不会出现"重启后设置丢失"。多配置文件合并启动时，写回第一个源文件。
+
 ---
 
 ## Web 管理 REST API
@@ -139,7 +149,7 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | POST | /api/rules | 动态添加规则（body: content + group=blocklist/allowlist），持久化至 `data/filters/user-rules.tsv` 并热重建过滤引擎 |
 | GET | /api/plugins | 已加载插件列表 |
 | GET | /api/config | 配置树（敏感字段脱敏） |
-| PUT | /api/config | 增量 patch 更新（深合并，整体原子校验） |
+| PUT | /api/config | 增量 patch 更新（深合并，整体原子校验），校验通过后写回启动时使用的配置文件（YAML/JSON），重启后保留 |
 | GET | /api/metrics | 指标计数器与平均延迟 |
 | GET | /index.html | 管理页（匿名） |
 
@@ -185,10 +195,10 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.1_RC1
+Implementation-Version: 1.0.1_RC2
 ```
 
-产物位于 `dns-proxy/target/dns-proxy-1.0.1_RC1.jar`（约 18 MB，内含 11 个内部模块与 dnsjava/Caffeine/SnakeYAML/Jackson/Netty/Kwik/BouncyCastle 全部依赖，全程纯 Java 无 native 库），发布时将此 jar 附加到 Release 即可。
+产物位于 `dns-proxy/target/dns-proxy-1.0.1_RC2.jar`（约 19.5 MB，内含 11 个内部模块与 dnsjava/Caffeine/SnakeYAML/Jackson/Netty/Kwik/BouncyCastle 全部依赖，全程纯 Java 无 native 库），发布时将此 jar 附加到 Release 即可。
 
 ---
 

@@ -21,13 +21,10 @@ import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import io.netty.handler.codec.LengthFieldPrepender;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
-import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 
-
 import java.net.InetSocketAddress;
-import java.security.cert.X509Certificate;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -37,18 +34,24 @@ import java.util.concurrent.TimeUnit;
  * DoT 服务端（RFC 7858）：TCP + TLS，默认端口 853。
  * TLS 走 Netty {@link SslContextBuilder} + JDK SSLProvider（纯 Java，严禁 tcnative/BoringSSL）；
  * 报文帧格式与明文 TCP 一致（2 字节长度前缀），复用现有 {@link DnsServerHandler} 编解码与查询流水线。
+ * TLS 版本固定为 TLSv1.2（不随 server.tls.minVersion 变化），且不启用 ALPN：
+ * 即使客户端在 ClientHello 中携带 ALPN 扩展也忽略，服务端不回应任何应用层协议。
  * 查询处理在虚拟线程执行，不阻塞 Netty IO 线程；空闲连接按超时强制关闭防资源占用。
  */
 public final class DoTServer implements SecureDnsServer {
 
     private static final int MAX_MESSAGE_LENGTH = 65_535;
     private static final int DEFAULT_IDLE_SECONDS = 30;
+    private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.2";
+
 
     private final InetSocketAddress bindAddress;
     private final DnsServerHandler handler;
     private final TlsMaterial tlsMaterial;
     private final int idleSeconds;
     private final ConnectionsTracker connections;
+
+    private final boolean legacyRsaCompat;
 
     private volatile boolean running;
     private EventLoopGroup bossGroup;
@@ -57,21 +60,47 @@ public final class DoTServer implements SecureDnsServer {
     private ExecutorService queryExecutor;
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler, TlsMaterial tlsMaterial) {
-        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, null);
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, null, DEFAULT_MIN_TLS_VERSION);
     }
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, ConnectionsTracker connections) {
-        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections);
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, DEFAULT_MIN_TLS_VERSION);
+    }
+
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, ConnectionsTracker connections, String minTlsVersion) {
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion, false);
+    }
+
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, ConnectionsTracker connections, String minTlsVersion,
+                     boolean legacyRsaCompat) {
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
+                legacyRsaCompat);
     }
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections) {
+        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, DEFAULT_MIN_TLS_VERSION, false);
+    }
+
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
+                     String minTlsVersion) {
+        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, minTlsVersion, false);
+    }
+
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
+                     String minTlsVersion, boolean legacyRsaCompat) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
         this.connections = connections;
+        // minTlsVersion 参数仅为构造器兼容保留：DoT 实际固定纯 TLSv1.2，兼容开关在 1.2 下始终有效
+        this.legacyRsaCompat = legacyRsaCompat;
     }
 
     @Override
@@ -93,7 +122,8 @@ public final class DoTServer implements SecureDnsServer {
                     protected void initChannel(SocketChannel channel) {
                         channel.pipeline()
                                 // SslHandler 必须位于 pipeline 最前端：最先接触 socket 明文字节完成 TLS 握手与加解密
-                                .addLast("ssl", sslContext.newHandler(channel.alloc()))
+                                .addLast("ssl", TlsPolicy.newServerHandler(sslContext, channel.alloc(), "DoT"))
+                                .addLast("tlsLogger", new TlsHandshakeLogger("DoT"))
                                 .addLast("idle", new IdleStateHandler(idleSeconds, 0, 0))
                                 .addLast("idleCloser", new IdleCloserHandler())
                                 .addLast("frameDecoder", new LengthFieldBasedFrameDecoder(
@@ -116,7 +146,7 @@ public final class DoTServer implements SecureDnsServer {
     public synchronized void stop() {
         running = false;
         if (serverChannel != null) {
-            serverChannel.close().awaitUninterruptibly(3, TimeUnit.SECONDS);
+            closeServerChannel(serverChannel);
             serverChannel = null;
         }
         shutdownResources();
@@ -139,33 +169,40 @@ public final class DoTServer implements SecureDnsServer {
         return running;
     }
 
-    /** 以 TlsMaterial 的私钥与证书链构建 JDK 提供者的 SslContext（纯 Java 实现，不加载任何 native 库）。 */
+    /** DoT 固定纯 TLSv1.2、禁用 ALPN 的 SslContext（纯 Java，无 native 依赖）。 */
     private SslContext buildSslContext() {
-        X509Certificate[] chain = tlsMaterial.certificateChain().toArray(X509Certificate[]::new);
-        try {
-            return SslContextBuilder.forServer(tlsMaterial.privateKey(), chain)
-                    .sslProvider(SslProvider.JDK)
-                    .build();
-        } catch (Exception e) {
-            throw new TlsMaterialException("构建 DoT SSLContext 失败（请检查证书与私钥）: "
-                    + e.getMessage(), e);
-        }
+        return TlsPolicy.tls12OnlyContext(tlsMaterial, legacyRsaCompat, null);
     }
 
     private void shutdownResources() {
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully(0, 3, TimeUnit.SECONDS)
-                    .awaitUninterruptibly(3, TimeUnit.SECONDS);
-            bossGroup = null;
-        }
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully(0, 3, TimeUnit.SECONDS)
-                    .awaitUninterruptibly(3, TimeUnit.SECONDS);
-            workerGroup = null;
-        }
+        shutdownGroup(bossGroup);
+        bossGroup = null;
+        shutdownGroup(workerGroup);
+        workerGroup = null;
         if (queryExecutor != null) {
             queryExecutor.shutdown();
             queryExecutor = null;
+        }
+    }
+
+    /**
+     * 关闭服务端 Channel：不在 Netty IO 线程上做阻塞等待，避免与事件循环互相等待造成死锁；
+     * 非 IO 线程最多等待 3 秒（SslHandler 的 close_notify 等待已由 TlsPolicy 限制为 1 秒）。
+     */
+    private static void closeServerChannel(Channel channel) {
+        var future = channel.close();
+        if (!channel.eventLoop().inEventLoop()) {
+            future.awaitUninterruptibly(3, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void shutdownGroup(EventLoopGroup group) {
+        if (group == null) {
+            return;
+        }
+        var future = group.shutdownGracefully(0, 3, TimeUnit.SECONDS);
+        if (!group.next().inEventLoop()) {
+            future.awaitUninterruptibly(3, TimeUnit.SECONDS);
         }
     }
 
@@ -183,6 +220,7 @@ public final class DoTServer implements SecureDnsServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            SecureTransportLog.connectionIssue("DoT", ctx.channel(), cause);
             ctx.close();
         }
     }
@@ -224,6 +262,8 @@ public final class DoTServer implements SecureDnsServer {
         protected void channelRead0(ChannelHandlerContext ctx, ByteBuf frame) {
             int readable = frame.readableBytes();
             if (readable == 0 || readable > MAX_MESSAGE_LENGTH) {
+                SecureTransportLog.protocolViolation("DoT", ctx.channel(),
+                        "DNS 帧长度非法: " + readable);
                 ctx.close();
                 return;
             }
@@ -245,6 +285,7 @@ public final class DoTServer implements SecureDnsServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            SecureTransportLog.connectionIssue("DoT", ctx.channel(), cause);
             ctx.close();
         }
     }

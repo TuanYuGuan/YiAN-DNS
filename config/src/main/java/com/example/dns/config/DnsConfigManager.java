@@ -37,9 +37,11 @@ public final class DnsConfigManager implements DnsConfigProvider {
     private final Map<String, List<ConfigChangeListener>> listeners = new ConcurrentHashMap<>();
 
     private volatile ConfigNode userMerged = ConfigNode.empty();
+    private volatile ConfigNode rawUserMerged = ConfigNode.empty();
     private volatile ConfigNode runtimeOverlay = ConfigNode.empty();
     private volatile ConfigNode mergedTree;
     private volatile DnsConfig current;
+    private volatile Path persistTarget;
 
     public DnsConfigManager(ConfigSource... userSources) {
         this(DnsConfig.defaults(), userSources);
@@ -47,7 +49,12 @@ public final class DnsConfigManager implements DnsConfigProvider {
 
     public DnsConfigManager(DnsConfig defaults, ConfigSource... userSources) {
         this.defaults = Objects.requireNonNull(defaults, "defaults");
-        this.userSources = List.copyOf(Arrays.asList(userSources));
+        List<ConfigSource> sources = new ArrayList<>(Arrays.asList(userSources));
+        if (sources.isEmpty()) {
+            // 未指定用户配置源时，Web 端保存默认写回工作目录 config.yaml（下次启动可被探测加载）
+            sources.add(new YamlConfigSource(Path.of("config.yaml")));
+        }
+        this.userSources = List.copyOf(sources);
     }
 
     public static DnsConfigManager fromFiles(Path... files) {
@@ -59,10 +66,12 @@ public final class DnsConfigManager implements DnsConfigProvider {
     }
 
     public synchronized DnsConfig load() throws IOException, ConfigValidationException {
-        ConfigNode userMergedTree = ConfigNode.of(defaults.toTree());
+        ConfigNode explicit = ConfigNode.empty();
         for (ConfigSource source : userSources) {
-            userMergedTree = ConfigNode.deepMerge(userMergedTree, source.load());
+            explicit = ConfigNode.deepMerge(explicit, source.load());
         }
+        this.rawUserMerged = explicit;
+        ConfigNode userMergedTree = ConfigNode.deepMerge(ConfigNode.of(defaults.toTree()), explicit);
         ConfigNode merged = ConfigNode.deepMerge(userMergedTree, runtimeOverlay);
         DnsConfig config = ConfigMapping.toDnsConfig(merged, defaults);
         List<ConfigError> errors = config.validate();
@@ -84,8 +93,35 @@ public final class DnsConfigManager implements DnsConfigProvider {
     }
 
     /**
-     * 运行时覆盖层更新（如 Web 管理端保存）：patch 深合并入 overlay → 全量重映射校验。
-     * 校验失败则整体不应用（current 保持不变）。
+     * 指定 Web 保存的写回目标文件（YAML/JSON 按扩展名），未指定时不落盘。
+     */
+    public synchronized void persistTo(Path target) {
+        this.persistTarget = target == null ? null : target.toAbsolutePath().normalize();
+    }
+
+    public Path persistTarget() {
+        return persistTarget;
+    }
+
+    /**
+     * 把「用户显式配置 + 运行时覆盖层」写回目标文件；写盘先于内存应用，
+     * 保证保存失败的配置不会出现"运行期生效但重启丢失"的状态。
+     */
+    public synchronized void persist() throws IOException {
+        persist(persistTarget, runtimeOverlay);
+    }
+
+    private void persist(Path target, ConfigNode overlay) throws IOException {
+        if (target == null) {
+            return;
+        }
+        ConfigNode explicit = ConfigNode.deepMerge(rawUserMerged, overlay);
+        ConfigFileWriter.write(target, explicit.raw());
+    }
+
+    /**
+     * 运行时覆盖层更新（如 Web 管理端保存）：patch 深合并入 overlay → 全量重映射校验 → 写回文件。
+     * 校验或写盘失败则整体不应用（current 与磁盘保持一致）。
      */
     public synchronized void updateOverlay(Map<String, Object> patch) throws ConfigValidationException {
         Objects.requireNonNull(patch, "patch");
@@ -95,6 +131,14 @@ public final class DnsConfigManager implements DnsConfigProvider {
         List<ConfigError> errors = config.validate();
         if (!errors.isEmpty()) {
             throw new ConfigValidationException(errors);
+        }
+        if (persistTarget != null) {
+            try {
+                persist(persistTarget, newOverlay);
+            } catch (IOException e) {
+                throw new ConfigPersistenceException("配置校验通过但写入文件失败: "
+                        + persistTarget + " - " + e.getMessage(), e);
+            }
         }
         Set<String> changed = diffSections(this.mergedTree, newMerged);
         this.runtimeOverlay = newOverlay;

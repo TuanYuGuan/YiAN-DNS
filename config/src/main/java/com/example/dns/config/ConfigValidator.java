@@ -23,6 +23,7 @@ public final class ConfigValidator {
         validateStorage(config.storage(), errors);
         validateSecureTransports(config.server(), errors);
         validateUpstreams(config.upstreams(), errors);
+        validateUpstreamPolicy(config.upstream(), errors);
         validateFilter(config.filter(), errors);
         validateCache(config.cache(), errors);
         validateLogging(config.logging(), errors);
@@ -94,6 +95,15 @@ public final class ConfigValidator {
             if (entry.weight() <= 0) {
                 errors.add(new ConfigError(base + ".weight", "权重必须为正整数"));
             }
+        }
+    }
+
+    private static void validateUpstreamPolicy(UpstreamPolicy policy,
+                                               List<ConfigError> errors) {
+        if (!policy.isSupported()) {
+            errors.add(new ConfigError("upstream.strategy",
+                    "不支持的上游查询方式: " + policy.strategy()
+                            + "（仅支持 ROUND_ROBIN 负载均衡 / PARALLEL 并行请求）"));
         }
     }
 
@@ -207,6 +217,15 @@ public final class ConfigValidator {
             if (tls.keyFile() == null || tls.keyFile().isBlank()) {
                 errors.add(new ConfigError("server.tls.keyFile", "启用 DoT/DoH/DoQ 时私钥文件路径不能为空"));
             }
+        }
+        if (!DnsConfig.TlsConfig.isSupportedVersion(tls.minVersion())) {
+            errors.add(new ConfigError("server.tls.minVersion",
+                    "最低 TLS 版本仅支持 TLSv1.2 / TLSv1.3（不兼容已淘汰的 TLSv1/TLSv1.1），实际: "
+                            + tls.minVersion()));
+        }
+        if (tls.legacyRsaCompat() && "TLSv1.3".equalsIgnoreCase(tls.minVersion())) {
+            errors.add(new ConfigError("server.tls.legacyRsaCompat",
+                    "TLS 1.3 不支持 RSA 密钥交换，兼容老旧客户端需将 server.tls.minVersion 设为 TLSv1.2"));
         }
         if (dot.enabled()) {
             validatePort("server.dot.port", dot.port(), false, errors);

@@ -15,6 +15,7 @@ import com.example.dns.web.WebAdminServer;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -39,6 +40,7 @@ public final class DnsServerExample {
         DnsjavaCodec codec = new DnsjavaCodec();
         QueryLogService queryLog = QueryLogService.create(QueryLogConfig.defaults());
         DnsConfigManager configManager = DnsConfigManager.fromFiles();
+        configManager.persistTo(Path.of("config.yaml"));
         configManager.load();
         SimpleTtlCache cache = new SimpleTtlCache(10_000, 60);
         DnsHandlerPipeline pipeline = new DnsHandlerPipeline(

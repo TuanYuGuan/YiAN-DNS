@@ -92,6 +92,13 @@
         </div>
       </el-form-item>
 
+      <el-form-item label="上游查询方式">
+        <el-select v-model="service.strategy" class="time-select">
+          <el-option label="负载均衡" value="ROUND_ROBIN" />
+          <el-option label="并行请求" value="PARALLEL" />
+        </el-select>
+      </el-form-item>
+
       <el-form-item label="开启缓存">
         <el-switch v-model="service.cache.enabled" />
       </el-form-item>
@@ -155,6 +162,22 @@
         <el-form-item label="DoQ 端口">
           <el-input-number v-model="protocol.doqPort" :min="1" :max="65535" controls-position="right" class="port-input" />
         </el-form-item>
+        <el-form-item label="最低 TLS 版本">
+          <el-select v-model="protocol.minTlsVersion" class="time-select" @change="onMinTlsVersionChange">
+            <el-option label="TLS 1.2（兼容性优先）" value="TLSv1.2" />
+            <el-option label="TLS 1.3（最高安全）" value="TLSv1.3" />
+          </el-select>
+          <span class="time-hint">DoT 固定纯 TLS 1.2 且不协商 ALPN；DoQ 固定 TLS 1.3；本项仅作用于 DoH</span>
+        </el-form-item>
+        <el-form-item label="兼容老旧客户端">
+          <el-switch v-model="protocol.legacyRsaCompat"
+                     :disabled="!protocol.secureEnabled || protocol.minTlsVersion === 'TLSv1.3'"
+                     @change="onLegacyRsaToggle" />
+          <span class="time-hint">
+            默认关闭，仅下发现代 ECDHE 套件；开启后允许 TLS_RSA_*（放宽 JDK 禁用列表），
+            SSLv3/TLSv1/TLSv1.1 仍封杀
+          </span>
+        </el-form-item>
         <el-form-item label="证书位置">
           <el-input v-model="protocol.certFile" placeholder="TLS/fullchain.pem" />
         </el-form-item>
@@ -168,7 +191,8 @@
       </el-form-item>
       <div class="form-tip notes">
         协议开关与端口保存后立即重建监听；切换瞬间可能有短暂中断，失败时自动回滚到上一套配置。
-        若 UDP 与 TCP 均关闭将无法保存（至少启用一种）。
+        所有设置会写入配置文件，重启后自动沿用。若 UDP 与 TCP 均关闭将无法保存（至少启用一种）。
+        老旧客户端兼容关闭时立即生效，开启需重启服务完全生效。
       </div>
     </el-form>
   </div>
@@ -212,6 +236,7 @@ const basic = reactive({
 
 const service = reactive({
   upstreams: [],
+  strategy: 'ROUND_ROBIN',
   cache: {
     enabled: true,
     maxEntries: 100000,
@@ -229,6 +254,8 @@ const protocol = reactive({
   tcpPort: 53,
   secureEnabled: false,
   hostname: '',
+  minTlsVersion: 'TLSv1.2',
+  legacyRsaCompat: false,
   dotPort: 853,
   dohPort: 443,
   doqPort: 853,
@@ -294,6 +321,8 @@ async function loadAll() {
       protocol: String(u.protocol ?? 'UDP').toUpperCase(),
       weight: Number(u.weight ?? 1)
     }))
+    const strategy = String(cfg.upstream?.strategy ?? 'ROUND_ROBIN').toUpperCase()
+    service.strategy = strategy === 'PARALLEL' ? 'PARALLEL' : 'ROUND_ROBIN'
     const cache = cfg.cache || {}
     service.cache.enabled = cache.enabled !== false
     service.cache.maxEntries = Number(cache.maxEntries ?? 100000)
@@ -310,6 +339,8 @@ async function loadAll() {
     protocol.tcpPort = tcpPort > 0 ? tcpPort : 53
     protocol.secureEnabled = Boolean(server.dot?.enabled || server.doh?.enabled || server.doq?.enabled)
     protocol.hostname = server.hostname || ''
+    protocol.minTlsVersion = server.tls?.minVersion || 'TLSv1.2'
+    protocol.legacyRsaCompat = server.tls?.legacyRsaCompat === true
     protocol.dotPort = Number(server.dot?.port ?? 853)
     protocol.dohPort = Number(server.doh?.port ?? 443)
     protocol.doqPort = Number(server.doq?.port ?? 853)
@@ -334,7 +365,7 @@ async function saveBasic() {
         statsRetentionHours: statsHours
       }
     })
-    ElMessage.success('基本设置已保存' + (hours < 24 || statsHours < 24 ? '（不足 1 天按 1 天执行）' : ''))
+    ElMessage.success('基本设置已保存到配置文件' + (hours < 24 || statsHours < 24 ? '（不足 1 天按 1 天执行）' : ''))
   } catch (e) {
     console.error('[DNS控制台] 保存基本设置失败:', e)
     ElMessage.error('保存失败：' + e.message)
@@ -359,6 +390,7 @@ async function saveService() {
   try {
     await saveConfig({
       upstreams,
+      upstream: { strategy: service.strategy },
       cache: {
         enabled: service.cache.enabled,
         maxEntries: Number(service.cache.maxEntries) || 100000,
@@ -368,12 +400,32 @@ async function saveService() {
         maxTtlSeconds: Number(service.cache.maxTtlSeconds) || 0
       }
     })
-    ElMessage.success('DNS 服务配置已保存并立即生效')
+    ElMessage.success('DNS 服务配置已保存到配置文件并立即生效')
   } catch (e) {
     console.error('[DNS控制台] 保存 DNS 服务失败:', e)
     ElMessage.error('保存失败：' + e.message)
   } finally {
     saving.service = false
+  }
+}
+
+async function onLegacyRsaToggle(value) {
+  if (!value) return
+  try {
+    await ElMessageBox.confirm(
+      '开启后将允许 TLS_RSA_* 套件（无前向保密），并放宽 JDK 对 RSA 密钥交换的禁用限制；'
+        + 'SSLv3/TLSv1/TLSv1.1 仍保持封杀。该开关需重启服务后完全生效，仅建议用于无法升级的老旧客户端。',
+      '兼容老旧客户端',
+      { type: 'warning', confirmButtonText: '确认开启', cancelButtonText: '取消' }
+    )
+  } catch {
+    protocol.legacyRsaCompat = false
+  }
+}
+
+function onMinTlsVersionChange(value) {
+  if (value === 'TLSv1.3') {
+    protocol.legacyRsaCompat = false
   }
 }
 
@@ -386,7 +438,11 @@ async function saveProtocol() {
       hostname: (protocol.hostname || '').trim(),
       tls: {
         certFile: (protocol.certFile || '').trim(),
-        keyFile: (protocol.keyFile || '').trim()
+        keyFile: (protocol.keyFile || '').trim(),
+        minVersion: protocol.minTlsVersion || 'TLSv1.2',
+        legacyRsaCompat: protocol.minTlsVersion === 'TLSv1.3'
+          ? false
+          : Boolean(protocol.legacyRsaCompat)
       },
       dot: { enabled: protocol.secureEnabled, port: Number(protocol.dotPort) || 853 },
       doh: { enabled: protocol.secureEnabled, port: Number(protocol.dohPort) || 443 },
@@ -396,7 +452,9 @@ async function saveProtocol() {
   saving.protocol = true
   try {
     await saveConfig(patch)
-    ElMessage.success('DNS 协议配置已保存并立即生效')
+    ElMessage.success(protocol.legacyRsaCompat
+      ? 'DNS 协议配置已保存：老旧客户端兼容将在重启服务后完全生效'
+      : 'DNS 协议配置已保存到配置文件并立即生效')
   } catch (e) {
     console.error('[DNS控制台] 保存 DNS 协议失败:', e)
     ElMessage.error('保存失败：' + e.message)

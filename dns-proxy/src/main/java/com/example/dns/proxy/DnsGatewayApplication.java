@@ -34,6 +34,7 @@ import com.example.dns.proxy.secure.DoQServer;
 import com.example.dns.proxy.secure.DoTServer;
 import com.example.dns.proxy.secure.TlsMaterial;
 import com.example.dns.proxy.secure.TlsMaterialLoader;
+import com.example.dns.proxy.secure.TlsSecurityPolicy;
 import com.example.dns.upstream.LoadBalanceStrategy;
 import com.example.dns.upstream.UpstreamConfig;
 import com.example.dns.upstream.UpstreamEndpoint;
@@ -121,7 +122,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
         try {
             // 1. 配置加载：分层合并 + 强校验，失败抛出（调用方决定退出策略）
             configManager = DnsConfigManager.fromFiles(configFiles.toArray(Path[]::new));
+            Path persistFile = configFiles.isEmpty()
+                    ? AppPaths.jarDirectory().resolve("config.yaml")
+                    : configFiles.get(0);
+            configManager.persistTo(persistFile);
             DnsConfig config = configManager.load();
+            // 兼容开关必须在任何 TLS 握手之前应用：JDK 在首次握手时缓存算法禁用约束，
+            // 运行期再改 jdk.tls.disabledAlgorithms 不会生效，故启动阶段立即按配置处理。
+            applyTlsCompatPolicy(config);
 
             // 2. 指标采集 + 各传输协议活跃连接追踪
             metrics = new InMemoryMetricsRegistry();
@@ -149,7 +157,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             cache = initCache(config.cache());
 
             // 8. 上游转发器：上游全部不可达不影响启动，运行期由 failover/熔断兜底
-            forwarder = buildForwarder(config.upstreams(), metrics);
+            forwarder = buildForwarder(config.upstreams(), config.upstream().strategy(), metrics);
 
             // 9. 查询流水线 + 编解码 + 消息处理器
             pipeline = new DnsHandlerPipeline(filterEngine, cache, forwarder,
@@ -186,6 +194,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // 11.1 运行期热更新监听：上游/缓存即时生效，协议监听热启停
             appliedConfig = config;
             configManager.addListener("upstreams", (section, cfg) -> applyUpstreams(cfg));
+            configManager.addListener("upstream", (section, cfg) -> applyUpstreams(cfg));
             configManager.addListener("cache", (section, cfg) -> applyCache(cfg));
             configManager.addListener("server", (section, cfg) -> applyServer(cfg));
 
@@ -379,11 +388,12 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     // ===== 运行期热更新（Web 管理端 PUT /api/config 触发） =====
 
-    /** 上游变更：重建 UpstreamForwarder 并注入流水线，关闭旧转发器。 */
+    /** 上游变更：按最新服务器列表与查询方式重建 UpstreamForwarder 并注入流水线，关闭旧转发器。 */
     private synchronized void applyUpstreams(DnsConfig config) {
         UpstreamForwarder previous = forwarder;
         try {
-            UpstreamForwarder rebuilt = buildForwarder(config.upstreams(), metrics);
+            UpstreamForwarder rebuilt = buildForwarder(config.upstreams(),
+                    config.upstream().strategy(), metrics);
             forwarder = rebuilt;
             if (pipeline != null) {
                 pipeline.updateResolver(rebuilt);
@@ -394,7 +404,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 } catch (RuntimeException ignored) {
                 }
             }
-            System.out.println("[HOT] 上游配置已热更新，共 " + config.upstreams().size() + " 个上游");
+            System.out.println("[HOT] 上游配置已热更新，共 " + config.upstreams().size()
+                    + " 个上游，查询方式: " + config.upstream().strategy());
         } catch (RuntimeException e) {
             System.err.println("[WARN] 上游配置热更新失败，保持原上游: " + e.getMessage());
         }
@@ -414,6 +425,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
     /** 协议变更：热启停 UDP/TCP/DoT/DoH/DoQ 监听；失败时回滚到上一套已应用配置。 */
     private synchronized void applyServer(DnsConfig config) {
         DnsConfig fallback = appliedConfig;
+        if (fallback != null
+                && fallback.server().tls().legacyRsaCompat() != config.server().tls().legacyRsaCompat()) {
+            System.out.println(config.server().tls().legacyRsaCompat()
+                    ? "[WARN] 已开启老旧客户端兼容：JDK 在首次 TLS 握手后缓存算法禁用约束，"
+                    + "该开关需重启服务后完全生效（关闭则立即生效）"
+                    : "[HOT] 已关闭老旧客户端兼容：服务端不再下发 TLS_RSA_* 套件，立即生效");
+        }
         try {
             rebuildTransportServers(config);
             appliedConfig = config;
@@ -543,7 +561,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     }
 
     private UpstreamForwarder buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
-                                             MetricsRegistry metrics) {
+                                             String strategyRaw, MetricsRegistry metrics) {
         List<UpstreamEndpoint> endpoints = new ArrayList<>();
         for (DnsConfig.UpstreamEntry entry : upstreams) {
             try {
@@ -556,10 +574,16 @@ public final class DnsGatewayApplication implements AutoCloseable {
         if (endpoints.isEmpty()) {
             throw new GatewayStartupException("无可用上游服务器（upstreams 全部无效）");
         }
-        endpoints.sort(Comparator.comparingInt(UpstreamEndpoint::priority));
+        LoadBalanceStrategy strategy = LoadBalanceStrategy.fromConfig(strategyRaw);
+        if (strategy == LoadBalanceStrategy.ROUND_ROBIN
+                || strategy == LoadBalanceStrategy.PRIORITY
+                || strategy == LoadBalanceStrategy.FAILOVER) {
+            // 旧策略保持按权重（priority）排序语义；顺序/随机/同时保持用户配置顺序
+            endpoints.sort(Comparator.comparingInt(UpstreamEndpoint::priority));
+        }
         UpstreamConfig upstreamConfig = UpstreamConfig.builder()
                 .endpoints(endpoints)
-                .strategy(LoadBalanceStrategy.ROUND_ROBIN)
+                .strategy(strategy)
                 .build();
         return new UpstreamForwarder(upstreamConfig, metrics);
     }
@@ -575,7 +599,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
         DnsConfig.DotConfig dot = server.dot();
         DnsConfig.DohConfig doh = server.doh();
         DnsConfig.DoqConfig doq = server.doq();
-        if (!dot.enabled() && !doh.enabled() && !doq.enabled()) {
+        boolean anySecureEnabled = dot.enabled() || doh.enabled() || doq.enabled();
+        // 默认不改动 JDK 安全属性；仅当用户显式开启兼容且确有安全协议启用时才放宽 TLS_RSA_*。
+        applyTlsCompatPolicy(config);
+        if (!anySecureEnabled) {
             if (!server.hostname().isBlank()) {
                 System.err.println("[WARN] 已配置 server.hostname=" + server.hostname()
                         + " 但未启用任何安全传输（DoT/DoH/DoQ），域名暂不生效");
@@ -588,16 +615,18 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     + server.hostname() + "，证书实际覆盖: " + tlsMaterial.coveredDnsNames()
                     + "。请更换包含该域名的证书（如 Let's Encrypt）或修正 server.hostname");
         }
+        String minTlsVersion = server.tls().minVersion();
+        boolean legacyRsaCompat = server.tls().legacyRsaCompat();
         if (dot.enabled()) {
             dotServer = new DoTServer(
                     new InetSocketAddress(server.bindAddress(), dot.port()),
-                    handler, tlsMaterial, connections);
+                    handler, tlsMaterial, connections, minTlsVersion, legacyRsaCompat);
             dotServer.start();
         }
         if (doh.enabled()) {
             dohServer = new DoHServer(
                     new InetSocketAddress(server.bindAddress(), doh.port()),
-                    handler, tlsMaterial, doh.path(), connections);
+                    handler, tlsMaterial, doh.path(), connections, minTlsVersion, legacyRsaCompat);
             dohServer.start();
         }
         if (doq.enabled()) {
@@ -605,6 +634,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     new InetSocketAddress(server.bindAddress(), doq.port()), handler, tlsMaterial);
             doqServer.start();
         }
+    }
+
+    /** 仅在用户显式开启兼容且确有安全协议启用时放宽 TLS_RSA_*；其余情况保持 JDK 默认封杀。 */
+    private static void applyTlsCompatPolicy(DnsConfig config) {
+        DnsConfig.ServerConfig server = config.server();
+        boolean anySecureEnabled = server.dot().enabled() || server.doh().enabled() || server.doq().enabled();
+        TlsSecurityPolicy.applyLegacyRsaCompat(anySecureEnabled && server.tls().legacyRsaCompat());
     }
 
     private void initWebAdmin(DnsConfig.WebConfig webConfig) {
@@ -774,6 +810,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用"
                 : config.web().bindAddress() + ":" + webAdmin.port()));
         System.out.println("  上游数量 : " + config.upstreams().size()
+                + "（查询方式: " + config.upstream().strategy() + "）"
                 + "，插件数量: " + plugins.size()
                 + "，缓存: " + (config.cache().enabled()
                 ? "启用(" + config.cache().maxEntries() + " 条)" : "禁用"));

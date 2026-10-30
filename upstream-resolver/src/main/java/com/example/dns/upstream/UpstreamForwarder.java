@@ -7,7 +7,9 @@ import com.example.dns.metrics.MetricsRegistry;
 import com.example.dns.upstream.health.UpstreamHealth;
 import com.example.dns.upstream.selector.FailoverSelector;
 import com.example.dns.upstream.selector.PrioritySelector;
+import com.example.dns.upstream.selector.RandomSelector;
 import com.example.dns.upstream.selector.RoundRobinSelector;
+import com.example.dns.upstream.selector.SequentialSelector;
 import com.example.dns.upstream.selector.UpstreamSelector;
 import com.example.dns.upstream.transport.TransportFactory;
 import com.example.dns.upstream.transport.UpstreamTransport;
@@ -24,6 +26,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -40,6 +45,10 @@ public final class UpstreamForwarder
         implements Function<DnsRequest, CompletionStage<DnsResponse>>, AutoCloseable {
 
     private static final ExecutorService DEFAULT_EXECUTOR =
+            Executors.newVirtualThreadPerTaskExecutor();
+
+    /** 同时查询专用执行器：与调用方 executor 隔离，避免单线程 executor 下子任务互相等待。 */
+    private static final ExecutorService PARALLEL_EXECUTOR =
             Executors.newVirtualThreadPerTaskExecutor();
 
     private final UpstreamConfig config;
@@ -80,7 +89,11 @@ public final class UpstreamForwarder
         }
         this.candidates = List.copyOf(built);
         this.selector = switch (config.strategy()) {
+            case SEQUENTIAL -> new SequentialSelector(this.candidates);
             case ROUND_ROBIN -> new RoundRobinSelector(this.candidates);
+            case RANDOM -> new RandomSelector(this.candidates);
+            // PARALLEL 不依赖候选顺序，使用顺序选择器保持配置原序
+            case PARALLEL -> new SequentialSelector(this.candidates);
             case PRIORITY -> new PrioritySelector(this.candidates);
             case FAILOVER -> new FailoverSelector(this.candidates);
         };
@@ -133,6 +146,9 @@ public final class UpstreamForwarder
             return DnsResponse.error(request.id(), DnsErrorCode.INTERNAL_ERROR);
         }
         List<UpstreamCandidate> ordered = selector.candidates(request);
+        if (config.strategy() == LoadBalanceStrategy.PARALLEL) {
+            return doResolveParallel(request, wire, ordered);
+        }
         int maxAttempts = config.maxUpstreamAttempts() <= 0
                 ? ordered.size()
                 : Math.min(config.maxUpstreamAttempts(), ordered.size());
@@ -176,6 +192,76 @@ public final class UpstreamForwarder
             return DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_TIMEOUT);
         }
         return DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_FAILURE);
+    }
+
+    /**
+     * 同时查询：向所有健康上游并发发起同一查询，采用最先返回的成功应答；
+     * 全部失败时按可重试 rcode / 超时 / 传输失败依次降级。并行子任务使用独立虚拟线程，
+     * 避免调用方传入单线程 executor 时出现任务互相等待。
+     */
+    private DnsResponse doResolveParallel(DnsRequest request, byte[] wire,
+                                          List<UpstreamCandidate> ordered) {
+        List<UpstreamCandidate> targets = new ArrayList<>();
+        for (UpstreamCandidate candidate : ordered) {
+            if (!candidate.health().allows()) {
+                continue;
+            }
+            targets.add(candidate);
+            if (config.maxUpstreamAttempts() > 0
+                    && targets.size() >= config.maxUpstreamAttempts()) {
+                break;
+            }
+        }
+        if (targets.isEmpty()) {
+            stats.failed.increment();
+            return DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_FAILURE);
+        }
+
+        CompletableFuture<DnsResponse> winner = new CompletableFuture<>();
+        AtomicInteger pending = new AtomicInteger(targets.size());
+        AtomicBoolean hadFailure = new AtomicBoolean();
+        AtomicReference<DnsResponse> deferrable = new AtomicReference<>();
+        AtomicReference<IOException> lastIo = new AtomicReference<>();
+
+        for (UpstreamCandidate candidate : targets) {
+            PARALLEL_EXECUTOR.execute(() -> {
+                DnsEndpointOutcome outcome = tryCandidate(request, wire, candidate);
+                if (outcome.success()) {
+                    if (winner.complete(outcome.response())) {
+                        if (hadFailure.get()) {
+                            stats.failover.increment();
+                        }
+                        stats.success.increment();
+                    }
+                    return;
+                }
+                hadFailure.set(true);
+                if (outcome.response() != null) {
+                    deferrable.compareAndSet(null, outcome.response());
+                }
+                if (outcome.ioError() != null) {
+                    lastIo.set(outcome.ioError());
+                }
+                if (pending.decrementAndGet() == 0 && !winner.isDone()) {
+                    stats.failed.increment();
+                    DnsResponse response = deferrable.get();
+                    if (response != null) {
+                        winner.complete(response);
+                        return;
+                    }
+                    IOException ioError = lastIo.get();
+                    if (ioError instanceof SocketTimeoutException) {
+                        stats.timeouts.increment();
+                        winner.complete(DnsResponse.error(request.id(),
+                                DnsErrorCode.UPSTREAM_TIMEOUT));
+                    } else {
+                        winner.complete(DnsResponse.error(request.id(),
+                                DnsErrorCode.UPSTREAM_FAILURE));
+                    }
+                }
+            });
+        }
+        return winner.join();
     }
 
     private DnsEndpointOutcome tryCandidate(DnsRequest request, byte[] wire,

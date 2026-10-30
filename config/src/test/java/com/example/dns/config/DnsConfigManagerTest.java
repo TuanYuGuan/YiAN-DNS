@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -246,6 +247,119 @@ class DnsConfigManagerTest {
     }
 
     @Test
+    void 保存配置写回文件并在重启后生效() throws Exception {
+        Path yaml = writeYaml("persist.yaml", """
+                server:
+                  udpPort: 5353
+                """);
+        DnsConfigManager manager = DnsConfigManager.fromFiles(yaml);
+        manager.persistTo(yaml);
+        manager.load();
+        manager.updateOverlay(Map.of(
+                "cache", Map.of("maxEntries", 4096),
+                "logging", Map.of("retentionHours", 720),
+                "server", Map.of("udpEnabled", false)));
+
+        String written = Files.readString(yaml);
+        assertTrue(written.contains("maxEntries"), "保存后应写入配置文件: " + written);
+
+        DnsConfig restarted = DnsConfigManager.fromFiles(yaml).load();
+        assertEquals(4096, restarted.cache().maxEntries());
+        assertEquals(720, restarted.logging().retentionHours());
+        assertFalse(restarted.server().udpEnabled());
+        assertEquals(5353, restarted.server().udpPort(), "原有用户配置应保留");
+    }
+
+    @Test
+    void 校验失败不写入配置文件() throws Exception {
+        Path yaml = writeYaml("persist-invalid.yaml", """
+                server:
+                  udpPort: 5353
+                """);
+        DnsConfigManager manager = DnsConfigManager.fromFiles(yaml);
+        manager.persistTo(yaml);
+        manager.load();
+        String before = Files.readString(yaml);
+        assertThrows(ConfigValidationException.class,
+                () -> manager.updateOverlay(Map.of("server", Map.of("udpPort", 0))));
+        assertEquals(before, Files.readString(yaml), "校验失败不得改写配置文件");
+    }
+
+    @Test
+    void 保存到JSON配置按扩展名写回() throws Exception {
+        Path json = writeJson("persist.json", """
+                {"server": {"udpPort": 5354}}
+                """);
+        DnsConfigManager manager = DnsConfigManager.fromFiles(json);
+        manager.persistTo(json);
+        manager.load();
+        manager.updateOverlay(Map.of("web", Map.of("port", 9090)));
+
+        String written = Files.readString(json);
+        assertTrue(written.trim().startsWith("{"), "JSON 配置应写回 JSON: " + written);
+        assertEquals(9090, DnsConfigManager.fromFiles(json).load().web().port());
+        assertEquals(5354, DnsConfigManager.fromFiles(json).load().server().udpPort());
+    }
+
+    @Test
+    void TLS最低版本默认TLS12且拒绝淘汰版本() throws Exception {
+        DnsConfig defaults = DnsConfigManager.fromFiles(
+                writeYaml("tls-default.yaml", "server:\n  udpPort: 5353\n")).load();
+        assertEquals("TLSv1.2", defaults.server().tls().minVersion());
+
+        DnsConfigManager legacy = DnsConfigManager.fromFiles(writeYaml("tls-legacy.yaml", """
+                server:
+                  udpPort: 5353
+                  tls:
+                    minVersion: TLSv1.1
+                """));
+        ConfigValidationException error = assertThrows(ConfigValidationException.class, legacy::load);
+        assertTrue(error.errors().stream().anyMatch(e -> e.path().equals("server.tls.minVersion")),
+                "应明确拒绝 TLSv1.1: " + error.errors());
+    }
+
+    @Test
+    void TLS13最低版本可保存并重启生效() throws Exception {
+        Path yaml = writeYaml("tls13.yaml", "server:\n  udpPort: 5353\n");
+        DnsConfigManager manager = DnsConfigManager.fromFiles(yaml);
+        manager.persistTo(yaml);
+        manager.load();
+        manager.updateOverlay(Map.of("server", Map.of("tls", Map.of("minVersion", "TLSv1.3"))));
+        assertEquals("TLSv1.3", DnsConfigManager.fromFiles(yaml).load().server().tls().minVersion());
+    }
+
+    @Test
+    void 老旧客户端兼容默认关闭并可持久化开启() throws Exception {
+        Path yaml = writeYaml("legacy-default.yaml", "server:\n  udpPort: 5353\n");
+        assertFalse(DnsConfigManager.fromFiles(yaml).load().server().tls().legacyRsaCompat(),
+                "默认必须关闭 TLS_RSA_* 兼容");
+
+        DnsConfigManager manager = DnsConfigManager.fromFiles(yaml);
+        manager.persistTo(yaml);
+        manager.load();
+        manager.updateOverlay(Map.of("server", Map.of("tls", Map.of("legacyRsaCompat", true))));
+
+        String written = Files.readString(yaml);
+        assertTrue(written.contains("legacyRsaCompat"), "兼容开关应写回配置文件: " + written);
+        assertTrue(DnsConfigManager.fromFiles(yaml).load().server().tls().legacyRsaCompat());
+    }
+
+    @Test
+    void TLS13不允许开启老旧客户端兼容() throws Exception {
+        DnsConfigManager manager = DnsConfigManager.fromFiles(writeYaml("legacy-tls13.yaml", """
+                server:
+                  udpPort: 5353
+                  tls:
+                    minVersion: TLSv1.3
+                    legacyRsaCompat: true
+                """));
+        ConfigValidationException error = assertThrows(ConfigValidationException.class, manager::load);
+        assertTrue(error.errors().stream()
+                        .anyMatch(e -> e.path().equals("server.tls.legacyRsaCompat")),
+                "TLS 1.3 不应允许 RSA 密钥交换兼容: " + error.errors());
+    }
+
+    @Test
     void 插件配置访问() throws Exception {
         Path yaml = writeYaml("plugins.yaml", """
                 plugins:
@@ -408,5 +522,42 @@ class DnsConfigManagerTest {
                   hostname: dns.lan
                 """)).load();
         assertEquals("dns.lan", config.server().hostname());
+    }
+
+    @Test
+    void 上游查询方式仅保留负载均衡与并行请求() throws Exception {
+        DnsConfigManager manager = new DnsConfigManager();
+        DnsConfig defaults = manager.load();
+        assertEquals("ROUND_ROBIN", defaults.upstream().strategy());
+
+        manager.updateOverlay(Map.of("upstream", Map.of("strategy", "parallel")));
+        assertEquals("PARALLEL", manager.current().upstream().strategy(),
+                "配置值应规范化为大写枚举名");
+        assertEquals("PARALLEL", ((Map<?, ?>) manager.current().toTree().get("upstream")).get("strategy"),
+                "toTree 应输出规范化后的查询方式");
+    }
+
+    @Test
+    void 旧上游查询方式自动归一为负载均衡() throws Exception {
+        for (String legacy : new String[]{"SEQUENTIAL", "RANDOM", "PRIORITY", "FAILOVER", "sequential"}) {
+            Path yaml = writeYaml("legacy-strategy.yaml", """
+                    upstream:
+                      strategy: %s
+                    """.formatted(legacy));
+            DnsConfig config = DnsConfigManager.fromFiles(yaml).load();
+            assertEquals("ROUND_ROBIN", config.upstream().strategy(),
+                    "旧策略应归一为负载均衡: " + legacy);
+        }
+    }
+
+    @Test
+    void 非法上游查询方式校验失败() throws Exception {
+        Path yaml = writeYaml("bad-strategy.yaml", """
+                upstream:
+                  strategy: SOMETHING_ELSE
+                """);
+        ConfigValidationException ex = assertThrows(ConfigValidationException.class,
+                () -> DnsConfigManager.fromFiles(yaml).load());
+        assertTrue(ex.errors().stream().anyMatch(e -> e.path().equals("upstream.strategy")));
     }
 }

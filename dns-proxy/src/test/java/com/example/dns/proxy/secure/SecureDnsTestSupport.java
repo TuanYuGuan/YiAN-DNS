@@ -5,6 +5,16 @@ import com.example.dns.core.response.ResponseFactory;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.proxy.DnsHandlerPipeline;
 import com.example.dns.proxy.DnsServerHandler;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.asn1.x509.KeyUsage;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.xbill.DNS.DClass;
 import org.xbill.DNS.Message;
 import org.xbill.DNS.Name;
@@ -13,14 +23,19 @@ import org.xbill.DNS.Type;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -87,6 +102,45 @@ public final class SecureDnsTestSupport {
                 .map(java.security.cert.X509Certificate.class::cast)
                 .toList();
         return new TlsMaterial(privateKey, chain);
+    }
+
+    /**
+     * 用 BouncyCastle 生成「叶证书 + 中间 CA」两级链，用于验证服务端发送完整证书链。
+     * 叶证书 SAN=dns:localhost，CA 自签且 basicConstraints=CA:TRUE。
+     */
+    static TlsMaterial generateChainedTlsMaterial(Path tempDir, String alias) throws Exception {
+        BouncyCastleProvider provider = new BouncyCastleProvider();
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair caKeyPair = generator.generateKeyPair();
+        KeyPair leafKeyPair = generator.generateKeyPair();
+        long now = System.currentTimeMillis();
+        Date notBefore = new Date(now - 3_600_000L);
+        Date notAfter = new Date(now + 86_400_000L);
+        X500Name caName = new X500Name("CN=" + alias + " Test Root CA");
+
+        JcaX509v3CertificateBuilder caBuilder = new JcaX509v3CertificateBuilder(
+                caName, BigInteger.ONE, notBefore, notAfter, caName, caKeyPair.getPublic());
+        caBuilder.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+        caBuilder.addExtension(Extension.keyUsage, true,
+                new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+        X509Certificate caCertificate = new JcaX509CertificateConverter()
+                .setProvider(provider)
+                .getCertificate(caBuilder.build(new JcaContentSignerBuilder("SHA256withRSA")
+                        .setProvider(provider).build(caKeyPair.getPrivate())));
+
+        X500Name leafName = new X500Name("CN=localhost");
+        JcaX509v3CertificateBuilder leafBuilder = new JcaX509v3CertificateBuilder(
+                caName, BigInteger.TWO, notBefore, notAfter, leafName, leafKeyPair.getPublic());
+        leafBuilder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        leafBuilder.addExtension(Extension.subjectAlternativeName, false,
+                new GeneralNames(new GeneralName(GeneralName.dNSName, "localhost")));
+        X509Certificate leafCertificate = new JcaX509CertificateConverter()
+                .setProvider(provider)
+                .getCertificate(leafBuilder.build(new JcaContentSignerBuilder("SHA256withRSA")
+                        .setProvider(provider).build(caKeyPair.getPrivate())));
+
+        return new TlsMaterial(leafKeyPair.getPrivate(), List.of(leafCertificate, caCertificate));
     }
 
     /** 随机空闲端口。 */
