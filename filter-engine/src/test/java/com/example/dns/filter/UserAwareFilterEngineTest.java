@@ -87,16 +87,18 @@ class UserAwareFilterEngineTest {
     }
 
     @Test
-    void 重写组无目标时退化为NXDOMAIN() {
-        UserAwareFilterEngine engine = UserAwareFilterEngine.builder()
-                .addGroup(group("rewrite", RuleGroupType.REWRITE, 0,
-                        "||plain.example.com^"))
+    void 重写组拒绝无目标规则() {
+        FilterRuleGroup rewrite = FilterRuleGroup.builder("rewrite")
+                .type(RuleGroupType.REWRITE)
+                .addRules(RuleParser.parseList("||plain.example.com^", "rewrite"))
                 .build();
+        assertEquals(0, rewrite.ruleCount());
+        assertFalse(rewrite.warnings().isEmpty());
 
-        FilterResult r = engine.evaluate(request("plain.example.com", RecordType.A, "*"));
-        FilterResult.Blocked blocked = assertInstanceOf(FilterResult.Blocked.class, r);
-        assertEquals(FilterActionType.BLOCK_NXDOMAIN, blocked.action().type());
-        assertEquals("rewrite", blocked.groupName());
+        UserAwareFilterEngine engine = UserAwareFilterEngine.builder()
+                .addGroup(rewrite)
+                .build();
+        assertFalse(engine.evaluate(request("plain.example.com", RecordType.A, "*")).isBlocked());
     }
 
     @Test
@@ -104,7 +106,8 @@ class UserAwareFilterEngineTest {
         UserAwareFilterEngine engine = UserAwareFilterEngine.builder()
                 .addGroup(group("rewrite", RuleGroupType.REWRITE, 0,
                         "10.1.2.3 internal.example.com",
-                        "2001:db8::9 v6.example.com",
+                        "2001:db8::9 v6.example.com"))
+                .addGroup(group("block", RuleGroupType.BLOCKLIST, 0,
                         "0.0.0.0 blocked.example.com"))
                 .build();
 
@@ -282,5 +285,43 @@ class UserAwareFilterEngineTest {
             assertFalse(failure);
         }
         assertEquals((long) threads * perThread * 2, engine.stats().evaluations());
+    }
+
+    @Test
+    void 重复域名规则编译时去重() {
+        FilterRuleGroup block = group("block", RuleGroupType.BLOCKLIST, 0,
+                "||dup.example.com^", "||dup.example.com^", "dup.example.com");
+        assertEquals(1, block.ruleCount());
+    }
+
+    @Test
+    void 灾难性回溯正则被拒绝且不影响查询() {
+        FilterRuleGroup block = group("block", RuleGroupType.BLOCKLIST, 0, "/(a+)+$/");
+        assertEquals(0, block.ruleCount());
+        UserAwareFilterEngine engine = UserAwareFilterEngine.builder().addGroup(block).build();
+        assertFalse(engine.evaluate(request("aaaaaaaaaaaaaaaa.example.com",
+                RecordType.A, "*")).isBlocked());
+    }
+
+    @Test
+    void 重写源域名严格一对一不匹配子域() {
+        UserAwareFilterEngine engine = UserAwareFilterEngine.builder()
+                .addGroup(group("rewrite", RuleGroupType.REWRITE, 0,
+                        "a.example.com 1.2.3.4"))
+                .build();
+        assertTrue(engine.evaluate(request("a.example.com", RecordType.A, "*")).isBlocked());
+        assertFalse(engine.evaluate(request("sub.a.example.com", RecordType.A, "*")).isBlocked());
+    }
+
+    @Test
+    void CNAME重写返回自定义CNAME动作() {
+        UserAwareFilterEngine engine = UserAwareFilterEngine.builder()
+                .addGroup(group("rewrite", RuleGroupType.REWRITE, 0,
+                        "alias.example.com origin.example.net"))
+                .build();
+        FilterResult.Blocked blocked = assertInstanceOf(FilterResult.Blocked.class,
+                engine.evaluate(request("alias.example.com", RecordType.A, "*")));
+        assertEquals(FilterActionType.CUSTOM_CNAME, blocked.action().type());
+        assertEquals("origin.example.net", blocked.action().value());
     }
 }

@@ -1,18 +1,22 @@
 package com.example.dns.filter.index;
 
 import com.example.dns.api.RecordType;
+import com.example.dns.filter.parse.RegexSafety;
 import com.example.dns.filter.rule.FilterRule;
 import com.example.dns.filter.rule.RuleKind;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
  * 组内编译索引：域名后缀树 + 正则表。
  * 域名匹配为主快路径，正则为兜底通道；全部结构构建后不可变，查询无锁。
+ * 编译时按 {@link FilterRule#dedupKey()} 去重，并用 {@link RegexSafety} 拒绝高风险正则。
  */
 public final class CompiledRules {
 
@@ -32,9 +36,16 @@ public final class CompiledRules {
     public static CompiledRules compile(Collection<FilterRule> rules) {
         DomainSuffixTree tree = new DomainSuffixTree();
         List<RegexEntry> regexes = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         int size = 0;
         for (FilterRule rule : rules) {
+            if (!seen.add(rule.dedupKey())) {
+                continue;
+            }
             if (rule.kind() == RuleKind.REGEX) {
+                if (!RegexSafety.isSafe(rule.pattern())) {
+                    continue;
+                }
                 try {
                     regexes.add(new RegexEntry(Pattern.compile(rule.pattern()), rule));
                     size++;

@@ -18,3 +18,13 @@ export function clearQueryLog() {
 export function clearStats() {
   return request('/api/maintenance/clear-stats', { method: 'POST' })
 }
+export function restartService() {
+  return request('/api/system/restart', { method: 'POST' })
+}
+
+export function shutdownService() {
+  return request('/api/system/shutdown', { method: 'POST' })
+}
+export function fetchSystemInfo() {
+  return request('/api/system/info')
+}

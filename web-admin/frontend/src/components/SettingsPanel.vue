@@ -1,138 +1,371 @@
 <template>
   <div class="panel settings-panel">
     <div class="settings-head">
-      <div class="panel-title">查询设置</div>
+      <div class="panel-title">设置</div>
       <el-select v-model="section" class="section-select">
         <el-option label="基本设置" value="basic" />
         <el-option label="DNS服务" value="service" />
+        <el-option label="管控规则" value="rules" />
         <el-option label="DNS协议" value="protocol" />
       </el-select>
     </div>
 
     <el-form v-if="section === 'basic'" label-width="150px" class="settings-form" @submit.prevent>
-      <el-form-item label="日志保存位置">
-        <div class="path-row">
-          <el-input v-model="basic.dataDir" placeholder="data（相对 Jar 目录）" />
-          <el-input v-model="basic.queryLogPath" placeholder="querylog（相对数据目录）" />
-        </div>
-        <div class="form-tip">数据目录 + 查询日志子目录；相对路径以 Jar 目录/数据目录为基准，也可填绝对路径</div>
-      </el-form-item>
-      <el-form-item label="日志保存时间">
-        <el-select v-model="basic.retentionChoice" class="time-select">
-          <el-option v-for="o in LOG_RETENTION_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
-          <el-option label="自定义" value="custom" />
-        </el-select>
-        <el-input-number
-          v-if="basic.retentionChoice === 'custom'"
-          v-model="basic.customRetentionHours"
-          :min="1" :max="8760" controls-position="right" class="time-input"
-        />
-        <span class="time-hint">{{ formatRetention(retentionHoursOf(basic)) }}</span>
-      </el-form-item>
-      <el-form-item label="统计保存时间">
-        <el-select v-model="basic.statsChoice" class="time-select">
-          <el-option v-for="o in STATS_RETENTION_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
-          <el-option label="自定义" value="custom" />
-        </el-select>
-        <el-input-number
-          v-if="basic.statsChoice === 'custom'"
-          v-model="basic.customStatsHours"
-          :min="1" :max="8760" controls-position="right" class="time-input"
-        />
-        <span class="time-hint">{{ formatRetention(statsHoursOf(basic)) }}</span>
-      </el-form-item>
-      <el-form-item>
-        <el-button type="primary" :loading="saving.basic" @click="saveBasic">保存配置</el-button>
-        <el-button @click="loadAll">重置</el-button>
-      </el-form-item>
-      <el-form-item label="数据清理">
-        <el-button class="danger-outline" :loading="clearing" @click="confirmClear('log')">
-          清除保存数据
-        </el-button>
-        <el-button class="danger-outline" :loading="clearing" @click="confirmClear('stats')">
-          清除统计数据
-        </el-button>
-      </el-form-item>
-      <div class="form-tip notes">
-        日志位置与保留时长在服务重启后完全生效；清除操作不可恢复。
-      </div>
+      <el-tabs v-model="basicTab" class="basic-tabs">
+        <el-tab-pane label="系统设置" name="system">
+          <section class="settings-section">
+            <div class="section-title">系统状态</div>
+            <div class="status-lines">
+              <div class="status-line">
+                <span class="status-label">当前系统</span>
+                <span class="status-value">{{ formatOs() }}</span>
+              </div>
+              <div class="status-line java-line">
+                <span class="status-label">Java 版本</span>
+                <div class="java-version">
+                  <div v-for="(line, index) in javaVersionLines" :key="index">{{ line }}</div>
+                </div>
+              </div>
+              <div class="status-line">
+                <span class="status-label">系统运行时间</span>
+                <span class="status-value">{{ formatUptime(sysInfo.uptimeMillis) }}</span>
+              </div>
+              <div class="status-line">
+                <span class="status-label">线程数</span>
+                <span class="status-value">{{ sysInfo.threadCount }} 个</span>
+              </div>
+              <div class="status-line">
+                <span class="status-label">系统负载</span>
+                <span class="status-value">
+                  Load1 {{ formatLoad(sysInfo.load1) }} · Load5 {{ formatLoad(sysInfo.load5) }} · Load15 {{ formatLoad(sysInfo.load15) }}
+                </span>
+              </div>
+            </div>
+            <div class="stat-grid">
+              <div class="stat-card">
+                <div class="stat-card-title">内存占用</div>
+                <table class="stat-table">
+                  <tbody>
+                    <tr><th>堆内存</th><td>{{ formatHeap() }}</td></tr>
+                    <tr><th>栈内存</th><td>{{ formatMb(sysInfo.stackUsedBytes) }}</td></tr>
+                    <tr><th>直接内存</th><td>{{ formatDirect() }}</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="stat-card">
+                <div class="stat-card-title">垃圾回收</div>
+                <table class="stat-table">
+                  <tbody>
+                    <tr>
+                      <th>GC 次数</th>
+                      <td>Young {{ sysInfo.youngGcCount }} / Old {{ sysInfo.oldGcCount }}</td>
+                    </tr>
+                    <tr>
+                      <th>GC 时间</th>
+                      <td>Young {{ formatGcTime(sysInfo.youngGcTimeMs) }} / Old {{ formatGcTime(sysInfo.oldGcTimeMs) }}</td>
+                    </tr>
+                    <tr>
+                      <th>停顿时间</th>
+                      <td>{{ formatPause(sysInfo.recentGcPauseMs) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div class="form-tip status-tip">
+              状态数据每 3 秒自动刷新；栈内存按线程数 × 单线程栈大小估算；Windows 平台无法获取系统负载时显示 N/A。
+            </div>
+          </section>
+
+          <div class="section-divider"></div>
+
+          <section class="settings-section">
+            <div class="section-title">数据存储</div>
+            <el-form-item label="数据目录">
+              <el-input v-model="basic.dataDir" placeholder="data（相对 Jar 目录）" class="system-input" />
+              <div class="form-tip">数据库、规则缓存等运行数据根目录；相对路径以 Jar 目录为基准，也可填绝对路径</div>
+            </el-form-item>
+            <el-form-item>
+              <el-button type="primary" :loading="saving.system" @click="saveSystem">保存系统设置</el-button>
+              <el-button @click="loadAll">重置</el-button>
+            </el-form-item>
+          </section>
+
+          <div class="section-divider"></div>
+
+          <section class="settings-section">
+            <div class="section-title">系统操作</div>
+            <el-form-item label="服务控制">
+              <el-button type="warning" :loading="restarting" @click="confirmRestart">重启服务</el-button>
+              <el-button type="danger" :loading="shuttingDown" @click="confirmShutdown">关闭服务</el-button>
+            </el-form-item>
+            <div class="form-tip notes">
+              重启会短暂中断 DNS 与 Web 管理，恢复后需重新登录；关闭服务后进程退出，需要手动重新启动。
+            </div>
+          </section>
+        </el-tab-pane>
+
+        <el-tab-pane label="日志设置" name="log">
+          <el-form-item label="查询日志子目录">
+            <el-input v-model="basic.queryLogPath" placeholder="querylog（相对数据目录）" class="system-input" />
+            <div class="form-tip">相对路径以数据目录为基准，也可填绝对路径</div>
+          </el-form-item>
+          <el-form-item label="日志保存时间">
+            <el-select v-model="basic.retentionChoice" class="time-select">
+              <el-option v-for="o in LOG_RETENTION_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+              <el-option label="自定义" value="custom" />
+            </el-select>
+            <el-input-number
+              v-if="basic.retentionChoice === 'custom'"
+              v-model="basic.customRetentionHours"
+              :min="1" :max="8760" controls-position="right" class="time-input"
+            />
+            <span class="time-hint">{{ formatRetention(retentionHoursOf(basic)) }}</span>
+          </el-form-item>
+          <el-form-item label="统计保存时间">
+            <el-select v-model="basic.statsChoice" class="time-select">
+              <el-option v-for="o in STATS_RETENTION_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+              <el-option label="自定义" value="custom" />
+            </el-select>
+            <el-input-number
+              v-if="basic.statsChoice === 'custom'"
+              v-model="basic.customStatsHours"
+              :min="1" :max="8760" controls-position="right" class="time-input"
+            />
+            <span class="time-hint">{{ formatRetention(statsHoursOf(basic)) }}</span>
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" :loading="saving.log" @click="saveLog">保存日志设置</el-button>
+            <el-button @click="loadAll">重置</el-button>
+          </el-form-item>
+          <el-form-item label="数据清理">
+            <el-button class="danger-outline" :loading="clearing" @click="confirmClear('log')">
+              清除保存数据
+            </el-button>
+            <el-button class="danger-outline" :loading="clearing" @click="confirmClear('stats')">
+              清除统计数据
+            </el-button>
+          </el-form-item>
+          <div class="form-tip notes">
+            日志位置与保留时长在服务重启后完全生效；清除操作不可恢复。
+          </div>
+        </el-tab-pane>
+      </el-tabs>
     </el-form>
 
     <el-form v-else-if="section === 'service'" label-width="150px" class="settings-form" @submit.prevent>
-      <el-form-item label="上游 DNS 服务器">
-        <div class="upstream-block">
-          <div class="upstream-toolbar">
-            <span class="form-tip">支持 UDP / TCP / DOT / DOH；保存后立即生效，无需重启</span>
-            <el-button type="primary" plain size="small" @click="addUpstream">+ 添加</el-button>
+      <section class="settings-section">
+        <div class="section-title">上游设置</div>
+        <el-form-item label="上游 DNS 服务器">
+          <div class="upstream-block">
+            <div class="upstream-toolbar">
+              <span class="form-tip">支持 UDP / TCP / DOT / DOH；保存后立即生效，无需重启</span>
+              <el-button type="primary" plain size="small" @click="addUpstream">+ 添加</el-button>
+            </div>
+            <el-table :data="service.upstreams" size="small" border class="upstream-edit-table">
+              <el-table-column label="地址" min-width="200">
+                <template #default="{ row }">
+                  <el-input v-model="row.address" placeholder="223.5.5.5 或 host:port" />
+                </template>
+              </el-table-column>
+              <el-table-column label="协议" width="130">
+                <template #default="{ row }">
+                  <el-select v-model="row.protocol">
+                    <el-option v-for="p in UPSTREAM_PROTOCOLS" :key="p" :label="p" :value="p" />
+                  </el-select>
+                </template>
+              </el-table-column>
+              <el-table-column label="权重" width="160">
+                <template #default="{ row }">
+                  <el-input-number v-model="row.weight" :min="1" :max="100"
+                                   controls-position="right" size="small" class="weight-input" />
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="80" align="center">
+                <template #default="{ $index }">
+                  <el-button link type="danger" @click="removeUpstream($index)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
           </div>
-          <el-table :data="service.upstreams" size="small" border class="upstream-edit-table">
-            <el-table-column label="地址" min-width="200">
-              <template #default="{ row }">
-                <el-input v-model="row.address" placeholder="223.5.5.5 或 host:port" />
-              </template>
-            </el-table-column>
-            <el-table-column label="协议" width="130">
-              <template #default="{ row }">
-                <el-select v-model="row.protocol">
-                  <el-option v-for="p in UPSTREAM_PROTOCOLS" :key="p" :label="p" :value="p" />
-                </el-select>
-              </template>
-            </el-table-column>
-            <el-table-column label="权重" width="120">
-              <template #default="{ row }">
-                <el-input-number v-model="row.weight" :min="1" :max="100" controls-position="right" size="small" />
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="80" align="center">
-              <template #default="{ $index }">
-                <el-button link type="danger" @click="removeUpstream($index)">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </div>
-      </el-form-item>
+        </el-form-item>
 
-      <el-form-item label="上游查询方式">
-        <el-select v-model="service.strategy" class="time-select">
-          <el-option label="负载均衡" value="ROUND_ROBIN" />
-          <el-option label="并行请求" value="PARALLEL" />
-        </el-select>
-      </el-form-item>
+        <el-form-item label="上游查询方式">
+          <el-select v-model="service.strategy" class="time-select">
+            <el-option label="负载均衡" value="ROUND_ROBIN" />
+            <el-option label="并行请求" value="PARALLEL" />
+          </el-select>
+        </el-form-item>
+      </section>
 
-      <el-form-item label="开启缓存">
-        <el-switch v-model="service.cache.enabled" />
-      </el-form-item>
-      <el-form-item label="最大缓存时间">
-        <el-input-number v-model="service.cache.maxTtlSeconds" :min="0" :max="604800"
-                         controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-        <span class="time-hint">秒（0 = 不限制，超过则截断）</span>
-      </el-form-item>
-      <el-form-item label="最小缓存时间">
-        <el-input-number v-model="service.cache.minTtlSeconds" :min="0" :max="604800"
-                         controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-        <span class="time-hint">秒（0 = 不限制，低于则提升）</span>
-      </el-form-item>
-      <el-form-item label="缓存条目">
-        <el-input-number v-model="service.cache.maxEntries" :min="1" :max="10000000"
-                         controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-      </el-form-item>
-      <el-form-item label="默认 TTL">
-        <el-input-number v-model="service.cache.defaultTtlSeconds" :min="1" :max="604800"
-                         controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-        <span class="time-hint">秒（上游未返回 TTL 时使用）</span>
-      </el-form-item>
-      <el-form-item label="否定缓存 TTL">
-        <el-input-number v-model="service.cache.negativeTtlSeconds" :min="0" :max="604800"
-                         controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-        <span class="time-hint">秒（NXDOMAIN 负缓存）</span>
-      </el-form-item>
-      <el-form-item>
-        <el-button type="primary" :loading="saving.service" @click="saveService">保存配置</el-button>
-        <el-button @click="loadAll">重置</el-button>
-      </el-form-item>
+      <div class="section-divider"></div>
+
+      <section class="settings-section">
+        <div class="section-title">缓存设置</div>
+        <el-form-item label="开启缓存">
+          <el-switch v-model="service.cache.enabled" />
+        </el-form-item>
+        <el-form-item label="最大缓存时间">
+          <el-input-number v-model="service.cache.maxTtlSeconds" :min="0" :max="604800"
+                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
+          <span class="time-hint">秒（0 = 不限制，超过则截断）</span>
+        </el-form-item>
+        <el-form-item label="最小缓存时间">
+          <el-input-number v-model="service.cache.minTtlSeconds" :min="0" :max="604800"
+                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
+          <span class="time-hint">秒（0 = 不限制，低于则提升）</span>
+        </el-form-item>
+        <el-form-item label="缓存条目">
+          <el-input-number v-model="service.cache.maxEntries" :min="1" :max="10000000"
+                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
+        </el-form-item>
+        <el-form-item label="默认 TTL">
+          <el-input-number v-model="service.cache.defaultTtlSeconds" :min="1" :max="604800"
+                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
+          <span class="time-hint">秒（上游未返回 TTL 时使用）</span>
+        </el-form-item>
+        <el-form-item label="否定缓存 TTL">
+          <el-input-number v-model="service.cache.negativeTtlSeconds" :min="0" :max="604800"
+                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
+          <span class="time-hint">秒（NXDOMAIN 负缓存）</span>
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" :loading="saving.service" @click="saveService">保存配置</el-button>
+          <el-button @click="loadAll">重置</el-button>
+        </el-form-item>
+      </section>
     </el-form>
 
-    <el-form v-else label-width="150px" class="settings-form" @submit.prevent>
+    <el-form v-else-if="section === 'rules'" label-width="0" class="settings-form rules-form" @submit.prevent>
+      <el-tabs v-model="rules.active" class="rule-tabs" @tab-change="onRuleTabChange">
+        <el-tab-pane v-for="def in RULE_LIST_DEFS" :key="def.key"
+                     :label="def.label" :name="def.key">
+          <template v-if="def.kind === 'sources'">
+            <div class="rule-head">
+              <div class="rule-control">
+                <span class="rule-label">自动更新时长</span>
+                <el-select v-model="rules[def.key].interval" class="time-select">
+                  <el-option v-for="o in RULE_UPDATE_OPTIONS" :key="o.value"
+                             :label="o.label" :value="o.value" />
+                </el-select>
+              </div>
+              <div class="rule-head-actions">
+                <el-button type="primary" plain size="small"
+                           @click="addSourceRow(def.key)">+ 添加列表</el-button>
+              </div>
+            </div>
+
+            <el-table :data="pageRows(def.key)" size="small" border
+                      class="rule-table" empty-text="暂无上游列表">
+              <el-table-column label="名称" min-width="200">
+                <template #default="{ row }">
+                  <div class="rule-row-inline">
+                    <el-input v-model="row.name" placeholder="列表名称" />
+                    <el-button link type="danger" @click="removeRow(def.key, row)">删除</el-button>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="URL" min-width="320">
+                <template #default="{ row }">
+                  <el-input v-model="row.url" placeholder="https://example.com/hosts.txt" />
+                </template>
+              </el-table-column>
+              <el-table-column label="规则" width="100" align="center">
+                <template #default="{ row }">{{ row.ruleCount ?? 0 }}</template>
+              </el-table-column>
+              <el-table-column label="上次更新" width="200">
+                <template #default="{ row }">
+                  <span :title="row.lastError || ''">{{ lastUpdateText(row) }}</span>
+                </template>
+              </el-table-column>
+            </el-table>
+
+            <el-pagination v-model:current-page="rules[def.key].page" :page-size="10"
+                           :total="rules[def.key].rows.length"
+                           layout="total, prev, pager, next" small
+                           class="rule-pagination" />
+
+            <div class="rule-footer">
+              <div class="rule-actions">
+                <el-button type="primary" :loading="rules[def.key].saving"
+                           @click="saveRuleList(def.key)">保存</el-button>
+                <el-button :loading="rules[def.key].updating"
+                           @click="updateRuleList(def.key)">更新列表</el-button>
+              </div>
+              <span class="rule-status">{{ ruleStatus(def.key) }}</span>
+            </div>
+          </template>
+
+          <template v-else-if="def.kind === 'rewrite'">
+            <div class="rule-head">
+              <span class="rule-label">一对一映射：选择类型后填写源域名与解析结果，禁止通配符源域名</span>
+              <div class="rule-head-actions">
+                <el-button type="primary" plain size="small"
+                           @click="addRewriteRow()">+ 添加规则</el-button>
+              </div>
+            </div>
+
+            <el-table :data="pageRows('rewrite')" size="small" border
+                      class="rule-table" empty-text="暂无重写规则">
+              <el-table-column label="类型" width="170">
+                <template #default="{ row }">
+                  <div class="rule-row-inline">
+                    <el-select v-model="row.type" class="rewrite-type-select">
+                      <el-option label="A（IPv4）" value="A" />
+                      <el-option label="AAAA（IPv6）" value="AAAA" />
+                      <el-option label="CNAME" value="CNAME" />
+                    </el-select>
+                    <el-button link type="danger" @click="removeRow('rewrite', row)">删除</el-button>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="域名" min-width="240">
+                <template #default="{ row }">
+                  <el-input v-model="row.domain" placeholder="source.example.com" />
+                </template>
+              </el-table-column>
+              <el-table-column label="解析结果" min-width="280">
+                <template #default="{ row }">
+                  <el-input v-model="row.result"
+                            placeholder="1.2.3.4 / 2001:db8::1 / origin.example.net" />
+                </template>
+              </el-table-column>
+            </el-table>
+
+            <el-pagination v-model:current-page="rules.rewrite.page" :page-size="10"
+                           :total="rules.rewrite.rows.length"
+                           layout="total, prev, pager, next" small
+                           class="rule-pagination" />
+
+            <div class="rule-footer">
+              <div class="rule-actions">
+                <el-button type="primary" :loading="rules.rewrite.saving"
+                           @click="saveRuleList('rewrite')">保存</el-button>
+              </div>
+              <span class="rule-status">{{ ruleStatus('rewrite') }}</span>
+            </div>
+          </template>
+
+          <template v-else>
+            <el-input v-model="rules[def.key].content" type="textarea" :rows="12"
+                      class="rule-textarea" :placeholder="def.placeholder" />
+            <div class="rule-footer">
+              <div class="rule-actions">
+                <el-button type="primary" :loading="rules[def.key].saving"
+                           @click="saveRuleList(def.key)">保存</el-button>
+              </div>
+              <span class="rule-status">{{ ruleStatus(def.key) }}</span>
+            </div>
+          </template>
+        </el-tab-pane>
+      </el-tabs>
+      <div class="form-tip rules-note">
+        保存后立即生效，无需重启。黑/白名单以上游列表为单位管理，每 10 条分页；
+        重写列表按类型、域名、解析结果维护；自定义列表支持黑名单、白名单（@@）与重写混合语法。
+      </div>
+    </el-form>
+
+    <el-form v-else-if="section === 'protocol'" label-width="150px" class="settings-form" @submit.prevent>
       <el-form-item label="UDP-DNS">
         <el-switch v-model="protocol.udpEnabled" />
         <span class="protocol-port">端口</span>
@@ -199,16 +432,41 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   clearQueryLog as apiClearQueryLog,
   clearStats as apiClearStats,
   fetchConfig,
-  saveConfig
+  fetchSystemInfo,
+  restartService,
+  saveConfig,
+  shutdownService
 } from '../api/settings.js'
+import {
+  fetchRuleList,
+  refreshRuleSources,
+  saveRuleContent,
+  saveRuleSources
+} from '../api/rules.js'
 
 const UPSTREAM_PROTOCOLS = ['UDP', 'TCP', 'DOT', 'DOH']
+const RULE_LIST_DEFS = [
+  { key: 'blocklist', label: '黑名单列表', kind: 'sources' },
+  { key: 'allowlist', label: '白名单列表', kind: 'sources' },
+  { key: 'rewrite', label: '重写列表', kind: 'rewrite' },
+  { key: 'custom', label: '自定义列表', kind: 'custom',
+    placeholder: '混合规则：||ads.example.com^\n@@||safe.example.com^\nsource.example.com 1.2.3.4' }
+]
+const RULE_UPDATE_OPTIONS = [
+  { label: '关闭', value: 0 },
+  { label: '1 小时', value: 3600 },
+  { label: '6 小时', value: 21600 },
+  { label: '12 小时', value: 43200 },
+  { label: '1 天', value: 86400 },
+  { label: '3 天', value: 259200 },
+  { label: '7 天', value: 604800 }
+]
 const LOG_RETENTION_OPTIONS = [
   { label: '1 天', value: 24 },
   { label: '7 天', value: 168 },
@@ -222,8 +480,11 @@ const STATS_RETENTION_OPTIONS = [
 ]
 
 const section = ref('basic')
-const saving = reactive({ basic: false, service: false, protocol: false })
+const basicTab = ref('system')
+const saving = reactive({ system: false, log: false, service: false, protocol: false })
 const clearing = ref(false)
+const restarting = ref(false)
+const shuttingDown = ref(false)
 
 const basic = reactive({
   dataDir: 'data',
@@ -233,6 +494,125 @@ const basic = reactive({
   statsChoice: 24,
   customStatsHours: 24
 })
+
+const sysInfo = reactive({
+  uptimeMillis: 0,
+  threadCount: 0,
+  load1: -1,
+  load5: -1,
+  load15: -1,
+  heapUsedBytes: 0,
+  heapMaxBytes: -1,
+  stackUsedBytes: 0,
+  directUsedBytes: 0,
+  directMaxBytes: -1,
+  youngGcCount: 0,
+  oldGcCount: 0,
+  youngGcTimeMs: 0,
+  oldGcTimeMs: 0,
+  recentGcPauseMs: 0,
+  totalGcTimeMs: 0,
+  osName: '',
+  osVersion: '',
+  osArch: '',
+  javaVersion: ''
+})
+
+const javaVersionLines = computed(() => {
+  const text = String(sysInfo.javaVersion || '').trim()
+  return text ? text.split('\n') : ['N/A']
+})
+
+let systemInfoTimer = null
+
+const SYSTEM_INFO_INTERVAL = 3000
+
+function formatOs() {
+  const name = String(sysInfo.osName || '').trim()
+  const version = String(sysInfo.osVersion || '').trim()
+  const arch = String(sysInfo.osArch || '').trim()
+  if (!name && !version && !arch) return 'N/A'
+  let text = name || '未知系统'
+  if (version && !/\d$/.test(name)) {
+    text += ' ' + version
+  }
+  if (arch) {
+    text += ' (' + arch + ')'
+  }
+  return text
+}
+
+function formatUptime(ms) {
+  const totalSeconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+  const days = Math.floor(totalSeconds / 86400)
+  const hours = Math.floor((totalSeconds % 86400) / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  if (days >= 1) return days + ' 天 ' + hours + ' 小时'
+  if (hours >= 1) return hours + ' 小时 ' + minutes + ' 分钟'
+  return minutes + ' 分钟'
+}
+
+function formatLoad(value) {
+  const v = Number(value)
+  if (!Number.isFinite(v) || v < 0) return 'N/A'
+  return v.toFixed(2)
+}
+
+function formatMb(bytes) {
+  const v = Number(bytes)
+  if (!Number.isFinite(v) || v < 0) return 'N/A'
+  return (v / (1024 * 1024)).toFixed(1) + ' MB'
+}
+
+function formatWithLimit(usedBytes, maxBytes) {
+  const used = formatMb(usedBytes)
+  const max = Number(maxBytes)
+  return max > 0 ? used + ' / ' + formatMb(max) : used
+}
+
+function formatHeap() {
+  return formatWithLimit(sysInfo.heapUsedBytes, sysInfo.heapMaxBytes)
+}
+
+function formatDirect() {
+  return formatWithLimit(sysInfo.directUsedBytes, sysInfo.directMaxBytes)
+}
+
+function formatGcTime(ms) {
+  const v = Number(ms)
+  if (!Number.isFinite(v) || v < 0) return 'N/A'
+  return v < 1000 ? v + ' ms' : (v / 1000).toFixed(2) + ' s'
+}
+
+function formatPause(ms) {
+  const v = Math.max(0, Number(ms) || 0)
+  return '最近 3 秒 ' + v + ' ms'
+}
+
+async function loadSystemInfo() {
+  try {
+    const info = await fetchSystemInfo()
+    if (info) Object.assign(sysInfo, info)
+  } catch (e) {
+    console.warn('[DNS控制台] 加载系统状态失败:', e)
+  }
+}
+
+function startSystemInfoPolling() {
+  if (systemInfoTimer) return
+  systemInfoTimer = setInterval(() => {
+    if (section.value === 'basic' && basicTab.value === 'system' && !document.hidden) {
+      loadSystemInfo()
+    }
+  }, SYSTEM_INFO_INTERVAL)
+}
+
+function stopSystemInfoPolling() {
+  if (systemInfoTimer) {
+    clearInterval(systemInfoTimer)
+    systemInfoTimer = null
+  }
+}
 
 const service = reactive({
   upstreams: [],
@@ -261,6 +641,25 @@ const protocol = reactive({
   doqPort: 853,
   certFile: 'TLS/fullchain.pem',
   keyFile: 'TLS/privkey.pem'
+})
+
+const ruleTemplate = () => ({
+  content: '',
+  rows: [],
+  interval: 0,
+  count: 0,
+  page: 1,
+  loaded: false,
+  saving: false,
+  updating: false
+})
+
+const rules = reactive({
+  active: 'blocklist',
+  blocklist: ruleTemplate(),
+  allowlist: ruleTemplate(),
+  rewrite: ruleTemplate(),
+  custom: ruleTemplate()
 })
 
 function retentionHoursOf(form) {
@@ -352,25 +751,100 @@ async function loadAll() {
   }
 }
 
-async function saveBasic() {
-  const hours = retentionHoursOf(basic)
-  const statsHours = statsHoursOf(basic)
-  saving.basic = true
+async function saveSystem() {
+  saving.system = true
   try {
     await saveConfig({
-      storage: { dataDir: basic.dataDir.trim() || 'data' },
+      storage: { dataDir: basic.dataDir.trim() || 'data' }
+    })
+    ElMessage.success('系统设置已保存到配置文件')
+  } catch (e) {
+    console.error('[DNS控制台] 保存系统设置失败:', e)
+    ElMessage.error('保存失败：' + e.message)
+  } finally {
+    saving.system = false
+  }
+}
+
+async function saveLog() {
+  const hours = retentionHoursOf(basic)
+  const statsHours = statsHoursOf(basic)
+  saving.log = true
+  try {
+    await saveConfig({
       logging: {
         queryLogPath: basic.queryLogPath.trim() || 'querylog',
         retentionHours: hours,
         statsRetentionHours: statsHours
       }
     })
-    ElMessage.success('基本设置已保存到配置文件' + (hours < 24 || statsHours < 24 ? '（不足 1 天按 1 天执行）' : ''))
+    ElMessage.success('日志设置已保存到配置文件' + (hours < 24 || statsHours < 24 ? '（不足 1 天按 1 天执行）' : ''))
   } catch (e) {
-    console.error('[DNS控制台] 保存基本设置失败:', e)
+    console.error('[DNS控制台] 保存日志设置失败:', e)
     ElMessage.error('保存失败：' + e.message)
   } finally {
-    saving.basic = false
+    saving.log = false
+  }
+}
+
+async function confirmRestart() {
+  try {
+    await ElMessageBox.confirm(
+      '重启会短暂中断 DNS 查询与 Web 管理，服务恢复后当前登录会话失效，需要重新登录。确定重启？',
+      '重启服务',
+      { type: 'warning', confirmButtonText: '确定重启', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  restarting.value = true
+  try {
+    const result = await restartService()
+    ElMessage.success(result?.message || '重启指令已发送')
+    waitForRestart()
+  } catch (e) {
+    console.error('[DNS控制台] 重启服务失败:', e)
+    ElMessage.error('重启失败：' + e.message)
+    restarting.value = false
+  }
+}
+
+async function waitForRestart() {
+  for (let i = 0; i < 30; i++) {
+    await new Promise(resolve => setTimeout(resolve, 700))
+    try {
+      const res = await fetch('/index.html', { cache: 'no-store' })
+      if (res.ok) {
+        window.location.reload()
+        return
+      }
+    } catch {
+      // 服务尚未恢复，继续等待
+    }
+  }
+  restarting.value = false
+  ElMessage.error('服务恢复超时，请手动刷新页面')
+}
+
+async function confirmShutdown() {
+  try {
+    await ElMessageBox.confirm(
+      '关闭服务将停止 DNS 解析与 Web 管理并退出进程，需要手动重新启动。确定关闭？',
+      '关闭服务',
+      { type: 'error', confirmButtonText: '确定关闭', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  shuttingDown.value = true
+  try {
+    const result = await shutdownService()
+    ElMessage.success(result?.message || '关闭指令已发送')
+    shuttingDown.value = false
+  } catch (e) {
+    console.error('[DNS控制台] 关闭服务失败:', e)
+    ElMessage.error('关闭失败：' + e.message)
+    shuttingDown.value = false
   }
 }
 
@@ -492,7 +966,275 @@ async function confirmClear(kind) {
   }
 }
 
-onMounted(loadAll)
+const RULE_PAGE_SIZE = 10
+
+function ruleKind(group) {
+  return RULE_LIST_DEFS.find(def => def.key === group)?.kind || 'custom'
+}
+
+function ruleCountKey(group) {
+  if (group === 'blocklist') return 'blockRuleCount'
+  if (group === 'allowlist') return 'allowRuleCount'
+  if (group === 'rewrite') return 'rewriteRuleCount'
+  return 'customRuleCount'
+}
+
+function sourceRows(sources) {
+  return (sources || []).map(source => ({
+    name: source.name || '',
+    url: source.url || '',
+    ruleCount: Number(source.ruleCount || 0),
+    status: source.status || '',
+    lastError: source.lastError || '',
+    lastSuccessEpochMs: Number(source.lastSuccessEpochMs || 0)
+  }))
+}
+
+function ipv4Like(value) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(String(value || '').trim())
+}
+
+function rewriteTypeOf(result) {
+  const value = String(result || '').trim()
+  if (ipv4Like(value)) return 'A'
+  if (value.includes(':')) return 'AAAA'
+  return 'CNAME'
+}
+
+function rewriteRowsFromContent(content) {
+  return String(content || '')
+    .split(/\R/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !line.startsWith('#') && !line.startsWith('!'))
+    .map(line => {
+      const parts = line.split(/\s+/)
+      if (parts.length < 2) return null
+      const result = parts.slice(1).join(' ')
+      return { type: rewriteTypeOf(result), domain: parts[0], result }
+    })
+    .filter(Boolean)
+}
+
+function rewriteContentFromRows(rows) {
+  return rows
+    .map(row => `${String(row.domain || '').trim()} ${String(row.result || '').trim()}`)
+    .filter(line => line !== ' ')
+    .join('\n')
+}
+
+function applyRuleData(group, data) {
+  const list = rules[group]
+  if (!list || !data) return
+  list.content = data.content || ''
+  list.count = Number(data[ruleCountKey(group)] ?? 0)
+  if (ruleKind(group) === 'sources') {
+    list.rows = sourceRows(data.sources)
+    const enabled = (data.sources || []).find(source => source.enabled)
+    list.interval = enabled ? Number(enabled.intervalSeconds || 0) : 0
+  } else if (ruleKind(group) === 'rewrite') {
+    list.rows = rewriteRowsFromContent(data.content)
+  } else {
+    list.rows = []
+  }
+  list.loaded = true
+  clampRulePage(group)
+}
+
+async function loadRuleList(group, force = false) {
+  const list = rules[group]
+  if (!list) return
+  if (list.loaded && !force) return
+  try {
+    const data = await fetchRuleList(group)
+    applyRuleData(group, data)
+  } catch (e) {
+    console.error('[DNS控制台] 加载规则列表失败:', group, e)
+    ElMessage.error('规则列表加载失败：' + e.message)
+  }
+}
+
+function onRuleTabChange(name) {
+  loadRuleList(name)
+}
+
+function clampRulePage(group) {
+  const list = rules[group]
+  if (!list) return
+  const maxPage = Math.max(1, Math.ceil(list.rows.length / RULE_PAGE_SIZE))
+  list.page = Math.min(Math.max(1, Number(list.page) || 1), maxPage)
+}
+
+function pageRows(group) {
+  const list = rules[group]
+  if (!list) return []
+  clampRulePage(group)
+  const start = (list.page - 1) * RULE_PAGE_SIZE
+  return list.rows.slice(start, start + RULE_PAGE_SIZE)
+}
+
+function addSourceRow(group) {
+  const list = rules[group]
+  if (!list) return
+  list.rows.push({ name: '', url: '', ruleCount: 0, status: 'pending', lastError: '', lastSuccessEpochMs: 0 })
+  list.page = Math.max(1, Math.ceil(list.rows.length / RULE_PAGE_SIZE))
+}
+
+function addRewriteRow() {
+  rules.rewrite.rows.push({ type: 'A', domain: '', result: '' })
+  rules.rewrite.page = Math.max(1, Math.ceil(rules.rewrite.rows.length / RULE_PAGE_SIZE))
+}
+
+function removeRow(group, row) {
+  const list = rules[group]
+  if (!list) return
+  const index = list.rows.indexOf(row)
+  if (index >= 0) list.rows.splice(index, 1)
+  clampRulePage(group)
+}
+
+function lastUpdateText(row) {
+  if (row.status === 'downloading') return '更新中…'
+  if (row.status === 'error') return '更新失败'
+  const at = Number(row.lastSuccessEpochMs || 0)
+  if (at > 0) return new Date(at).toLocaleString()
+  if (row.status === 'paused') return '自动更新已关闭'
+  return '尚未更新'
+}
+
+function ruleStatus(group) {
+  const list = rules[group]
+  if (!list) return ''
+  if (!list.loaded) return '未加载'
+  const kind = ruleKind(group)
+  if (kind === 'sources') {
+    if (list.rows.length === 0) return '暂无上游列表'
+    const remoteCount = list.rows.reduce((sum, row) => sum + Number(row.ruleCount || 0), 0)
+    const downloading = list.rows.some(row => row.status === 'downloading')
+    const failed = list.rows.find(row => row.status === 'error')
+    const lastSuccess = list.rows.reduce((max, row) =>
+      Math.max(max, Number(row.lastSuccessEpochMs || 0)), 0)
+    const state = downloading
+      ? '正在更新…'
+      : failed
+        ? '部分列表更新失败'
+        : lastSuccess > 0
+          ? '最近更新 ' + new Date(lastSuccess).toLocaleString()
+          : '等待首次更新'
+    return list.rows.length + ' 个列表 · 上游 ' + remoteCount + ' 条 · ' + state
+  }
+  if (kind === 'rewrite') {
+    return list.rows.length + ' 条重写规则'
+  }
+  return '本地 ' + list.count + ' 条'
+}
+
+function validateRewriteRows(rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    const domain = String(row.domain || '').trim()
+    const result = String(row.result || '').trim()
+    if (!domain || !result) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：域名和解析结果不能为空')
+      return false
+    }
+    if (domain.includes('*')) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：重写源域名不能使用通配符')
+      return false
+    }
+    if (row.type === 'A' && !ipv4Like(result)) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：A 记录目标必须是 IPv4 地址')
+      return false
+    }
+    if (row.type === 'AAAA' && !result.includes(':')) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：AAAA 记录目标必须是 IPv6 地址')
+      return false
+    }
+    if (row.type === 'CNAME') {
+      if (result.includes('*') || result.split('.').filter(Boolean).length < 3) {
+        ElMessage.error('第 ' + (i + 1) + ' 行：CNAME 目标必须是有效子域名')
+        return false
+      }
+    }
+  }
+  return true
+}
+
+async function saveRuleList(group) {
+  const list = rules[group]
+  if (!list) return
+  const kind = ruleKind(group)
+  list.saving = true
+  try {
+    if (kind === 'sources') {
+      const sources = list.rows
+        .map(row => ({ name: String(row.name || '').trim(), url: String(row.url || '').trim() }))
+        .filter(row => row.url.length > 0)
+      const interval = Number(list.interval || 0)
+      await saveRuleSources(group, sources, interval || 3600, interval > 0)
+      await loadRuleList(group, true)
+      setTimeout(() => loadRuleList(group, true), 1500)
+      ElMessage.success(sources.length === 0
+        ? '上游列表已清空'
+        : '上游列表已保存并立即生效')
+      return
+    }
+    if (kind === 'rewrite') {
+      if (!validateRewriteRows(list.rows)) return
+      await saveRuleContent('rewrite', rewriteContentFromRows(list.rows))
+      await loadRuleList('rewrite', true)
+      ElMessage.success('重写列表已保存并立即生效')
+      return
+    }
+    await saveRuleContent('custom', list.content)
+    await loadRuleList('custom', true)
+    ElMessage.success('自定义列表已保存并立即生效')
+  } catch (e) {
+    console.error('[DNS控制台] 保存规则列表失败:', group, e)
+    ElMessage.error('保存失败：' + e.message)
+  } finally {
+    list.saving = false
+  }
+}
+
+async function updateRuleList(group) {
+  const list = rules[group]
+  if (!list) return
+  list.updating = true
+  try {
+    const result = await refreshRuleSources(group)
+    ElMessage.success(result?.message || '已触发上游更新')
+    setTimeout(() => loadRuleList(group, true), 1500)
+  } catch (e) {
+    console.error('[DNS控制台] 更新上游列表失败:', group, e)
+    ElMessage.error('更新失败：' + e.message)
+  } finally {
+    list.updating = false
+  }
+}
+
+watch(section, value => {
+  if (value === 'rules') {
+    loadRuleList(rules.active)
+  }
+})
+
+watch(() => rules.active, name => {
+  loadRuleList(name)
+})
+
+watch([section, basicTab], ([sec, tab]) => {
+  if (sec === 'basic' && tab === 'system') {
+    loadSystemInfo()
+  }
+})
+
+onMounted(() => {
+  loadAll()
+  loadSystemInfo()
+  startSystemInfoPolling()
+})
+
+onBeforeUnmount(stopSystemInfoPolling)
 </script>
 
 <style scoped>
@@ -512,6 +1254,124 @@ onMounted(loadAll)
 }
 .settings-form {
   max-width: 920px;
+}
+.basic-tabs :deep(.el-tabs__header) {
+  margin-bottom: 16px;
+}
+.settings-section {
+  padding: 2px 0 4px;
+}
+.section-title {
+  display: flex;
+  align-items: center;
+  margin-bottom: 18px;
+  font-size: 18px;
+  font-weight: 600;
+  color: #0f172a;
+  letter-spacing: 0.5px;
+}
+.section-title::before {
+  content: '';
+  width: 4px;
+  height: 18px;
+  margin-right: 10px;
+  border-radius: 2px;
+  background: #2563eb;
+}
+.section-divider {
+  height: 1px;
+  margin: 26px 0 28px;
+  background: #e2e8f0;
+}
+.status-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.status-line {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+}
+.status-label {
+  width: 110px;
+  flex: 0 0 110px;
+  color: #64748b;
+  font-size: 13px;
+}
+.status-value {
+  color: #0f172a;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.java-line {
+  align-items: flex-start;
+}
+.java-version {
+  color: #64748b;
+  font-family: Consolas, 'Courier New', 'Cascadia Mono', monospace;
+  font-size: 12px;
+  line-height: 1.75;
+  letter-spacing: 0.2px;
+  word-break: break-word;
+}
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.stat-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+}
+.stat-card-title {
+  padding: 10px 14px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  color: #334155;
+  font-size: 14px;
+  font-weight: 600;
+}
+.stat-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.stat-table th,
+.stat-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid #eef2f7;
+  font-size: 13px;
+  text-align: left;
+}
+.stat-table tr:last-child th,
+.stat-table tr:last-child td {
+  border-bottom: none;
+}
+.stat-table th {
+  width: 40%;
+  color: #64748b;
+  font-weight: 500;
+  background: #fff;
+}
+.stat-table td {
+  color: #0f172a;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.status-tip {
+  margin-top: 14px;
+}
+@media (max-width: 900px) {
+  .stat-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.system-input {
+  width: 420px;
 }
 .path-row {
   display: flex;
@@ -548,6 +1408,85 @@ onMounted(loadAll)
 }
 .upstream-edit-table {
   width: 100%;
+  min-width: 680px;
+}
+.weight-input {
+  width: 130px;
+}
+.rules-form {
+  max-width: 980px;
+}
+.rule-head-actions {
+  margin-left: auto;
+}
+.rule-table {
+  width: 100%;
+}
+.rule-row-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rule-row-inline .el-input {
+  flex: 1;
+}
+.rewrite-type-select {
+  width: 110px;
+}
+.rule-pagination {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+.rule-tabs :deep(.el-tabs__header) {
+  margin-bottom: 14px;
+}
+.rule-head {
+  display: flex;
+  align-items: flex-end;
+  gap: 18px;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+.rule-control {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rule-control.rule-url {
+  flex: 1;
+  min-width: 320px;
+}
+.rule-label {
+  color: #475569;
+  font-size: 13px;
+}
+.rule-textarea :deep(textarea) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.rule-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 12px;
+}
+.rule-actions {
+  display: flex;
+  gap: 10px;
+}
+.rule-status {
+  color: #64748b;
+  font-size: 12px;
+  text-align: right;
+}
+.rules-note {
+  margin-top: 14px;
 }
 .form-tip {
   color: #94a3b8;

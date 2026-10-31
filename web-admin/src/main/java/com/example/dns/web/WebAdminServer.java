@@ -16,6 +16,8 @@ import com.example.dns.web.controller.PluginController;
 import com.example.dns.web.controller.QueryLogController;
 import com.example.dns.web.controller.RuleController;
 import com.example.dns.web.controller.StatusController;
+import com.example.dns.web.controller.SystemController;
+import com.example.dns.web.controller.SystemInfoController;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
@@ -46,6 +48,8 @@ public final class WebAdminServer implements AdminServer {
     private final RuleService ruleService;
     private final DnsCache cache;
     private final ConnectionsTracker connectionTracker;
+    private final Runnable restartHandler;
+    private final Runnable shutdownHandler;
     private final Executor executor;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
@@ -60,6 +64,8 @@ public final class WebAdminServer implements AdminServer {
         this.ruleService = builder.ruleService;
         this.cache = builder.cache;
         this.connectionTracker = builder.connectionTracker;
+        this.restartHandler = builder.restartHandler;
+        this.shutdownHandler = builder.shutdownHandler;
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
@@ -84,6 +90,8 @@ public final class WebAdminServer implements AdminServer {
         new MetricsController(metrics, queryLog).register(router);
         new ConnectionsController(connectionTracker).register(router);
         new MaintenanceController(queryLog, metrics).register(router);
+        new SystemController(restartHandler, shutdownHandler).register(router);
+        new SystemInfoController().register(router);
         router.anonymous("GET", "/", this::dashboard);
         router.anonymous("GET", "/index.html", this::dashboard);
         server.createContext("/assets/", this::staticAsset);
@@ -165,6 +173,8 @@ public final class WebAdminServer implements AdminServer {
         private ConnectionsTracker connectionTracker;
         private Executor executor;
         private Consumer<RuleService> engineRebuilder;
+        private Runnable restartHandler;
+        private Runnable shutdownHandler;
 
         private Builder(InetSocketAddress bindAddress) {
             this.bindAddress = bindAddress;
@@ -220,6 +230,18 @@ public final class WebAdminServer implements AdminServer {
          */
         public Builder engineRebuilder(Consumer<RuleService> engineRebuilder) {
             this.engineRebuilder = engineRebuilder;
+            return this;
+        }
+
+        /** 系统设置页“重启服务”动作；为空时 API 返回 503。 */
+        public Builder restartHandler(Runnable restartHandler) {
+            this.restartHandler = restartHandler;
+            return this;
+        }
+
+        /** 系统设置页“关闭服务”动作；为空时 API 返回 503。 */
+        public Builder shutdownHandler(Runnable shutdownHandler) {
+            this.shutdownHandler = shutdownHandler;
             return this;
         }
 

@@ -19,6 +19,7 @@ import org.xbill.DNS.Section;
 import org.xbill.DNS.Type;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
@@ -214,6 +215,26 @@ class DoTServerTest {
     }
 
     @Test
+    void acceptsArbitrarySniAndAlwaysPresentsCurrentCertificate() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            // 客户端 SNI 不在证书 SAN 中：服务端不得做任何 SNI 校验，必须照常下发当前证书
+            try (SSLSocket socket = openTrustingSocketWithSni(
+                    server.localAddress().getPort(), "TLSv1.2", "not-in-cert.example.org")) {
+                assertEquals("TLSv1.2", socket.getSession().getProtocol());
+                X509Certificate leaf = (X509Certificate) socket.getSession().getPeerCertificates()[0];
+                assertTrue(leaf.getSubjectX500Principal().getName().contains("CN=localhost"),
+                        "任何 SNI（含证书未覆盖的域名）都应下发当前证书: "
+                                + leaf.getSubjectX500Principal());
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
     void rejectsLegacyTlsVersions() throws Exception {
         DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
                 newHandler(), generateTlsMaterial());
@@ -334,6 +355,34 @@ class DoTServerTest {
             socket.setSSLParameters(parameters);
         }
 
+        socket.startHandshake();
+        return socket;
+    }
+
+    private static SSLSocket openTrustingSocketWithSni(int port, String protocol, String sni)
+            throws Exception {
+        SSLContext clientContext = SSLContext.getInstance("TLS");
+        clientContext.init(null, new TrustManager[]{new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        }}, new SecureRandom());
+        SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
+                .createSocket("127.0.0.1", port);
+        socket.setUseClientMode(true);
+        socket.setEnabledProtocols(new String[]{protocol});
+        SSLParameters parameters = socket.getSSLParameters();
+        parameters.setServerNames(List.of(new SNIHostName(sni)));
+        socket.setSSLParameters(parameters);
         socket.startHandshake();
         return socket;
     }

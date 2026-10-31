@@ -43,6 +43,14 @@ public record FilterRule(
         return (source == null ? "-" : source) + ":" + lineNumber + " " + raw;
     }
 
+    /** 内存去重键：归一化后的匹配语义，不含来源文件/行号。 */
+    public String dedupKey() {
+        String dns = dnsTypes == null ? "" : String.join(",", new java.util.TreeSet<>(dnsTypes));
+        String client = clientMatcher == null ? "" : clientMatcher.spec();
+        return kind.name() + "|" + pattern + "|" + exception + "|" + important
+                + "|" + (rewriteTarget == null ? "" : rewriteTarget) + "|" + dns + "|" + client;
+    }
+
     public static FilterRule domain(RuleKind kind, String pattern, String source, int lineNumber) {
         return new FilterRule(kind, pattern, pattern, false, false, null, null, null, source, lineNumber);
     }

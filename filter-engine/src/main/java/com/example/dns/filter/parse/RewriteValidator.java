@@ -1,0 +1,184 @@
+package com.example.dns.filter.parse;
+
+import com.example.dns.filter.rule.FilterRule;
+
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.util.Locale;
+import java.util.Objects;
+
+/**
+ * 重写规则校验：源域名必须精确、无通配符；目标只能是 IPv4、IPv6 或合法子域名 CNAME。
+ * CNAME 目标至少三级标签（禁止指向根域/TLD），且不得与源域名相同。
+ */
+public final class RewriteValidator {
+
+    public enum TargetKind {
+        IPV4,
+        IPV6,
+        CNAME
+    }
+
+    public record Target(TargetKind kind, String value) {
+        public Target {
+            Objects.requireNonNull(kind, "kind");
+            Objects.requireNonNull(value, "value");
+        }
+    }
+
+    private RewriteValidator() {
+    }
+
+    /**
+     * 校验并归一化重写目标；非法时抛出 IllegalArgumentException（消息可直接返回 API）。
+     */
+    public static Target parseTarget(String sourceDomain, String rawTarget) {
+        String source = normalizeDomain(sourceDomain);
+        String target = rawTarget == null ? "" : rawTarget.trim();
+        if (target.isEmpty()) {
+            throw new IllegalArgumentException("重写目标不能为空");
+        }
+        if (target.startsWith("[") && target.endsWith("]")) {
+            target = target.substring(1, target.length() - 1);
+        }
+        if (isIpv4Literal(target)) {
+            return new Target(TargetKind.IPV4, target);
+        }
+        if (target.indexOf(':') >= 0) {
+            if (!isIpv6Literal(target)) {
+                throw new IllegalArgumentException("非法的 IPv6 地址: " + target);
+            }
+            return new Target(TargetKind.IPV6, target.toLowerCase(Locale.ROOT));
+        }
+        if (target.indexOf('*') >= 0) {
+            throw new IllegalArgumentException("CNAME 目标禁止使用通配符: " + target);
+        }
+        String cname = normalizeDomain(target);
+        if (!isValidHostname(cname)) {
+            throw new IllegalArgumentException("非法的 CNAME 目标域名: " + target);
+        }
+        if (countLabels(cname) < 3) {
+            throw new IllegalArgumentException(
+                    "CNAME 目标必须是子域名（至少三级标签），禁止根域名/TLD: " + target);
+        }
+        if (cname.equals(source)) {
+            throw new IllegalArgumentException("CNAME 目标不能指向源域名自身: " + target);
+        }
+        return new Target(TargetKind.CNAME, cname);
+    }
+
+    /** 重写源必须是精确域名（至少两级标签），禁止通配符、IP 与正则。 */
+    public static String validateSource(String rawSource) {
+        String source = normalizeDomain(rawSource);
+        if (source.isEmpty()) {
+            throw new IllegalArgumentException("重写源域名不能为空");
+        }
+        if (source.indexOf('*') >= 0) {
+            throw new IllegalArgumentException("重写源域名禁止使用通配符: " + rawSource);
+        }
+        if (!isValidHostname(source)) {
+            throw new IllegalArgumentException("非法的重写源域名: " + rawSource);
+        }
+        if (countLabels(source) < 2) {
+            throw new IllegalArgumentException("重写源域名至少需要两级标签: " + rawSource);
+        }
+        return source;
+    }
+
+    /** 将已解析规则严格校验并归一化，返回带规范目标的新规则。 */
+    public static FilterRule validateRule(FilterRule rule) {
+        if (rule.kind() == com.example.dns.filter.rule.RuleKind.REGEX
+                || rule.rewriteTarget() == null || rule.rewriteTarget().isBlank()) {
+            throw new IllegalArgumentException("重写组只能包含“源域名 目标”一对一规则: "
+                    + rule.raw());
+        }
+        if (rule.kind() != com.example.dns.filter.rule.RuleKind.EXACT) {
+            throw new IllegalArgumentException("重写源必须是精确域名，禁止通配符/后缀匹配: "
+                    + rule.raw());
+        }
+        String source = validateSource(rule.pattern());
+        Target target = parseTarget(source, rule.rewriteTarget());
+        return new FilterRule(rule.kind(), source, rule.raw(), rule.exception(),
+                rule.important(), rule.clientMatcher(), rule.dnsTypes(), target.value(),
+                rule.source(), rule.lineNumber());
+    }
+
+    public static TargetKind targetKind(FilterRule rule) {
+        return parseTarget(rule.pattern(), rule.rewriteTarget()).kind();
+    }
+
+    public static boolean isIpLiteral(String value) {
+        return isIpv4Literal(value) || (value != null && value.indexOf(':') >= 0
+                && isIpv6Literal(value));
+    }
+
+    public static boolean isIpv4Literal(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        String[] parts = value.split("\\.", -1);
+        if (parts.length != 4) {
+            return false;
+        }
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < part.length(); i++) {
+                char c = part.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+            if (Integer.parseInt(part) > 255) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+public static boolean isIpv6Literal(String value) {
+        if (value == null || value.indexOf(':') < 0 || value.indexOf('%') >= 0) {
+            return false;
+        }
+        try {
+            return InetAddress.getByName(value) instanceof Inet6Address;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static String normalizeDomain(String domain) {
+        String d = domain == null ? "" : domain.trim().toLowerCase(Locale.ROOT);
+        while (d.endsWith(".")) {
+            d = d.substring(0, d.length() - 1);
+        }
+        return d;
+    }
+
+    /** 严格主机名：字母/数字/连字符，标签首尾非连字符；不使用下划线。 */
+    public static boolean isValidHostname(String domain) {
+        if (domain == null || domain.isEmpty() || domain.length() > 253) {
+            return false;
+        }
+        String[] labels = domain.split("\\.", -1);
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > 63
+                    || label.startsWith("-") || label.endsWith("-")) {
+                return false;
+            }
+            for (int i = 0; i < label.length(); i++) {
+                char c = label.charAt(i);
+                boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                if (!ok) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static int countLabels(String domain) {
+        return domain.split("\\.", -1).length;
+    }
+}

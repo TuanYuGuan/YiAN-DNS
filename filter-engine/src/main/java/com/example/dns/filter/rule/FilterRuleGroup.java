@@ -3,6 +3,7 @@ package com.example.dns.filter.rule;
 import com.example.dns.api.RecordType;
 import com.example.dns.filter.FilterAction;
 import com.example.dns.filter.index.CompiledRules;
+import com.example.dns.filter.parse.RewriteValidator;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -23,15 +24,19 @@ public final class FilterRuleGroup {
     private final int priority;
     private final int rewriteTtl;
     private final CompiledRules compiled;
+    private final List<String> warnings;
 
     private FilterRuleGroup(String id, String name, RuleGroupType type,
-                            int priority, int rewriteTtl, CompiledRules compiled) {
+                            int priority, int rewriteTtl, CompiledRules compiled,
+                            List<String> warnings) {
         this.id = id;
         this.name = name;
         this.type = type;
         this.priority = priority;
         this.rewriteTtl = rewriteTtl;
         this.compiled = compiled;
+        this.warnings = warnings == null ? List.of() : List.copyOf(warnings);
+
     }
 
     public static Builder builder(String id) {
@@ -59,37 +64,19 @@ public final class FilterRuleGroup {
                 if (target == null || target.isEmpty()) {
                     yield FilterAction.nxdomain();
                 }
-                if (target.indexOf(':') >= 0) {
-                    yield FilterAction.rewriteAaaa(target, rewriteTtl);
+                try {
+                    RewriteValidator.Target parsed =
+                            RewriteValidator.parseTarget(rule.pattern(), target);
+                    yield switch (parsed.kind()) {
+                        case IPV4 -> FilterAction.rewriteA(parsed.value(), rewriteTtl);
+                        case IPV6 -> FilterAction.rewriteAaaa(parsed.value(), rewriteTtl);
+                        case CNAME -> FilterAction.customCname(parsed.value(), rewriteTtl);
+                    };
+                } catch (IllegalArgumentException e) {
+                    yield FilterAction.nxdomain();
                 }
-                if (isIpv4Literal(target)) {
-                    yield FilterAction.rewriteA(target, rewriteTtl);
-                }
-                yield FilterAction.customCname(target, rewriteTtl);
             }
         };
-    }
-
-    private static boolean isIpv4Literal(String value) {
-        String[] parts = value.split("\\.");
-        if (parts.length != 4) {
-            return false;
-        }
-        for (String part : parts) {
-            if (part.isEmpty() || part.length() > 3) {
-                return false;
-            }
-            for (int i = 0; i < part.length(); i++) {
-                char c = part.charAt(i);
-                if (c < '0' || c > '9') {
-                    return false;
-                }
-            }
-            if (Integer.parseInt(part) > 255) {
-                return false;
-            }
-        }
-        return true;
     }
 
     public String id() {
@@ -110,6 +97,11 @@ public final class FilterRuleGroup {
 
     public int ruleCount() {
         return compiled.size();
+    }
+
+    /** 构建期丢弃的非法/环路重写规则说明（不可变）。 */
+    public List<String> warnings() {
+        return warnings;
     }
 
     public static final class Builder {
@@ -159,8 +151,16 @@ public final class FilterRuleGroup {
         }
 
         public FilterRuleGroup build() {
+
+            Collection<FilterRule> effective = rules;
+            List<String> warnings = List.of();
+            if (type == RuleGroupType.REWRITE) {
+                RewriteCycleDetector.SanitizeResult result = RewriteCycleDetector.sanitize(rules);
+                effective = result.rules();
+                warnings = result.warnings();
+            }
             return new FilterRuleGroup(id, name, type, priority, rewriteTtl,
-                    CompiledRules.compile(rules));
+                    CompiledRules.compile(effective), warnings);
         }
     }
 }

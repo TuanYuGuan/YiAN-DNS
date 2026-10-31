@@ -7,6 +7,12 @@ import com.example.dns.upstream.UpstreamEndpoint;
 import com.example.dns.upstream.UpstreamProtocol;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.xbill.DNS.DClass;
+import org.xbill.DNS.Message;
+import org.xbill.DNS.Name;
+import org.xbill.DNS.Rcode;
+import org.xbill.DNS.Record;
+import org.xbill.DNS.Type;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -408,6 +414,85 @@ class DnsGatewayApplicationTest {
         assertNull(app.dotServer());
         try (DatagramSocket probe = new DatagramSocket(new InetSocketAddress("127.0.0.1", udpPort))) {
             assertTrue(probe.isBound());
+        }
+    }
+
+    @Test
+    void localRuleFileChangeTriggersAtomicReloadWithoutRestart() throws Exception {
+        int udpPort = pickFreePort();
+        Path configFile = writeConfig(udpPort, 0, pickFreePort(), false);
+        Path blockFile = tempDir.resolve("block.txt");
+
+        DnsGatewayApplication app = DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .build();
+        app.start();
+        try {
+            assertEquals(Rcode.NXDOMAIN, queryUdp(udpPort, "ads.example.test"));
+            Files.writeString(blockFile,
+                    "||ads.example.test^\n||hot-reload.example^\n", StandardCharsets.UTF_8);
+
+            long deadline = System.currentTimeMillis() + 8_000;
+            int rcode = Rcode.NOERROR;
+            while (System.currentTimeMillis() < deadline) {
+                rcode = queryUdp(udpPort, "hot-reload.example");
+                if (rcode == Rcode.NXDOMAIN) {
+                    break;
+                }
+                Thread.sleep(300);
+            }
+            assertEquals(Rcode.NXDOMAIN, rcode, "规则文件修改后应自动重建引擎并生效");
+            assertEquals(Rcode.NXDOMAIN, queryUdp(udpPort, "ads.example.test"));
+        } finally {
+            app.close();
+        }
+    }
+
+    @Test
+    void restartRebindsSamePortsAndServesAgain() throws Exception {
+        int udpPort = pickFreePort();
+        int webPort = pickFreePort();
+        Path configFile = writeConfig(udpPort, 0, webPort, true);
+
+        DnsGatewayApplication app = DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .exitOnShutdown(false)
+                .build();
+        app.start();
+        try {
+            assertEquals(Rcode.NXDOMAIN, queryUdp(udpPort, "ads.example.test"));
+            app.restart();
+            assertTrue(app.isStarted());
+            assertEquals(udpPort, app.udpServer().localAddress().getPort());
+            assertEquals(webPort, app.webAdmin().port());
+            assertEquals(Rcode.NXDOMAIN, queryUdp(udpPort, "ads.example.test"));
+        } finally {
+            app.close();
+        }
+    }
+
+    private static int queryUdp(int port, String qname) throws Exception {
+        Record question = Record.newRecord(Name.fromConstantString(qname + "."),
+                Type.A, DClass.IN);
+        Message query = Message.newQuery(question);
+        byte[] payload = query.toWire();
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setSoTimeout(1_500);
+            socket.send(new DatagramPacket(payload, payload.length,
+                    new InetSocketAddress("127.0.0.1", port)));
+            byte[] buffer = new byte[4096];
+            DatagramPacket response = new DatagramPacket(buffer, buffer.length);
+            try {
+                socket.receive(response);
+            } catch (java.net.SocketTimeoutException e) {
+                return -1;
+            }
+            return new Message(java.util.Arrays.copyOf(response.getData(),
+                    response.getLength())).getHeader().getRcode();
         }
     }
 

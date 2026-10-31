@@ -146,7 +146,18 @@ public final class RuleParser {
         if (!isValidDomain(domain)) {
             return;
         }
-        RuleKind kind = wildcardOnly ? RuleKind.WILDCARD : RuleKind.SUBDOMAIN;
+        boolean rewrite = rewriteTarget != null && !rewriteTarget.isBlank();
+        if (rewrite) {
+            try {
+                domain = RewriteValidator.validateSource(domain);
+                rewriteTarget = RewriteValidator.parseTarget(domain, rewriteTarget).value();
+            } catch (IllegalArgumentException e) {
+                // 非法重写（通配源、根域 CNAME、非法 IP 等）在解析阶段直接丢弃
+                return;
+            }
+        }
+        RuleKind kind = rewrite ? RuleKind.EXACT
+                : (wildcardOnly ? RuleKind.WILDCARD : RuleKind.SUBDOMAIN);
         out.add(new FilterRule(kind, domain, raw, exception, modifiers.important(),
                 firstClient(modifiers), modifiers.dnsTypes(), rewriteTarget, source, lineNumber));
     }

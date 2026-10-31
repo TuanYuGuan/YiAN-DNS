@@ -26,12 +26,12 @@ public final class TlsPolicy {
     public static final String TLS_1_2 = "TLSv1.2";
     public static final String TLS_1_3 = "TLSv1.3";
 
-    /** 握手超时：超时后由 SslHandler 关闭连接，避免半开 TLS 连接长期占用资源。 */
-    public static final long HANDSHAKE_TIMEOUT_MS = 10_000L;
+    /** 握手超时：移动端/弱网握手较慢，延长到 30s 再关闭，避免正常握手被误判超时。 */
+    public static final long HANDSHAKE_TIMEOUT_MS = 30_000L;
 
-    /** close_notify 发送与等待对端的上限，避免关闭/关停阶段无限等待对端响应。 */
-    public static final long CLOSE_NOTIFY_FLUSH_TIMEOUT_MS = 1_000L;
-    public static final long CLOSE_NOTIFY_READ_TIMEOUT_MS = 1_000L;
+    /** close_notify 发送上限 5s、等待对端 close_notify 上限 0（不做半关闭等待），避免对端不回执时 RST。 */
+    public static final long CLOSE_NOTIFY_FLUSH_TIMEOUT_MS = 5_000L;
+    public static final long CLOSE_NOTIFY_READ_TIMEOUT_MS = 0L;
 
     static {
         // JDK 服务端默认签发 TLS1.3 session ticket（无 per-SSLContext 关闭 API）。
@@ -135,8 +135,9 @@ public final class TlsPolicy {
                                     ApplicationProtocolConfig applicationProtocol) {
         TlsSecurityPolicy.applyLegacyRsaCompat(legacyRsaCompat);
 
-        // 显式传入包含完整证书链的 KeyManagerFactory：不依赖 Netty 内部链提取，
-        // 确保叶证书 + 中间证书全部随握手发送（Java 默认不会自动补全缺失的中间证书）。
+        // 不做任何 SNI 校验：不注册 SNIMatcher/SniHandler，也不设置 trustManager 校验客户端证书。
+        // 唯一证书条目对任意 SNI（通配符域、未知域名、空 SNI）一律下发，
+        // 绝不因 SNI 与证书不匹配返回空别名或抛出底层异常。
         KeyManagerFactory keyManagerFactory = material.keyManagerFactory();
         SslContextBuilder builder = SslContextBuilder.forServer(keyManagerFactory)
                 .sslProvider(SslProvider.JDK)
@@ -159,9 +160,8 @@ public final class TlsPolicy {
     }
 
     /**
-     * 创建服务端 SslHandler：会话缓存已在 SslContextBuilder 中限制为 1 条 / 1 秒，
-     * TLS1.3 session ticket 已通过 JVM 属性关闭；此处统一设置握手与 close_notify 有限超时，
-     * 避免默认 10 秒握手超时后在关闭路径上等待对端导致卡死。
+     * 创建服务端 SslHandler：显式关闭 close_notify 半关闭等待（write 超时 5s、read 超时 0），
+     * 握手超时延长到 30s，避免弱网/安卓客户端握手或关闭阶段被过早终止、对端收到 RST。
      */
     public static SslHandler newServerHandler(SslContext sslContext, ByteBufAllocator alloc,
                                               String transport) {
@@ -174,6 +174,7 @@ public final class TlsPolicy {
     public static SslHandler configureServerHandler(SslHandler sslHandler, String transport) {
         sslHandler.setHandshakeTimeoutMillis(HANDSHAKE_TIMEOUT_MS);
         sslHandler.setCloseNotifyFlushTimeoutMillis(CLOSE_NOTIFY_FLUSH_TIMEOUT_MS);
+        // 0 = 不等待对端 close_notify，即关闭半关闭等待，防止对端不回执时写控制帧失败并触发 RST
         sslHandler.setCloseNotifyReadTimeoutMillis(CLOSE_NOTIFY_READ_TIMEOUT_MS);
         return sslHandler;
     }

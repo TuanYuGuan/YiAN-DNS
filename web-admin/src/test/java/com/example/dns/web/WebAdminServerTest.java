@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -39,6 +40,8 @@ class WebAdminServerTest {
     private HttpClient client;
     private String baseUrl;
     private String token;
+    private final AtomicInteger restartCalls = new AtomicInteger();
+    private final AtomicInteger shutdownCalls = new AtomicInteger();
 
     @BeforeEach
     void setUp() throws Exception {
@@ -52,6 +55,8 @@ class WebAdminServerTest {
                 .queryLog(queryLog)
                 .plugins(List.of())
                 .ruleService(new RuleService(tempDir.resolve("user-rules.tsv")))
+                .restartHandler(restartCalls::incrementAndGet)
+                .shutdownHandler(shutdownCalls::incrementAndGet)
                 .build();
         server.start();
         client = HttpClient.newHttpClient();
@@ -128,6 +133,24 @@ class WebAdminServerTest {
         assertNotNull(body.get("uptimeSeconds"));
         assertNotNull(body.get("cacheSize"), "状态应包含缓存实际条目数（随解析变化）");
         assertTrue(((Number) body.get("webPort")).intValue() > 0);
+    }
+
+    @Test
+    void systemInfoEndpointReturnsRuntimeStatistics() throws Exception {
+        HttpResponse<String> response = get("/api/system/info");
+        assertEquals(200, response.statusCode());
+        Map<?, ?> body = JsonSupport.read(
+                new ByteArrayInputStream(response.body().getBytes(StandardCharsets.UTF_8)), Map.class);
+        assertTrue(((Number) body.get("uptimeMillis")).longValue() > 0);
+        assertTrue(((Number) body.get("threadCount")).intValue() > 0);
+        assertTrue(((Number) body.get("heapUsedBytes")).longValue() > 0);
+        assertNotNull(body.get("youngGcCount"));
+        assertNotNull(body.get("oldGcCount"));
+        assertNotNull(body.get("directUsedBytes"));
+        assertNotNull(body.get("osName"));
+        assertNotNull(body.get("osArch"));
+        String javaVersion = String.valueOf(body.get("javaVersion"));
+        assertEquals(3, javaVersion.split("\n", -1).length, "Java 版本应为三行文本");
     }
 
     @Test
@@ -299,6 +322,81 @@ class WebAdminServerTest {
         HttpResponse<String> response = send("POST", "/api/rules",
                 "{\"content\":\"\",\"group\":\"blocklist\"}");
         assertEquals(400, response.statusCode());
+    }
+
+    @Test
+    void addRewriteRuleAndReplaceGroupThroughApi() throws Exception {
+        HttpResponse<String> add = send("POST", "/api/rules",
+                "{\"content\":\"alias.example.com 1.2.3.4\",\"group\":\"rewrite\"}");
+        assertEquals(200, add.statusCode());
+        assertEquals(1, server.ruleService().rewriteRules().size());
+
+        HttpResponse<String> replace = send("PUT", "/api/rules",
+                "{\"content\":\"one.example.com\\ntwo.example.com\",\"group\":\"blocklist\"}");
+        assertEquals(200, replace.statusCode());
+        assertEquals(2, server.ruleService().blockRules().size());
+    }
+
+    @Test
+    void remoteRuleSourceCanBeAddedListedAndRemovedThroughApi() throws Exception {
+        HttpResponse<String> add = send("POST", "/api/rules/sources",
+                "{\"url\":\"http://127.0.0.1:1/rules.txt\",\"group\":\"blocklist\","
+                        + "\"intervalSeconds\":60,\"enabled\":true}");
+        assertEquals(200, add.statusCode());
+        Map<?, ?> added = JsonSupport.read(
+                new ByteArrayInputStream(add.body().getBytes(StandardCharsets.UTF_8)), Map.class);
+        String id = String.valueOf(added.get("id"));
+        assertNotNull(id);
+
+        HttpResponse<String> list = get("/api/rules/sources");
+        assertEquals(200, list.statusCode());
+        Map<?, ?> listBody = JsonSupport.read(
+                new ByteArrayInputStream(list.body().getBytes(StandardCharsets.UTF_8)), Map.class);
+        assertEquals(1, ((List<?>) listBody.get("sources")).size());
+
+        HttpResponse<String> removed = send("DELETE", "/api/rules/sources?id=" + id, null);
+        assertEquals(200, removed.statusCode());
+        assertEquals(0, server.ruleService().sources().size());
+    }
+
+    @Test
+    void ruleListAndGroupSourcesApiWork() throws Exception {
+        HttpResponse<String> saveRules = send("PUT", "/api/rules",
+                "{\"content\":\"||api-block.example^\",\"group\":\"blocklist\"}");
+        assertEquals(200, saveRules.statusCode());
+
+        HttpResponse<String> saveSources = send("PUT", "/api/rules/sources",
+                "{\"group\":\"blocklist\",\"sources\":[{\"name\":\"API列表\","
+                        + "\"url\":\"http://127.0.0.1:1/api.txt\"}],"
+                        + "\"intervalSeconds\":3600,\"enabled\":true}");
+        assertEquals(200, saveSources.statusCode());
+
+        HttpResponse<String> list = get("/api/rules?group=blocklist");
+        assertEquals(200, list.statusCode());
+        Map<?, ?> body = JsonSupport.read(
+                new ByteArrayInputStream(list.body().getBytes(StandardCharsets.UTF_8)), Map.class);
+        assertTrue(String.valueOf(body.get("content")).contains("api-block.example"));
+        assertEquals(1, ((List<?>) body.get("sources")).size());
+        Map<?, ?> source = (Map<?, ?>) ((List<?>) body.get("sources")).get(0);
+        assertEquals("API列表", source.get("name"));
+
+        HttpResponse<String> refresh = send("POST",
+                "/api/rules/sources/refresh?group=blocklist", null);
+        assertEquals(200, refresh.statusCode());
+        assertTrue(refresh.body().contains("已触发"));
+    }
+
+    @Test
+    void systemRestartAndShutdownAreAccepted() throws Exception {
+        HttpResponse<String> restart = send("POST", "/api/system/restart", null);
+        assertEquals(202, restart.statusCode());
+        assertTrue(restart.body().contains("重启"));
+        assertEquals(1, restartCalls.get());
+
+        HttpResponse<String> shutdown = send("POST", "/api/system/shutdown", null);
+        assertEquals(202, shutdown.statusCode());
+        assertTrue(shutdown.body().contains("关闭"));
+        assertEquals(1, shutdownCalls.get());
     }
 
     @Test

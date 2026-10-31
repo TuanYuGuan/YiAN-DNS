@@ -82,6 +82,18 @@ class TlsPolicyTest {
                 "close_notify 读取必须有上限，避免 10 秒握手超时后关闭路径死等");
     }
 
+    @Test
+    void serverHandlerUsesHardenedTimeouts() throws Exception {
+        SslContext context = TlsPolicy.serverContext(
+                tlsMaterial("hardening"), "TLSv1.2", false, null);
+        SslHandler handler = TlsPolicy.newServerHandler(
+                context, UnpooledByteBufAllocator.DEFAULT, "DoT");
+
+        assertEquals(30_000L, handler.getHandshakeTimeoutMillis(), "握手超时应延长到 30s");
+        assertEquals(5_000L, handler.getCloseNotifyFlushTimeoutMillis(), "close_notify 写超时应为 5s");
+        assertEquals(0L, handler.getCloseNotifyReadTimeoutMillis(), "不得等待对端 close_notify（关闭半关闭）");
+    }
+
     private TlsMaterial tlsMaterial(String alias) throws Exception {
         return SecureDnsTestSupport.generateTlsMaterial(tempDir, alias);
     }

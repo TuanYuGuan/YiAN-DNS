@@ -2,16 +2,31 @@ package com.example.dns.web.controller;
 
 import com.example.dns.web.RuleService;
 import com.example.dns.web.dto.ApiError;
+import com.example.dns.web.dto.RuleGroupSourcesRequest;
+import com.example.dns.web.dto.RuleListResponse;
+import com.example.dns.web.dto.RuleRefreshResponse;
 import com.example.dns.web.dto.RuleRequest;
 import com.example.dns.web.dto.RuleResponse;
+import com.example.dns.web.dto.RuleSourceDto;
+import com.example.dns.web.dto.RuleSourceListResponse;
+import com.example.dns.web.dto.RuleSourceRequest;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
 import com.sun.net.httpserver.HttpExchange;
 
+import java.util.List;
 import java.util.Map;
 
 /**
- * 规则控制器：POST /api/rules——解析并持久化动态规则，触发引擎重建钩子。
+ * 规则 API：
+ * <ul>
+ *   <li>POST /api/rules：追加规则文本（blocklist / allowlist / rewrite）；</li>
+ *   <li>PUT  /api/rules：用文本整体替换某个组；</li>
+ *   <li>GET/POST /api/rules/sources：查看/添加 HTTP(S) 远程规则源；</li>
+ *   <li>DELETE /api/rules/sources?id=...：删除远程源；</li>
+ *   <li>POST /api/rules/sources/refresh[?id=...]：立即刷新一个或全部远程源。</li>
+ * </ul>
+ * 规则写入只更新内存快照并触发异步引擎重建，不阻塞 DNS 查询。
  */
 public final class RuleController {
 
@@ -23,19 +38,122 @@ public final class RuleController {
 
     public void register(HttpRouter router) {
         router.post("/api/rules", this::addRule);
+        router.get("/api/rules", this::getRules);
+        router.put("/api/rules", this::replaceRule);
+        router.get("/api/rules/sources", this::listSources);
+        router.post("/api/rules/sources", this::addSource);
+        router.put("/api/rules/sources", this::saveGroupSources);
+        router.add("DELETE", "/api/rules/sources", true, this::removeSource);
+        router.post("/api/rules/sources/refresh", this::refreshSources);
     }
 
     private void addRule(HttpExchange exchange, Map<String, String> query) throws Exception {
         RuleRequest request = JsonSupport.read(exchange.getRequestBody(), RuleRequest.class);
         if (request == null || request.content() == null || request.content().isBlank()) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST", "请求体缺少 content 字段"));
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
+                    "请求体缺少 content 字段"));
+            return;
+        }
+        RuleResponse response = ruleService.add(request.content(), request.normalizedGroup());
+        HttpRouter.respondJson(exchange, response.accepted() ? 200 : 400, response);
+    }
+
+    private void getRules(HttpExchange exchange, Map<String, String> query) throws Exception {
+        String group = query.getOrDefault("group", RuleService.GROUP_BLOCKLIST);
+        String normalized = group == null ? RuleService.GROUP_BLOCKLIST
+                : group.trim().toLowerCase();
+        List<RuleSourceDto> sources = RuleService.GROUP_CUSTOM.equals(normalized)
+                ? List.of() : ruleService.sourcesForGroup(normalized);
+        HttpRouter.respondJson(exchange, 200, new RuleListResponse(normalized,
+                ruleService.localText(normalized),
+                ruleService.localRuleCount(RuleService.GROUP_BLOCKLIST),
+                ruleService.localRuleCount(RuleService.GROUP_ALLOWLIST),
+                ruleService.localRuleCount(RuleService.GROUP_REWRITE),
+                ruleService.localRuleCount(RuleService.GROUP_CUSTOM),
+                sources));
+    }
+
+    private void replaceRule(HttpExchange exchange, Map<String, String> query) throws Exception {
+        RuleRequest request = JsonSupport.read(exchange.getRequestBody(), RuleRequest.class);
+        if (request == null || request.content() == null) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
+                    "请求体缺少 content 字段"));
+            return;
+        }
+        RuleResponse response = ruleService.replace(request.content(), request.normalizedGroup());
+        HttpRouter.respondJson(exchange, response.accepted() ? 200 : 400, response);
+    }
+
+    private void listSources(HttpExchange exchange, Map<String, String> query) throws Exception {
+        HttpRouter.respondJson(exchange, 200,
+                new RuleSourceListResponse(ruleService.sources()));
+    }
+
+    private void addSource(HttpExchange exchange, Map<String, String> query) throws Exception {
+        RuleSourceRequest request = JsonSupport.read(exchange.getRequestBody(),
+                RuleSourceRequest.class);
+        if (request == null || request.url() == null || request.url().isBlank()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
+                    "请求体缺少 url 字段"));
             return;
         }
         try {
-            RuleResponse response = ruleService.add(request.content(), request.normalizedGroup());
-            HttpRouter.respondJson(exchange, response.accepted() ? 200 : 400, response);
-        } catch (IllegalStateException e) {
-            HttpRouter.respondJson(exchange, 500, ApiError.of("RULE_PERSIST_FAILED", e.getMessage()));
+            HttpRouter.respondJson(exchange, 200, ruleService.addSource(request.name(),
+                    request.url(), request.group(), request.normalizedIntervalSeconds(),
+                    request.normalizedEnabled()));
+        } catch (IllegalArgumentException e) {
+            HttpRouter.respondJson(exchange, 400,
+                    ApiError.of("INVALID_SOURCE", e.getMessage()));
         }
+    }
+
+    private void saveGroupSources(HttpExchange exchange, Map<String, String> query)
+            throws Exception {
+        RuleGroupSourcesRequest request = JsonSupport.read(exchange.getRequestBody(),
+                RuleGroupSourcesRequest.class);
+        if (request == null || request.group() == null || request.group().isBlank()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
+                    "请求体缺少 group 字段"));
+            return;
+        }
+        try {
+            List<RuleSourceDto> sources = ruleService.saveSourceItems(request.group(),
+                    request.normalizedSources(), request.normalizedIntervalSeconds(),
+                    request.normalizedEnabled());
+            HttpRouter.respondJson(exchange, 200, new RuleSourceListResponse(sources));
+        } catch (IllegalArgumentException e) {
+            HttpRouter.respondJson(exchange, 400,
+                    ApiError.of("INVALID_SOURCE", e.getMessage()));
+        }
+    }
+
+    private void removeSource(HttpExchange exchange, Map<String, String> query) throws Exception {
+        String id = query.get("id");
+        if (id == null || id.isBlank()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
+                    "缺少远程规则源 id"));
+            return;
+        }
+        if (!ruleService.removeSource(id)) {
+            HttpRouter.respondJson(exchange, 404, ApiError.of("NOT_FOUND",
+                    "远程规则源不存在: " + id));
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, Map.of("removed", true, "id", id));
+    }
+
+    private void refreshSources(HttpExchange exchange, Map<String, String> query) throws Exception {
+        String id = query.get("id");
+        String group = query.get("group");
+        int refreshed;
+        if (id != null && !id.isBlank()) {
+            refreshed = ruleService.refreshSource(id);
+        } else if (group != null && !group.isBlank()) {
+            refreshed = ruleService.refreshGroup(group);
+        } else {
+            refreshed = ruleService.refreshSource(null);
+        }
+        HttpRouter.respondJson(exchange, 200, new RuleRefreshResponse(true, refreshed,
+                refreshed == 0 ? "没有可刷新的远程规则源" : "已触发 " + refreshed + " 个规则源刷新"));
     }
 }

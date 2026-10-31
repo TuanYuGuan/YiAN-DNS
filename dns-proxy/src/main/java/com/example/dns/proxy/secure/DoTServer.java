@@ -117,6 +117,8 @@ public final class DoTServer implements SecureDnsServer {
                 .group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel.class)
                 .childOption(ChannelOption.SO_KEEPALIVE, true)
+                // 显式关闭半关闭：TLS 层统一走 close_notify 关闭，避免 TCP 半关闭引发控制帧写失败/RST
+                .childOption(ChannelOption.ALLOW_HALF_CLOSURE, false)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel channel) {

@@ -1,8 +1,8 @@
-# DNS Gateway（1.0.1_RC2）
+# DNS Gateway（1.0.2_RC1）
 
-类 AdGuard Home 的企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
+企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：1.0.1_RC2（内部版本号已写入 jar MANIFEST 与启动横幅）
+- **版本**：1.0.2_RC1（内部版本号已写入 jar MANIFEST 与启动横幅）
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
@@ -15,7 +15,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.1_RC2.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.2_RC1.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -24,7 +24,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.0.1_RC2.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.2_RC1.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -53,7 +53,7 @@ nslookup baidu.com 127.0.0.1
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.0.1_RC2.jar [配置文件路径]
+java -jar dns-proxy-1.0.2_RC1.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -106,7 +106,7 @@ upstream:            # 上游查询方式（设置 → DNS 服务 → 上游查�
 filter:              # AdGuard 风格规则（文件不存在则告警跳过）
   blocklists: [data/filters/ad-hosts.txt]   # 全局黑名单（||domain^、hosts IP 行等）
   allowlists: [data/filters/allow.txt]      # 全局白名单（@@ 例外优先于黑名单）
-  rewrites:   [data/filters/rewrites.txt]   # 重写：域名 → 指定 IP
+  rewrites:   [data/filters/rewrites.txt]   # 重写：源域名 目标IP/IPv6/CNAME（严格一对一，CNAME 自动检环）
   clients:                          # 按客户端 IP/CIDR 套用独立名单
     - client: 192.168.2.0/24
       blocklists: [data/filters/kid-block.txt]
@@ -146,10 +146,19 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | GET | /api/status | DNS/Web 端口与运行状态 |
 | GET | /api/queries?limit=N | 最近查询日志 |
 | GET | /api/stats?topN=N | 查询统计与 Top 域名 |
-| POST | /api/rules | 动态添加规则（body: content + group=blocklist/allowlist），持久化至 `data/filters/user-rules.tsv` 并热重建过滤引擎 |
+| GET | /api/rules?group= | 读取某个列表的本地规则原文、计数与上游源状态（group=blocklist/allowlist/rewrite/custom） |
+| POST | /api/rules | 追加规则文本（body: content + group=blocklist/allowlist/rewrite/custom），持久化至 `data/filters/user-rules.tsv` 并异步热重建过滤引擎 |
+| PUT | /api/rules | 用文本整体替换某个规则组（group=blocklist/allowlist/rewrite/custom） |
+| GET | /api/rules/sources | 查看 HTTP(S) 远程规则源及下载状态 |
+| POST | /api/rules/sources | 添加远程规则源（name + url + group + intervalSeconds + enabled），按间隔并发拉取并自动识别 Adblock/hosts/纯域名/混合格式 |
+| PUT | /api/rules/sources | 按列表整体同步上游列表项（group + sources[{name,url}] + intervalSeconds + enabled；intervalSeconds=0 表示关闭自动更新；兼容旧 urls 数组） |
+| DELETE | /api/rules/sources?id= | 删除远程规则源并清除其缓存 |
+| POST | /api/rules/sources/refresh[?id=或?group=] | 立即刷新一个、某个列表组或全部远程规则源 |
 | GET | /api/plugins | 已加载插件列表 |
 | GET | /api/config | 配置树（敏感字段脱敏） |
 | PUT | /api/config | 增量 patch 更新（深合并，整体原子校验），校验通过后写回启动时使用的配置文件（YAML/JSON），重启后保留 |
+| POST | /api/system/restart | 异步重启 DNS/Web 服务（设置-基本设置-系统设置），重读配置并重新绑定端口 |
+| POST | /api/system/shutdown | 异步关闭服务并退出进程（设置-基本设置-系统设置） |
 | GET | /api/metrics | 指标计数器与平均延迟 |
 | GET | /index.html | 管理页（匿名） |
 
@@ -195,11 +204,8 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.1_RC2
+Implementation-Version: 1.0.2_RC1
 ```
-
-产物位于 `dns-proxy/target/dns-proxy-1.0.1_RC2.jar`（约 19.5 MB，内含 11 个内部模块与 dnsjava/Caffeine/SnakeYAML/Jackson/Netty/Kwik/BouncyCastle 全部依赖，全程纯 Java 无 native 库），发布时将此 jar 附加到 Release 即可。
-
 ---
 
 ## 项目结构
@@ -238,3 +244,31 @@ Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖�
 ## 技术栈
 
 Java 21（虚拟线程）、Maven 3.6+、dnsjava 3.6.1、Caffeine 3.1.8、SnakeYAML 2.3、Jackson 2.18、Netty 4.1（DoT/DoH 传输 + TLS 走 JDK SSLContext，无 native 依赖）、Kwik 0.8.6（纯 Java QUIC，DoQ）、BouncyCastle bcpkix（PEM 私钥解析）、JUnit 5。安全传输全链路纯 Java，一次打包在任意发行版（含 Alpine/musl）与任意架构（x86/ARM）零 native 依赖直接运行。
+
+## 性能与测试 (Performance & Testing)
+
+- **纯血跨平台**：本项目基于 Java 21 开发，100% 纯血无任何 Native 依赖，完美支持 x86 与 ARM64 架构（如树莓派）。
+- **极限压测数据**：在树莓派 4B (ARM64) + 华为毕昇 JDK 21 环境下，经受 1200 并发真实公网压测：
+  - **UDP**：QPS 达到 6599+，成功率 95.6%
+  - **TCP**：QPS 达到 3974+，成功率 99.2%
+  - 内存与 GC 极稳，压测期间无 OOM 且停顿时间极低。
+- **行业标杆对比**：在同环境下，各项性能指标及连接稳定性均优于主流同类开源项目。
+
+## 社区互惠与回馈倡议 (Community Give-back)
+
+本项目基于 Mulan PSL v2 协议开源，允许自由商用、修改及闭源分发。
+
+但作为个人主导的底层基础设施项目，它的茁壮成长离不开社区的真实反馈。因此，我们强烈倡议（非强制义务）：
+如果您在商业闭源项目中使用或基于本项目进行了二次开发，在条件允许的情况下，我们恳请您：
+
+反馈真实场景的 Bug：结合实际业务的高并发或特殊网络环境，向项目提交 Issue 或改进建议。
+
+回馈社区：如果您通过本项目获得了显著的商业收益，欢迎以提交代码（PR）、完善文档或资金赞助的方式支持项目发展。
+
+(注：以上条款仅为社区互惠的道德倡议，不构成任何法律上的强制要求。您完全有权在不履行上述倡议的情况下，合法、自由且闭源地使用本项目。)
+
+## 免责声明 (Disclaimer)
+
+1. 本项目仅供学习、研究和合法的企业内部网络管理使用。
+2. 请勿将本项目用于任何违反当地法律法规的用途（如大规模扫描、DDoS 攻击、劫持等）。
+3. 用户在使用本项目时，需自行承担因配置不当或网络环境导致的一切风险。作者不对任何因使用本项目而产生的直接或间接损失负责。

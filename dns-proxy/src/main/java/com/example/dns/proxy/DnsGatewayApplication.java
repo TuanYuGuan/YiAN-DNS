@@ -1,6 +1,5 @@
 package com.example.dns.proxy;
 
-import com.example.dns.api.DnsRequest;
 
 import com.example.dns.cache.CachingDnsCacheProvider;
 import com.example.dns.cache.DnsCache;
@@ -9,15 +8,14 @@ import com.example.dns.config.DnsConfig;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.config.RetentionFormatter;
 import com.example.dns.core.codec.DnsjavaCodec;
-import com.example.dns.filter.FilterDecision;
 import com.example.dns.filter.FilterEngine;
-import com.example.dns.filter.FilterResult;
+import com.example.dns.filter.ReloadableFilterEngine;
 import com.example.dns.filter.UserAwareFilterEngine;
 import com.example.dns.filter.client.ClientProfile;
-import com.example.dns.filter.client.ClientProfileRegistry;
 import com.example.dns.filter.parse.RuleParser;
 import com.example.dns.filter.rule.FilterRule;
 import com.example.dns.filter.rule.FilterRuleGroup;
+import com.example.dns.filter.rule.RewriteCycleDetector;
 import com.example.dns.filter.rule.RuleGroupType;
 import com.example.dns.logging.QueryLogConfig;
 import com.example.dns.logging.QueryLogService;
@@ -52,9 +50,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -74,15 +74,19 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private final List<Path> configFiles;
     private final Path ruleFilePath;
     private final long gracePeriodMs;
+    private final boolean exitOnShutdown;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean restartPending = new AtomicBoolean();
+    private final AtomicBoolean shutdownPending = new AtomicBoolean();
 
     private DnsConfigManager configManager;
     private MetricsRegistry metrics;
     private ConnectionsTracker connections;
     private QueryLogService queryLog;
     private List<DnsPlugin> plugins = List.of();
-    private DelegatingFilterEngine filterEngine;
+    private ReloadableFilterEngine filterEngine;
+    private FilterReloadCoordinator filterReload;
     private DnsCache cache;
     private UpstreamForwarder forwarder;
     private RuleService ruleService;
@@ -101,6 +105,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         this.configFiles = List.copyOf(builder.configFiles);
         this.ruleFilePath = builder.ruleFilePath;
         this.gracePeriodMs = builder.gracePeriodMs;
+        this.exitOnShutdown = builder.exitOnShutdown;
     }
 
     public static Builder builder() {
@@ -148,10 +153,19 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     .resolve("filters").resolve("user-rules.tsv");
             ruleService = new RuleService(rulesPath);
 
-            // 6. 过滤引擎：全局名单 + 按客户端名单 + 动态规则；
-            //    委托包装以便规则变更时原子替换引擎实例
-            filterEngine = new DelegatingFilterEngine(buildFilterEngine(config, ruleService));
-            ruleService.onChange(() -> filterEngine.swap(buildFilterEngine(configManager.current(), ruleService)));
+            // 6. 过滤引擎：全局/客户端名单 + 动态规则（本地文本 + 远程下载快照）；
+            //    ReloadableFilterEngine 内部 AtomicReference，规则变更在旁路线程原子替换
+            filterEngine = new ReloadableFilterEngine(buildFilterEngine(config, ruleService));
+            List<Path> watchedConfigs = new ArrayList<>(configFiles);
+            if (!watchedConfigs.contains(persistFile)) {
+                watchedConfigs.add(persistFile);
+            }
+            filterReload = new FilterReloadCoordinator(configManager, watchedConfigs,
+                    ruleService, filterEngine, cfg -> buildFilterEngine(cfg, ruleService));
+            filterReload.start();
+            ruleService.onChange(() -> filterReload.requestRebuild("rules-changed"));
+            // 覆盖 RuleService 构造期已完成的远程缓存加载/快速下载竞态
+            filterReload.requestRebuild("startup");
 
             // 7. 缓存（enabled=false 时为 null，流水线自动跳过）
             cache = initCache(config.cache());
@@ -197,6 +211,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
             configManager.addListener("upstream", (section, cfg) -> applyUpstreams(cfg));
             configManager.addListener("cache", (section, cfg) -> applyCache(cfg));
             configManager.addListener("server", (section, cfg) -> applyServer(cfg));
+            configManager.addListener("filter", (section, cfg) -> {
+                if (filterReload != null) {
+                    filterReload.requestRebuild("config.filter");
+                }
+            });
 
             // 12. Web 管理面：独立端口独立线程池，enabled=false 时不启动
             initWebAdmin(config.web());
@@ -228,6 +247,22 @@ public final class DnsGatewayApplication implements AutoCloseable {
             } catch (RuntimeException e) {
                 System.err.println("[WARN] 关闭 Web 管理端失败: " + e.getMessage());
             }
+        }
+        if (filterReload != null) {
+            try {
+                filterReload.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭过滤热更新协调器失败: " + e.getMessage());
+            }
+            filterReload = null;
+        }
+        if (ruleService != null) {
+            try {
+                ruleService.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭规则服务失败: " + e.getMessage());
+            }
+            ruleService = null;
         }
         if (doqServer != null) {
             try {
@@ -293,6 +328,62 @@ public final class DnsGatewayApplication implements AutoCloseable {
         if (started.get()) {
             System.out.println("DNS 服务已优雅关闭");
         }
+        started.set(false);
+    }
+
+    /**
+     * Web“重启服务”入口：先返回 API 响应，再在旁路虚拟线程关闭并重新装配全部组件。
+     * 重启会重新读取配置文件、重新绑定端口；期间 DNS 有短暂中断。
+     */
+    public void requestRestart() {
+        if (!started.get() || !restartPending.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofVirtual().name("dns-gateway-restart", 0).start(() -> {
+            try {
+                Thread.sleep(300);
+                synchronized (this) {
+                    close();
+                    closed.set(false);
+                    start();
+                }
+                System.out.println("[HOT] DNS 服务重启完成");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                System.err.println("[WARN] DNS 服务重启失败: " + e.getMessage());
+            } finally {
+                restartPending.set(false);
+            }
+        });
+    }
+
+    /** 同步重启（测试/嵌入调用）；Web API 使用 {@link #requestRestart()} 异步入口。 */
+    public synchronized void restart() throws ConfigValidationException, GatewayStartupException {
+        if (!started.get()) {
+            throw new IllegalStateException("DNS 服务未启动，无法重启");
+        }
+        close();
+        closed.set(false);
+        start();
+    }
+
+    /** Web“关闭服务”入口：先返回 API 响应，再优雅关闭；main 模式下关闭后退出 JVM。 */
+    public void requestShutdown() {
+        if (!shutdownPending.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofVirtual().name("dns-gateway-shutdown-request", 0).start(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            close();
+            if (exitOnShutdown) {
+                System.exit(0);
+            }
+        });
     }
 
     public DnsConfigManager configManager() {
@@ -656,6 +747,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .ruleService(ruleService)
                 .cache(cache)
                 .connectionTracker(connections)
+                .restartHandler(this::requestRestart)
+                .shutdownHandler(this::requestShutdown)
                 .build();
         try {
             webAdmin.start();
@@ -690,13 +783,20 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private FilterEngine buildFilterEngine(DnsConfig config, RuleService dynamicRules) {
         UserAwareFilterEngine.Builder builder = UserAwareFilterEngine.builder();
         DnsConfig.FilterConfig filter = config.filter();
-        addGlobalGroups(builder, filter);
+        RuleService.Snapshot snapshot = dynamicRules.snapshot();
+        List<FilterRule> dynamicRewrites = addGlobalGroups(builder, filter, snapshot.rewriteRules());
         addClientGroups(builder, filter.clients());
-        addDynamicGroups(builder, dynamicRules);
+        addDynamicGroups(builder, snapshot, dynamicRewrites);
         return builder.build();
     }
 
-    private void addGlobalGroups(UserAwareFilterEngine.Builder builder, DnsConfig.FilterConfig filter) {
+    /**
+     * 全局组装配。重写规则在全局与动态规则之间做一次跨组环路检测，
+     * 避免 a→b（全局）与 b→a（动态）形成客户端可触发的 CNAME 死循环。
+     */
+    private List<FilterRule> addGlobalGroups(UserAwareFilterEngine.Builder builder,
+                                             DnsConfig.FilterConfig filter,
+                                             List<FilterRule> dynamicRewrites) {
         FilterRuleGroup blocklist = FilterRuleGroup.builder("global-blocklist")
                 .type(RuleGroupType.BLOCKLIST)
                 .addRules(loadRules(filter.blocklistPaths(), "全局黑名单"))
@@ -711,12 +811,44 @@ public final class DnsGatewayApplication implements AutoCloseable {
         if (allowlist.ruleCount() > 0) {
             builder.addGroup(allowlist);
         }
+        List<FilterRule> globalRewrites = loadRules(filter.rewritePaths(), "全局重写");
+        List<FilterRule> allRewrites = new ArrayList<>(globalRewrites);
+        allRewrites.addAll(dynamicRewrites);
+        RewriteCycleDetector.SanitizeResult combined = RewriteCycleDetector.sanitize(allRewrites);
+        for (String warning : combined.warnings()) {
+            System.err.println("[WARN] 重写规则 " + warning);
+        }
+        List<FilterRule> safeGlobal = retain(globalRewrites, combined.rules());
+        List<FilterRule> safeDynamic = retain(dynamicRewrites, combined.rules());
         FilterRuleGroup rewrites = FilterRuleGroup.builder("global-rewrites")
                 .type(RuleGroupType.REWRITE)
-                .addRules(loadRules(filter.rewritePaths(), "全局重写"))
+                .addRules(safeGlobal)
                 .build();
+        logWarnings("全局重写", rewrites);
         if (rewrites.ruleCount() > 0) {
             builder.addGroup(rewrites);
+        }
+        return safeDynamic;
+    }
+
+    /** 只保留仍存在于全局清洗结果中的原规则，保持来源组归属。 */
+    private static List<FilterRule> retain(List<FilterRule> original, List<FilterRule> safe) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (FilterRule rule : safe) {
+            keys.add(rule.dedupKey());
+        }
+        List<FilterRule> result = new ArrayList<>();
+        for (FilterRule rule : original) {
+            if (keys.contains(rule.dedupKey())) {
+                result.add(rule);
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static void logWarnings(String label, FilterRuleGroup group) {
+        for (String warning : group.warnings()) {
+            System.err.println("[WARN] " + label + " " + warning);
         }
     }
 
@@ -745,20 +877,30 @@ public final class DnsGatewayApplication implements AutoCloseable {
         }
     }
 
-    private void addDynamicGroups(UserAwareFilterEngine.Builder builder, RuleService dynamicRules) {
+    private void addDynamicGroups(UserAwareFilterEngine.Builder builder,
+                                  RuleService.Snapshot snapshot,
+                                  List<FilterRule> safeRewrites) {
         FilterRuleGroup block = FilterRuleGroup.builder("dynamic-blocklist")
                 .type(RuleGroupType.BLOCKLIST)
-                .addRules(dynamicRules.blockRules())
+                .addRules(snapshot.blockRules())
                 .build();
         if (block.ruleCount() > 0) {
             builder.addGroup(block);
         }
         FilterRuleGroup allow = FilterRuleGroup.builder("dynamic-allowlist")
                 .type(RuleGroupType.ALLOWLIST)
-                .addRules(dynamicRules.allowRules())
+                .addRules(snapshot.allowRules())
                 .build();
         if (allow.ruleCount() > 0) {
             builder.addGroup(allow);
+        }
+        FilterRuleGroup rewrites = FilterRuleGroup.builder("dynamic-rewrites")
+                .type(RuleGroupType.REWRITE)
+                .addRules(safeRewrites)
+                .build();
+        logWarnings("动态重写", rewrites);
+        if (rewrites.ruleCount() > 0) {
+            builder.addGroup(rewrites);
         }
     }
 
@@ -901,6 +1043,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         private List<Path> configFiles = List.of();
         private Path ruleFilePath;
         private long gracePeriodMs = 500;
+        private boolean exitOnShutdown = true;
 
         public Builder configFiles(List<Path> configFiles) {
             this.configFiles = configFiles == null ? List.of() : configFiles;
@@ -914,6 +1057,12 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
         public Builder gracePeriodMs(long gracePeriodMs) {
             this.gracePeriodMs = Math.max(0, gracePeriodMs);
+            return this;
+        }
+
+        /** 是否在“关闭服务”后退出 JVM；测试/嵌入模式可关闭。 */
+        public Builder exitOnShutdown(boolean exitOnShutdown) {
+            this.exitOnShutdown = exitOnShutdown;
             return this;
         }
 
@@ -963,32 +1112,4 @@ public final class DnsGatewayApplication implements AutoCloseable {
         }
     }
 
-    /** 过滤引擎委托：规则变更时原子替换内部引擎，流水线持有本包装器引用不变。 */
-    static final class DelegatingFilterEngine implements FilterEngine {
-
-        private volatile FilterEngine delegate;
-
-        DelegatingFilterEngine(FilterEngine delegate) {
-            this.delegate = delegate;
-        }
-
-        void swap(FilterEngine next) {
-            this.delegate = next;
-        }
-
-        @Override
-        public FilterDecision evaluate(String normalizedQname) {
-            return delegate.evaluate(normalizedQname);
-        }
-
-        @Override
-        public FilterResult evaluate(DnsRequest request) {
-            return delegate.evaluate(request);
-        }
-
-        @Override
-        public void reload() {
-            delegate.reload();
-        }
-    }
 }
