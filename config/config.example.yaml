@@ -26,6 +26,11 @@ server:
     enabled: false
     port: 853
 
+yianlink:                   # YiAN-Link 私有应用层传输（仅搬运加密 DNS 报文，不做解析/缓存/过滤）
+  enabled: false            # 启用后监听 TCP，需重启服务生效
+  port: 6833                # 默认 6833，不得与明文 TCP / DoT / DoH 端口冲突
+  psk: ""                   # 256 位 Base64 预共享密钥（解码后 32 字节），enabled=true 时必填
+
 upstreams:                  # 上游 DNS
   - address: 223.5.5.5      # 阿里 DNS
     protocol: UDP           # UDP / TCP / DOT / DOH

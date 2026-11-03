@@ -7,6 +7,7 @@ import com.example.dns.config.ConfigValidationException;
 import com.example.dns.config.DnsConfig;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.config.RetentionFormatter;
+import com.example.dns.config.YiANLinkConfig;
 import com.example.dns.core.codec.DnsjavaCodec;
 import com.example.dns.filter.FilterEngine;
 import com.example.dns.filter.ReloadableFilterEngine;
@@ -33,6 +34,8 @@ import com.example.dns.proxy.secure.DoTServer;
 import com.example.dns.proxy.secure.TlsMaterial;
 import com.example.dns.proxy.secure.TlsMaterialLoader;
 import com.example.dns.proxy.secure.TlsSecurityPolicy;
+import com.example.dns.proxy.yianlink.YiANLinkCrypto;
+import com.example.dns.proxy.yianlink.YiANLinkServer;
 import com.example.dns.upstream.LoadBalanceStrategy;
 import com.example.dns.upstream.UpstreamConfig;
 import com.example.dns.upstream.UpstreamEndpoint;
@@ -99,6 +102,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private DoTServer dotServer;
     private DoHServer dohServer;
     private DoQServer doqServer;
+    private YiANLinkServer yianLinkServer;
     private WebAdminServer webAdmin;
 
     private DnsGatewayApplication(Builder builder) {
@@ -205,6 +209,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // 11. 安全传输：DoT/DoH/DoQ 按配置启用；三协议任一启用时加载一次证书共享
             initSecureTransports(config, handler);
 
+            // 11.1 YiAN-Link 私有传输：只解密/加密搬运 DNS 报文，业务交给 handler
+            initYiANLink(config, handler);
+
             // 11.1 运行期热更新监听：上游/缓存即时生效，协议监听热启停
             appliedConfig = config;
             configManager.addListener("upstreams", (section, cfg) -> applyUpstreams(cfg));
@@ -284,6 +291,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
             } catch (RuntimeException e) {
                 System.err.println("[WARN] 关闭 DoT 监听失败: " + e.getMessage());
             }
+        }
+        if (yianLinkServer != null) {
+            try {
+                yianLinkServer.stop();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 YiAN-Link 监听失败: " + e.getMessage());
+            }
+            yianLinkServer = null;
         }
         if (udpServer != null) {
             try {
@@ -424,6 +439,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     public DoQServer doqServer() {
         return doqServer;
+    }
+
+    public YiANLinkServer yianLinkServer() {
+        return yianLinkServer;
     }
 
     public WebAdminServer webAdmin() {
@@ -727,6 +746,28 @@ public final class DnsGatewayApplication implements AutoCloseable {
         }
     }
 
+/**
+     * YiAN-Link 私有传输装配：把解密后的 DNS 报文连同真实 TCP 客户端地址交给既有 DnsServerHandler，
+     * 传输层本身不参与解析/缓存/过滤；配置未启用时不监听。
+     */
+    private void initYiANLink(DnsConfig config, DnsServerHandler handler) {
+        YiANLinkConfig link = config.yianlink();
+        if (!link.enabled()) {
+            return;
+        }
+        byte[] psk = YiANLinkCrypto.presharedKey(link.psk());
+        YiANLinkServer server = new YiANLinkServer(
+                new InetSocketAddress(config.server().bindAddress(), link.port()),
+                psk,
+                (payload, clientIp) -> handler.process(payload, clientIp, "YIANLINK"));
+        try {
+            server.start();
+        } catch (IOException e) {
+            throw new PortInUseException("YiAN-Link", link.port(), e);
+        }
+        yianLinkServer = server;
+    }
+
     /** 仅在用户显式开启兼容且确有安全协议启用时放宽 TLS_RSA_*；其余情况保持 JDK 默认封杀。 */
     private static void applyTlsCompatPolicy(DnsConfig config) {
         DnsConfig.ServerConfig server = config.server();
@@ -949,6 +990,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 + dohClientUrl(config)));
         System.out.println("  DoQ      : " + (doqServer == null ? "已禁用"
                 : doqServer.localAddress() + secureClientHint(config, "doq", config.server().doq().port())));
+        System.out.println("  YiANLink : " + (yianLinkServer == null ? "已禁用"
+                : yianLinkServer.localAddress()));
         System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用"
                 : config.web().bindAddress() + ":" + webAdmin.port()));
         System.out.println("  上游数量 : " + config.upstreams().size()

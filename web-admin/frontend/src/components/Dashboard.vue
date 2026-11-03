@@ -179,7 +179,7 @@ const topBlockedOption = computed(() =>
   ])
 )
 
-const protocolColors = ['#3b82f6', '#8b5cf6', '#10b981', '#f59e0b', '#ef4444']
+const protocolColors = ['#3b82f6', '#8b5cf6', '#10b981', '#f59e0b', '#ef4444', '#14b8a6']
 const protocolsOption = computed(() => ({
   tooltip: { trigger: 'item', formatter: '{b}: {c}（{d}%）' },
   legend: { bottom: 4, itemWidth: 12, itemHeight: 12, textStyle: { color: '#475569' } },

@@ -22,12 +22,52 @@ public final class ConfigValidator {
         validateServer(config.server(), errors);
         validateStorage(config.storage(), errors);
         validateSecureTransports(config.server(), errors);
+        validateYiANLink(config, errors);
         validateUpstreams(config.upstreams(), errors);
         validateUpstreamPolicy(config.upstream(), errors);
         validateFilter(config.filter(), errors);
         validateCache(config.cache(), errors);
         validateLogging(config.logging(), errors);
         validateWeb(config.web(), errors);
+    }
+
+    /**
+     * YiAN-Link 校验：启用时端口合法、PSK 必须为 256 位 Base64，
+     * 且不得与既有 TCP 监听（明文 TCP / DoT / DoH）端口冲突。
+     */
+    private static void validateYiANLink(DnsConfig config, List<ConfigError> errors) {
+        YiANLinkConfig link = config.yianlink();
+        if (!link.enabled()) {
+            return;
+        }
+        validatePort("yianlink.port", link.port(), false, errors);
+        if (link.psk().isBlank()) {
+            errors.add(new ConfigError("yianlink.psk",
+                    "启用 YiAN-Link 时必须配置 256 位 Base64 预共享密钥"));
+        } else {
+            try {
+                byte[] raw = java.util.Base64.getDecoder().decode(link.psk());
+                if (raw.length != 32) {
+                    errors.add(new ConfigError("yianlink.psk",
+                            "PSK 必须为 256 位（Base64 解码后 32 字节），当前 " + raw.length * 8 + " 位"));
+                }
+            } catch (IllegalArgumentException e) {
+                errors.add(new ConfigError("yianlink.psk", "PSK 不是合法的 Base64 文本"));
+            }
+        }
+        DnsConfig.ServerConfig server = config.server();
+        if (server.tcpPort() > 0 && link.port() == server.tcpPort()) {
+            errors.add(new ConfigError("yianlink.port",
+                    "YiAN-Link 与 server.tcpPort 均为 TCP 监听且端口相同: " + link.port()));
+        }
+        if (server.dot().enabled() && link.port() == server.dot().port()) {
+            errors.add(new ConfigError("yianlink.port",
+                    "YiAN-Link 与 DoT 均为 TCP 监听且端口相同: " + link.port()));
+        }
+        if (server.doh().enabled() && link.port() == server.doh().port()) {
+            errors.add(new ConfigError("yianlink.port",
+                    "YiAN-Link 与 DoH 均为 TCP 监听且端口相同: " + link.port()));
+        }
     }
 
     private static void validateStorage(DnsConfig.StorageConfig storage, List<ConfigError> errors) {

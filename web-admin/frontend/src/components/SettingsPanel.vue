@@ -378,6 +378,24 @@
         <el-input-number v-model="protocol.tcpPort" :min="1" :max="65535"
                          controls-position="right" :disabled="!protocol.tcpEnabled" class="port-input" />
       </el-form-item>
+      <el-form-item label="YiANLink">
+        <el-switch v-model="protocol.yianLinkEnabled" />
+        <span class="time-hint">YiAN-Link 私有传输（AES-256-GCM + PSK，无需证书）</span>
+      </el-form-item>
+      <template v-if="protocol.yianLinkEnabled">
+        <el-form-item label="YiANLink 端口">
+          <el-input-number v-model="protocol.yianLinkPort" :min="1" :max="65535"
+                           controls-position="right" class="port-input" />
+        </el-form-item>
+        <el-form-item label="预共享密钥">
+          <div class="psk-row">
+            <el-input v-model="protocol.yianLinkPsk" type="password" show-password
+                      placeholder="256 位 Base64（32 字节）" class="system-input" />
+            <el-button size="small" @click="generateYianLinkPsk">随机生成</el-button>
+          </div>
+          <div class="time-hint psk-hint">客户端需配置同一密钥；保存后需重启服务才会建立监听</div>
+        </el-form-item>
+      </template>
       <el-form-item label="加密DNS">
         <el-switch v-model="protocol.secureEnabled" />
         <span class="time-hint">DoT / DoH / DoQ（需提供证书与私钥）</span>
@@ -425,6 +443,7 @@
       <div class="form-tip notes">
         协议开关与端口保存后立即重建监听；切换瞬间可能有短暂中断，失败时自动回滚到上一套配置。
         所有设置会写入配置文件，重启后自动沿用。若 UDP 与 TCP 均关闭将无法保存（至少启用一种）。
+        YiANLink 监听仅在服务启动时装配，修改开关、端口或密钥后需重启服务生效。
         老旧客户端兼容关闭时立即生效，开启需重启服务完全生效。
       </div>
     </el-form>
@@ -632,6 +651,9 @@ const protocol = reactive({
   udpPort: 53,
   tcpEnabled: true,
   tcpPort: 53,
+  yianLinkEnabled: false,
+  yianLinkPort: 6833,
+  yianLinkPsk: '',
   secureEnabled: false,
   hostname: '',
   minTlsVersion: 'TLSv1.2',
@@ -736,6 +758,10 @@ async function loadAll() {
     const tcpPort = Number(server.tcpPort ?? 0)
     protocol.tcpEnabled = tcpPort > 0
     protocol.tcpPort = tcpPort > 0 ? tcpPort : 53
+    const yianLink = cfg.yianlink || {}
+    protocol.yianLinkEnabled = yianLink.enabled === true
+    protocol.yianLinkPort = Number(yianLink.port ?? 6833)
+    protocol.yianLinkPsk = yianLink.psk || ''
     protocol.secureEnabled = Boolean(server.dot?.enabled || server.doh?.enabled || server.doq?.enabled)
     protocol.hostname = server.hostname || ''
     protocol.minTlsVersion = server.tls?.minVersion || 'TLSv1.2'
@@ -904,6 +930,10 @@ function onMinTlsVersionChange(value) {
 }
 
 async function saveProtocol() {
+  if (protocol.yianLinkEnabled && !isValidYianLinkPsk(protocol.yianLinkPsk)) {
+    ElMessage.error('YiANLink 预共享密钥必须是 256 位（Base64 编码的 32 字节）')
+    return
+  }
   const patch = {
     server: {
       udpEnabled: protocol.udpEnabled,
@@ -921,20 +951,47 @@ async function saveProtocol() {
       dot: { enabled: protocol.secureEnabled, port: Number(protocol.dotPort) || 853 },
       doh: { enabled: protocol.secureEnabled, port: Number(protocol.dohPort) || 443 },
       doq: { enabled: protocol.secureEnabled, port: Number(protocol.doqPort) || 853 }
+    },
+    yianlink: {
+      enabled: protocol.yianLinkEnabled,
+      port: Number(protocol.yianLinkPort) || 6833,
+      psk: (protocol.yianLinkPsk || '').trim()
     }
   }
   saving.protocol = true
   try {
     await saveConfig(patch)
-    ElMessage.success(protocol.legacyRsaCompat
+    const message = protocol.legacyRsaCompat
       ? 'DNS 协议配置已保存：老旧客户端兼容将在重启服务后完全生效'
-      : 'DNS 协议配置已保存到配置文件并立即生效')
+      : 'DNS 协议配置已保存到配置文件并立即生效'
+    ElMessage.success(protocol.yianLinkEnabled
+      ? message + '；YiANLink 监听需重启服务后生效'
+      : message)
   } catch (e) {
     console.error('[DNS控制台] 保存 DNS 协议失败:', e)
     ElMessage.error('保存失败：' + e.message)
   } finally {
     saving.protocol = false
   }
+}
+
+function isValidYianLinkPsk(value) {
+  try {
+    return atob(String(value || '').trim()).length === 32
+  } catch {
+    return false
+  }
+}
+
+function generateYianLinkPsk() {
+  const bytes = new Uint8Array(32)
+  crypto.getRandomValues(bytes)
+  let binary = ''
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte)
+  }
+  protocol.yianLinkPsk = btoa(binary)
+  ElMessage.success('已生成 256 位 PSK，请同步配置到客户端')
 }
 
 async function confirmClear(kind) {
@@ -1395,6 +1452,17 @@ onBeforeUnmount(stopSystemInfoPolling)
   margin: 0 10px 0 18px;
   color: #64748b;
   font-size: 13px;
+}
+.psk-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+.psk-hint {
+  margin: 6px 0 0;
+  color: #64748b;
+  font-size: 12px;
 }
 .upstream-block {
   width: 100%;

@@ -25,7 +25,16 @@ public final class MetricsController {
             "dns.query.filter.respond", "dns.response.dropped",
             "dns.upstream.queries");
 
-    private static final List<String> PROTOCOLS = List.of("UDP", "TCP", "DoT", "DoH", "DoQ");
+    private static final List<ProtocolCounter> PROTOCOLS = List.of(
+            new ProtocolCounter("UDP", "UDP"),
+            new ProtocolCounter("TCP", "TCP"),
+            new ProtocolCounter("DoT", "DoT"),
+            new ProtocolCounter("DoH", "DoH"),
+            new ProtocolCounter("DoQ", "DoQ"),
+            new ProtocolCounter("YiANLink", "YIANLINK"));
+
+    private record ProtocolCounter(String label, String metricKey) {
+    }
 
     private final MetricsRegistry metrics;
     private final QueryLogService queryLog;
@@ -72,7 +81,7 @@ public final class MetricsController {
 
         List<MetricsDto.ProtocolCountDto> protocols = PROTOCOLS.stream()
                 .map(p -> new MetricsDto.ProtocolCountDto(
-                        p, metrics.getCounterValue("dns.protocol{" + p + "}")))
+                        p.label(), metrics.getCounterValue("dns.protocol{" + p.metricKey() + "}")))
                 .filter(p -> p.value() > 0)
                 .toList();
 

@@ -109,6 +109,12 @@ final class ConfigMapping {
                 web.getString("adminUsername", defaults.web().adminUsername()),
                 web.getString("adminPassword", defaults.web().adminPassword()));
 
+        ConfigNode yianLink = tree.node("yianlink");
+        YiANLinkConfig yianLinkConfig = new YiANLinkConfig(
+                yianLink.getBoolean("enabled", defaults.yianlink().enabled()),
+                yianLink.getInt("port", defaults.yianlink().port()),
+                yianLink.getString("psk", defaults.yianlink().psk()));
+
         Object plugins = tree.topLevel("plugins");
         Map<String, Object> pluginSection;
         if (plugins instanceof Map<?, ?> map) {
@@ -120,7 +126,7 @@ final class ConfigMapping {
         }
 
         return new DnsConfig(serverConfig, storageConfig, upstreams, upstreamPolicy, filterConfig,
-                cacheConfig, loggingConfig, webConfig, pluginSection);
+                cacheConfig, loggingConfig, webConfig, yianLinkConfig, pluginSection);
     }
 
     /**

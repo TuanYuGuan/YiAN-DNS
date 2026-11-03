@@ -20,6 +20,7 @@ public record DnsConfig(
         CacheConfig cache,
         LoggingConfig logging,
         WebConfig web,
+        YiANLinkConfig yianlink,
         Map<String, Object> plugins
 ) {
     public DnsConfig {
@@ -31,14 +32,24 @@ public record DnsConfig(
         cache = cache == null ? CacheConfig.defaults() : cache;
         logging = logging == null ? LoggingConfig.defaults() : logging;
         web = web == null ? WebConfig.defaults() : web;
+        yianlink = yianlink == null ? YiANLinkConfig.defaults() : yianlink;
         plugins = plugins == null ? Map.of() : Map.copyOf(plugins);
+    }
+
+    /** 旧 9 参构造器：YiAN-Link 默认关闭。 */
+    public DnsConfig(ServerConfig server, StorageConfig storage, List<UpstreamEntry> upstreams,
+                     UpstreamPolicy upstream, FilterConfig filter, CacheConfig cache,
+                     LoggingConfig logging, WebConfig web, Map<String, Object> plugins) {
+        this(server, storage, upstreams, upstream, filter, cache, logging, web,
+                YiANLinkConfig.defaults(), plugins);
     }
 
     /** 旧 8 参构造器：上游查询方式回退默认轮询。 */
     public DnsConfig(ServerConfig server, StorageConfig storage, List<UpstreamEntry> upstreams,
                      FilterConfig filter, CacheConfig cache, LoggingConfig logging, WebConfig web,
                      Map<String, Object> plugins) {
-        this(server, storage, upstreams, UpstreamPolicy.defaults(), filter, cache, logging, web, plugins);
+        this(server, storage, upstreams, UpstreamPolicy.defaults(), filter, cache, logging, web,
+                YiANLinkConfig.defaults(), plugins);
     }
 
     public DnsConfig(ServerConfig server, List<UpstreamEntry> upstreams,
@@ -61,7 +72,7 @@ public record DnsConfig(
         return new DnsConfig(ServerConfig.defaults(), StorageConfig.defaults(),
                 List.of(UpstreamEntry.defaults()), UpstreamPolicy.defaults(),
                 FilterConfig.defaults(), CacheConfig.defaults(), LoggingConfig.defaults(),
-                WebConfig.defaults(), Map.of());
+                WebConfig.defaults(), YiANLinkConfig.defaults(), Map.of());
     }
 
     public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
@@ -465,6 +476,11 @@ public record DnsConfig(
         webNode.put("adminUsername", web.adminUsername());
         webNode.put("adminPassword", web.adminPassword());
         tree.put("web", webNode);
+        Map<String, Object> yianLinkNode = new LinkedHashMap<>();
+        yianLinkNode.put("enabled", yianlink.enabled());
+        yianLinkNode.put("port", yianlink.port());
+        yianLinkNode.put("psk", yianlink.psk());
+        tree.put("yianlink", yianLinkNode);
         tree.put("plugins", new LinkedHashMap<>(plugins));
         return tree;
     }

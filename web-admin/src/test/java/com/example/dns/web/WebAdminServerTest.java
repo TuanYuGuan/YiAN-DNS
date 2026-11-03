@@ -244,6 +244,21 @@ class WebAdminServerTest {
     }
 
     @Test
+    void metricsIncludesYiANLinkProtocolShare() throws Exception {
+        metrics.incrementCounter("dns.protocol", "YIANLINK");
+        metrics.incrementCounter("dns.protocol", "YIANLINK");
+
+        Map<?, ?> body = json(get("/api/metrics"));
+        List<?> protocols = (List<?>) body.get("protocols");
+        Map<?, ?> link = protocols.stream()
+                .map(item -> (Map<?, ?>) item)
+                .filter(item -> "YiANLink".equals(item.get("name")))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("协议占比缺少 YiANLink: " + protocols));
+        assertEquals(2, ((Number) link.get("value")).intValue());
+    }
+
+    @Test
     void maintenanceEndpointsClearQueryLogAndStats() throws Exception {
         queryLog.append(new QueryLogEntry(1_700_000_000_010L, "10.0.0.9", "clear.example.", "A",
                 "NOERROR", false, false, "", 1, "", "UDP", ""));

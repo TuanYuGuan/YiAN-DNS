@@ -57,6 +57,11 @@
     "adminUsername": "admin",
     "adminPassword": "admin"
   },
+  "yianlink": {
+    "enabled": false,
+    "port": 6833,
+    "psk": ""
+  },
   "plugins": {
     "example-filter": {
       "enableStats": true,
