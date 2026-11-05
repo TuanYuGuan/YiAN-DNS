@@ -44,6 +44,15 @@ public final class CachingDnsCacheProvider implements DnsCacheProvider {
                         minTtlSeconds, maxTtlSeconds));
     }
 
+    /** 频率感知引擎：按域名访问频率在 [2/3, 1.75] 区间浮动 TTL。 */
+    public static CachingDnsCacheProvider frequency(int maxEntries, long defaultTtlSeconds,
+                                                    long negativeTtlSeconds,
+                                                    long minCacheTime, long maxCacheTime) {
+        return new CachingDnsCacheProvider(
+                new FrequencyAwareCache(maxEntries, defaultTtlSeconds, negativeTtlSeconds,
+                        minCacheTime, maxCacheTime));
+    }
+
     public DnsCache engine() {
         return cache;
     }

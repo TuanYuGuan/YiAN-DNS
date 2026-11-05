@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -82,16 +83,24 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
                 break;
             }
             int conn = connectionCount.incrementAndGet();
-            if (connections != null) {
-                connections.open("TCP");
+            try {
+                // 连接计数必须在连接线程内 open，保证与 finally 的 close 成对；
+                // 若线程启动失败（如线程创建受限），此处不 open，只需关闭 socket，计数不会被污染。
+                Thread.ofVirtual().name("dns-tcp-conn-" + conn).start(() -> serve(socket));
+            } catch (RuntimeException | Error e) {
+                closeQuietly(socket);
             }
-            Thread.ofVirtual().name("dns-tcp-conn-" + conn).start(() -> serve(socket));
         }
     }
 
     private void serve(Socket socket) {
-        InetSocketAddress client = (InetSocketAddress) socket.getRemoteSocketAddress();
+        boolean opened = false;
         try (socket) {
+            InetSocketAddress client = (InetSocketAddress) socket.getRemoteSocketAddress();
+            if (connections != null) {
+                connections.open("TCP");
+                opened = true;
+            }
             socket.setSoTimeout(30_000);
             DataInputStream in = new DataInputStream(socket.getInputStream());
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
@@ -119,12 +128,22 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
                 out.write(encoded);
                 out.flush();
             }
+        } catch (SocketTimeoutException e) {
+            // 读空闲超时：对端静默消失或半开连接，回收以释放连接计数
         } catch (IOException e) {
-            // 连接异常/超时：关闭
+            // 连接异常：关闭
         } finally {
-            if (connections != null) {
+            if (opened) {
                 connections.close("TCP");
             }
+        }
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // 清理路径忽略关闭异常
         }
     }
 }

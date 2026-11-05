@@ -1,5 +1,7 @@
 package com.example.dns.proxy.yianlink;
 
+import com.example.dns.metrics.ConnectionsTracker;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -8,6 +10,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,14 +28,24 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>容错：解密失败/非法帧长立即断开当前连接；时间戳超差的帧静默丢弃并继续读下一帧；
  * 业务返回 null 时不回包但连接保持。</p>
+ *
+ * <p>连接计数：注入 {@link ConnectionsTracker} 时按键 "YIANLINK" 追踪真实 TCP 活跃连接数
+ * （accept 时 open、连接结束时 close），与 TCP/DoT/DoH 共用同一份快照。</p>
  */
 public final class YiANLinkServer implements AutoCloseable {
+
+    /** 活跃连接追踪协议键：全大写无连字符，与查询计数键 dns.protocol{YIANLINK} 口径一致。 */
+    public static final String PROTOCOL = "YIANLINK";
+
+    public static final int DEFAULT_READ_TIMEOUT_MILLIS = 60_000;
 
     private static final int MIN_FRAME_BODY_BYTES = YiANLinkCrypto.IV_LENGTH + YiANLinkCrypto.TAG_BITS / 8;
 
     private final InetSocketAddress bindAddress;
     private final byte[] psk;
     private final YiANLinkHandler handler;
+    private final ConnectionsTracker connections;
+    private final int readTimeoutMillis;
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicLong connectionSequence = new AtomicLong();
@@ -40,12 +53,29 @@ public final class YiANLinkServer implements AutoCloseable {
     private volatile ServerSocket serverSocket;
 
     public YiANLinkServer(InetSocketAddress bindAddress, byte[] psk, YiANLinkHandler handler) {
+        this(bindAddress, psk, handler, null);
+    }
+
+    /** connections 为可选的活跃连接追踪器；传 null 时不计数（行为与注入前完全一致）。 */
+    public YiANLinkServer(InetSocketAddress bindAddress, byte[] psk, YiANLinkHandler handler,
+                          ConnectionsTracker connections) {
+        this(bindAddress, psk, handler, connections, DEFAULT_READ_TIMEOUT_MILLIS);
+    }
+
+    /** readTimeoutMillis 为单次读帧超时，超时即回收连接，用于清理静默消失的半开连接。 */
+    public YiANLinkServer(InetSocketAddress bindAddress, byte[] psk, YiANLinkHandler handler,
+                          ConnectionsTracker connections, int readTimeoutMillis) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         if (psk == null || psk.length != YiANLinkCrypto.PSK_LENGTH) {
             throw new IllegalArgumentException("PSK 必须为 256 位（32 字节）原始密钥");
         }
+        if (readTimeoutMillis <= 0) {
+            throw new IllegalArgumentException("读超时必须大于 0 毫秒");
+        }
         this.psk = psk.clone();
+        this.connections = connections;
+        this.readTimeoutMillis = readTimeoutMillis;
     }
 
     /** 绑定端口并启动虚拟线程 Accept 循环（非阻塞调用方线程）。 */
@@ -78,7 +108,15 @@ public final class YiANLinkServer implements AutoCloseable {
                 Socket client = socket.accept();
                 clients.add(client);
                 long id = connectionSequence.incrementAndGet();
-                Thread.ofVirtual().name("yianlink-conn-" + id).start(() -> handleConnection(client, id));
+                try {
+                    Thread.ofVirtual().name("yianlink-conn-" + id).start(() -> handleConnection(client, id));
+                } catch (RuntimeException | Error e) {
+                    clients.remove(client);
+                    closeQuietly(client);
+                    if (running.get()) {
+                        System.err.println("[WARN] YiAN-Link 无法启动连接线程 #" + id + ": " + e.getMessage());
+                    }
+                }
             } catch (SocketException e) {
                 if (running.get()) {
                     System.err.println("[WARN] YiAN-Link accept 异常: " + e.getMessage());
@@ -95,7 +133,11 @@ public final class YiANLinkServer implements AutoCloseable {
 
     private void handleConnection(Socket client, long id) {
         try (client) {
+            if (connections != null) {
+                connections.open(PROTOCOL);
+            }
             client.setTcpNoDelay(true);
+            client.setSoTimeout(readTimeoutMillis);
             InetSocketAddress clientIp = remoteAddress(client);
             InputStream in = client.getInputStream();
             OutputStream out = client.getOutputStream();
@@ -143,6 +185,8 @@ public final class YiANLinkServer implements AutoCloseable {
                 out.write(reply);
                 out.flush();
             }
+        } catch (SocketTimeoutException e) {
+            // 读空闲超时：对端已静默消失或池连接空闲，回收以释放连接计数
         } catch (SocketException e) {
             // stop() 关闭连接或客户端主动断开，属正常路径
         } catch (IOException e) {
@@ -151,6 +195,9 @@ public final class YiANLinkServer implements AutoCloseable {
             }
         } finally {
             clients.remove(client);
+            if (connections != null) {
+                connections.close(PROTOCOL);
+            }
         }
     }
 
@@ -182,6 +229,14 @@ public final class YiANLinkServer implements AutoCloseable {
     private static int readInt(byte[] in, int offset) {
         return ((in[offset] & 0xFF) << 24) | ((in[offset + 1] & 0xFF) << 16)
                 | ((in[offset + 2] & 0xFF) << 8) | (in[offset + 3] & 0xFF);
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // 清理路径忽略关闭异常
+        }
     }
 
     public InetSocketAddress localAddress() {

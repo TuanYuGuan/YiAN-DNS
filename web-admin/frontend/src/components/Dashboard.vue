@@ -120,7 +120,7 @@ const metrics = reactive({
   protocols: [],
   upstreams: []
 })
-const connections = reactive({ TCP: 0, DoT: 0, DoH: 0, totalActive: 0 })
+const connections = reactive({ TCP: 0, DoT: 0, DoH: 0, YiANLink: 0, totalActive: 0 })
 
 let timer = null
 
@@ -137,6 +137,7 @@ const connectionCards = computed(() => [
   { name: 'TCP 活跃连接', value: connections.TCP || 0 },
   { name: 'DoT 活跃连接', value: connections.DoT || 0 },
   { name: 'DoH 活跃连接', value: connections.DoH || 0 },
+  { name: 'YiANLink 连接', value: connections.YiANLink || 0 },
   { name: '总活跃连接', value: connections.totalActive || 0 }
 ])
 
@@ -294,6 +295,7 @@ async function fetchData() {
       connections.TCP = Number(connData.active?.TCP || 0)
       connections.DoT = Number(connData.active?.DoT || 0)
       connections.DoH = Number(connData.active?.DoH || 0)
+      connections.YiANLink = Number(connData.active?.YIANLINK || connData.yianLinkConnections || 0)
       connections.totalActive = Number(connData.totalActive || 0)
     }
     online.value = true

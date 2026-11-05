@@ -665,9 +665,20 @@ public final class DnsGatewayApplication implements AutoCloseable {
         if (!cacheConfig.enabled()) {
             return null;
         }
+        if (isFrequencyEngineSelected()) {
+            return CachingDnsCacheProvider.frequency(cacheConfig.maxEntries(),
+                    cacheConfig.defaultTtlSeconds(), cacheConfig.negativeTtlSeconds(),
+                    cacheConfig.minTtlSeconds(), cacheConfig.maxTtlSeconds()).engine();
+        }
         return CachingDnsCacheProvider.caffeine(cacheConfig.maxEntries(),
                 cacheConfig.defaultTtlSeconds(), cacheConfig.negativeTtlSeconds(),
                 cacheConfig.minTtlSeconds(), cacheConfig.maxTtlSeconds()).engine();
+    }
+
+    /** 缓存引擎选择：默认 caffeine；设置 -Ddns.cache.engine=frequency 启用频率感知引擎。 */
+    private static boolean isFrequencyEngineSelected() {
+        String engine = System.getProperty("dns.cache.engine", "caffeine");
+        return "frequency".equalsIgnoreCase(engine.trim());
     }
 
     private UpstreamForwarder buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
@@ -759,7 +770,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
         YiANLinkServer server = new YiANLinkServer(
                 new InetSocketAddress(config.server().bindAddress(), link.port()),
                 psk,
-                (payload, clientIp) -> handler.process(payload, clientIp, "YIANLINK"));
+                (payload, clientIp) -> handler.process(payload, clientIp, "YIANLINK"),
+                connections);
         try {
             server.start();
         } catch (IOException e) {

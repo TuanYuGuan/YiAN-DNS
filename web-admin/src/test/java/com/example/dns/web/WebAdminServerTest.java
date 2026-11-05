@@ -4,6 +4,7 @@ import com.example.dns.config.DnsConfigManager;
 
 import com.example.dns.logging.QueryLogEntry;
 import com.example.dns.logging.QueryLogService;
+import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.web.http.JsonSupport;
 import org.junit.jupiter.api.AfterEach;
@@ -37,6 +38,7 @@ class WebAdminServerTest {
     private WebAdminServer server;
     private QueryLogService queryLog;
     private InMemoryMetricsRegistry metrics;
+    private ConnectionsTracker connections;
     private HttpClient client;
     private String baseUrl;
     private String token;
@@ -49,12 +51,14 @@ class WebAdminServerTest {
         configManager.load();
         queryLog = QueryLogService.inMemory(1000);
         metrics = new InMemoryMetricsRegistry();
+        connections = new ConnectionsTracker();
         server = WebAdminServer.builder(new InetSocketAddress("127.0.0.1", 0))
                 .configManager(configManager)
                 .metrics(metrics)
                 .queryLog(queryLog)
                 .plugins(List.of())
                 .ruleService(new RuleService(tempDir.resolve("user-rules.tsv")))
+                .connectionTracker(connections)
                 .restartHandler(restartCalls::incrementAndGet)
                 .shutdownHandler(shutdownCalls::incrementAndGet)
                 .build();
@@ -256,6 +260,35 @@ class WebAdminServerTest {
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("协议占比缺少 YiANLink: " + protocols));
         assertEquals(2, ((Number) link.get("value")).intValue());
+    }
+
+    @Test
+    void connectionsEndpointIncludesYiANLinkAndMergedTotal() throws Exception {
+        connections.open("TCP");
+        connections.open("YIANLINK");
+
+        HttpResponse<String> response = get("/api/connections");
+        assertEquals(200, response.statusCode());
+        Map<?, ?> body = json(response);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> active = (Map<String, Object>) body.get("active");
+        assertEquals(1, ((Number) active.get("TCP")).intValue());
+        assertEquals(1, ((Number) active.get("YIANLINK")).intValue(),
+                "active 快照必须包含 YIANLINK 键");
+        assertEquals(1, ((Number) body.get("yianLinkConnections")).intValue(),
+                "yianLinkConnections 字段必须存在且等于 YiANLink 活跃连接数");
+        assertEquals(2, ((Number) body.get("totalActive")).intValue(),
+                "totalActive 必须合并 YiANLink 连接数");
+    }
+
+    @Test
+    void connectionsEndpointReturnsEmptySnapshotWithoutTracker() throws Exception {
+        HttpResponse<String> response = get("/api/connections");
+        assertEquals(200, response.statusCode());
+        Map<?, ?> body = json(response);
+        assertNotNull(body.get("active"));
+        assertEquals(0, ((Number) body.get("totalActive")).intValue());
+        assertEquals(0, ((Number) body.get("yianLinkConnections")).intValue());
     }
 
     @Test
