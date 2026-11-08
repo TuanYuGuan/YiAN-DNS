@@ -1,6 +1,6 @@
 English | [简体中文](README.md)
 
-# DNS Gateway (v1.0.3-RC1)
+# DNS Gateway (v1.0.3-RC1 "Marhaba")
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure transport, ad/tracker filtering, per-client group policies, W-TinyLFU caching, multi-upstream load balancing with circuit breaking and fail-safe degradation, query logging, metrics collection, a Web admin REST API, and ServiceLoader plugin extensions.
 

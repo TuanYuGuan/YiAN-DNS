@@ -80,6 +80,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     private static final String[] DEFAULT_CONFIG_FILES = {"config.yaml", "config.yml", "config.json"};
 
+    /** 发行版代号：仅用于横幅等对外展示，pom 版本、jar 文件名与 manifest 保持纯版本号。 */
+    static final String RELEASE_CODENAME = "Marhaba";
+
     /** 全局预测性闸门建议参数。 */
     private static final int PREDICTIVE_MAX_VIRTUAL_THREADS = 5_000;
     private static final int PREDICTIVE_MIN_SAFETY_THRESHOLD = 1_000;
@@ -1222,9 +1225,36 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return List.copyOf(found);
     }
 
+
     static String buildVersion() {
         String version = DnsGatewayApplication.class.getPackage().getImplementationVersion();
-        return version == null ? "development" : version;
+        if (version == null) {
+            return "development";
+        }
+        String codename = releaseCodename(version);
+        return codename == null ? version : version + " \"" + codename + "\"";
+    }
+
+    /** 版本号落在发行版代号覆盖区间（1.0.0 → 1.5.0）时返回代号，否则返回 null。 */
+    static String releaseCodename(String version) {
+        if (version == null || version.isBlank()) {
+            return null;
+        }
+        int dash = version.indexOf('-');
+        String core = dash >= 0 ? version.substring(0, dash) : version;
+        String[] parts = core.split("\\.");
+        if (parts.length != 3) {
+            return null;
+        }
+        try {
+            int major = Integer.parseInt(parts[0].trim());
+            int minor = Integer.parseInt(parts[1].trim());
+            int patch = Integer.parseInt(parts[2].trim());
+            boolean inRange = major == 1 && (minor < 5 || (minor == 5 && patch == 0));
+            return inRange ? RELEASE_CODENAME : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     public static void main(String[] args) {

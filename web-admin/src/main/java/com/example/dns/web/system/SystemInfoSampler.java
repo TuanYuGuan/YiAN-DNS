@@ -112,7 +112,7 @@ public final class SystemInfoSampler {
         text.append('\n').append(runtimeName).append(' ').append(runtimeVersion);
         text.append('\n').append(vmName).append(' ').append(vmVersion);
         if (!vmInfo.isEmpty()) {
-            text.append(" (").append(vmInfo).append(')');
+            text.append(" (").append(vmInfo.replaceAll("\\s+", " ").trim()).append(')');
         }
         return text.toString();
     }

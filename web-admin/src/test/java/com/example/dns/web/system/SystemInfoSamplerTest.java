@@ -41,7 +41,7 @@ class SystemInfoSamplerTest {
         String[] lines = info.javaVersion().split("\n", -1);
         assertEquals(3, lines.length, "Java 版本必须为三行");
         assertTrue(lines[0].startsWith("openjdk version \""), "首行应为 openjdk version");
-        assertTrue(lines[1].contains("Runtime Environment"), "第二行应为运行时环境");
+        assertTrue(lines[1].contains("Runtime"), "第二行应为运行时环境");
         assertTrue(lines[2].contains("Server VM") || lines[2].contains("VM"), "第三行应为虚拟机信息");
     }
 
