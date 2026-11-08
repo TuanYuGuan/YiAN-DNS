@@ -6,10 +6,9 @@
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
-## 发行版代号 (Release Codename)
+## 发行版代号
 
-- **中文**：本项目发行版自 **v1.0.0** 起至 **v1.5.0** 统一使用发行版代号 **"Marhaba"**；当前版本 `v1.0.3-RC1 "Marhaba"`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.3-RC1`（语义版本规范不允许空格与引号）。
-- **English**: Releases from **v1.0.0** through **v1.5.0** share the release codename **"Marhaba"**; the current version is `v1.0.3-RC1 "Marhaba"`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.3-RC1` (spaces and quotes are not permitted in semantic versions).
+- 本项目发行版自 **v1.0.0** 起至 **v1.5.0** 统一使用发行版代号 **"Marhaba"**；当前版本 `v1.0.3-RC1 "Marhaba"`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.3-RC1`（语义版本规范不允许空格与引号）。
 
 ---
 

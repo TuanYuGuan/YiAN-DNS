@@ -4,9 +4,13 @@ English | [简体中文](README.md)
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure transport, ad/tracker filtering, per-client group policies, W-TinyLFU caching, multi-upstream load balancing with circuit breaking and fail-safe degradation, query logging, metrics collection, a Web admin REST API, and ServiceLoader plugin extensions.
 
-- **Version**: v1.0.3-RC1
+- **Version**: v1.0.3-RC1 "Marhaba"
 - **Runtime**: JDK 21+ (built with `--release 21`)
 - **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
+
+## Release Codename
+
+- Releases from **v1.0.0** through **v1.5.0** share the release codename **"Marhaba"**; the current version is `v1.0.3-RC1 "Marhaba"`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.3-RC1` (spaces and quotes are not permitted in semantic versions).
 
 ---
 
