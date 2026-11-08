@@ -28,6 +28,7 @@ import com.example.dns.plugin.DnsRequestFilter;
 import com.example.dns.plugin.DnsResponseFilter;
 import com.example.dns.plugin.PluginContext;
 import com.example.dns.plugin.PluginLoader;
+import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import com.example.dns.proxy.secure.DoHServer;
 import com.example.dns.proxy.secure.DoQServer;
 import com.example.dns.proxy.secure.DoTServer;
@@ -37,10 +38,15 @@ import com.example.dns.proxy.secure.TlsSecurityPolicy;
 import com.example.dns.proxy.yianlink.YiANLinkCrypto;
 import com.example.dns.proxy.yianlink.YiANLinkServer;
 import com.example.dns.upstream.LoadBalanceStrategy;
+import com.example.dns.upstream.UpstreamCandidate;
 import com.example.dns.upstream.UpstreamConfig;
 import com.example.dns.upstream.UpstreamEndpoint;
 import com.example.dns.upstream.UpstreamForwarder;
 import com.example.dns.upstream.UpstreamProtocol;
+import com.example.dns.upstream.selector.SequentialSelector;
+import com.example.dns.upstream.selector.UpstreamSelector;
+import com.example.dns.upstream.scheduler.WeightedUpstreamScheduling;
+import com.example.dns.upstream.state.UpstreamStateRegistry;
 import com.example.dns.web.RuleService;
 import com.example.dns.web.WebAdminServer;
 
@@ -51,7 +57,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
+
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -74,6 +80,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     private static final String[] DEFAULT_CONFIG_FILES = {"config.yaml", "config.yml", "config.json"};
 
+    /** 全局预测性闸门建议参数。 */
+    private static final int PREDICTIVE_MAX_VIRTUAL_THREADS = 5_000;
+    private static final int PREDICTIVE_MIN_SAFETY_THRESHOLD = 1_000;
+    private static final double PREDICTIVE_MAX_JERK_LIMIT = 16.0;
+    private static final int PREDICTIVE_MIN_PERMITS = 1_000;
+    private static final int PREDICTIVE_DEAD_BAND = 1;
+
     private final List<Path> configFiles;
     private final Path ruleFilePath;
     private final long gracePeriodMs;
@@ -86,12 +99,20 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private DnsConfigManager configManager;
     private MetricsRegistry metrics;
     private ConnectionsTracker connections;
+    private PredictiveVirtualThreadGuard queryGuard;
     private QueryLogService queryLog;
     private List<DnsPlugin> plugins = List.of();
     private ReloadableFilterEngine filterEngine;
     private FilterReloadCoordinator filterReload;
     private DnsCache cache;
     private UpstreamForwarder forwarder;
+    private WeightedUpstreamScheduling weightedScheduling;
+    /** 最近一次成功应用的上游配置对象；用于跳过同一次保存的重复回调。 */
+    private DnsConfig lastUpstreamConfig;
+    /** 跨热更新的熔断/指标状态表：同一节点复用 UpstreamHealth 与 NodeMetrics。 */
+    private final UpstreamStateRegistry upstreamStateRegistry = new UpstreamStateRegistry();
+    /** 最近一次成功装配的节点身份序列；用于检测上游增删/重排并自动重置状态。 */
+    private List<String> lastUpstreamIdentities = List.of();
     private RuleService ruleService;
     private DnsServerHandler handler;
     private DnsHandlerPipeline pipeline;
@@ -144,6 +165,19 @@ public final class DnsGatewayApplication implements AutoCloseable {
             metrics = new InMemoryMetricsRegistry();
             connections = new ConnectionsTracker();
 
+            // 2.1 全局预测性虚拟线程闸门：UDP/DoT/DoH/DoQ 的“每查询一条虚拟线程”
+            //     共享同一许可池；TCP/YiANLink 是每连接一条线程，不纳入按查询准入。
+            //     backlogSupplier 当前恒为 0：UDP receive 后立即提交，无用户态待处理队列；
+            //     若后续引入有界接收队列，替换为 queue::size 即可。
+            queryGuard = new PredictiveVirtualThreadGuard(
+                    PREDICTIVE_MAX_VIRTUAL_THREADS,
+                    PREDICTIVE_MIN_SAFETY_THRESHOLD,
+                    PREDICTIVE_MAX_JERK_LIMIT,
+                    PREDICTIVE_MAX_VIRTUAL_THREADS,
+                    PREDICTIVE_MIN_PERMITS,
+                    PREDICTIVE_DEAD_BAND,
+                    () -> 0);
+
             // 3. 查询日志：文件存储不可用时降级为内存模式，不阻断启动
             initQueryLog(config);
 
@@ -175,7 +209,15 @@ public final class DnsGatewayApplication implements AutoCloseable {
             cache = initCache(config.cache());
 
             // 8. 上游转发器：上游全部不可达不影响启动，运行期由 failover/熔断兜底
-            forwarder = buildForwarder(config.upstreams(), config.upstream().strategy(), metrics);
+            ForwarderBundle forwarderBundle = buildForwarder(
+                    config.upstreams(), config.upstream().strategy(), metrics);
+            forwarder = forwarderBundle.forwarder();
+            weightedScheduling = forwarderBundle.scheduling();
+            lastUpstreamConfig = config;
+            lastUpstreamIdentities = forwarderBundle.identities();
+            if (weightedScheduling != null) {
+                weightedScheduling.start();
+            }
 
             // 9. 查询流水线 + 编解码 + 消息处理器
             pipeline = new DnsHandlerPipeline(filterEngine, cache, forwarder,
@@ -188,7 +230,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
             DnsConfig.ServerConfig server = config.server();
             if (server.udpEnabled()) {
                 udpServer = new UdpDnsProxyServer(
-                        new InetSocketAddress(server.bindAddress(), server.udpPort()), handler);
+                        new InetSocketAddress(server.bindAddress(), server.udpPort()), handler,
+                        queryGuard);
                 try {
                     udpServer.start();
                 } catch (IOException e) {
@@ -314,6 +357,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 System.err.println("[WARN] 关闭 TCP 监听失败: " + e.getMessage());
             }
         }
+        if (queryGuard != null) {
+            try {
+                // 所有数据面监听已停止，关闭全局闸门采样器；在途任务仍会正常归还许可。
+                queryGuard.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭预测性虚拟线程闸门失败: " + e.getMessage());
+            }
+        }
         if (gracePeriodMs > 0 && started.get()) {
             try {
                 Thread.sleep(gracePeriodMs);
@@ -331,6 +382,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 forwarder.close();
             } catch (RuntimeException e) {
                 System.err.println("[WARN] 关闭上游转发器失败: " + e.getMessage());
+            }
+        }
+        if (weightedScheduling != null) {
+            try {
+                // 转发器已停止接收查询，再关闭动态权重采样线程（逆序释放）
+                weightedScheduling.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭动态权重调度器失败: " + e.getMessage());
             }
         }
         if (queryLog != null) {
@@ -454,6 +513,15 @@ public final class DnsGatewayApplication implements AutoCloseable {
     }
 
     /**
+     * 全局预测性虚拟线程闸门（UDP/DoT/DoH/DoQ 共享）。
+     *
+     * @return 启动后非 null；关闭后仍可读取其最终统计与快照
+     */
+    public PredictiveVirtualThreadGuard queryGuard() {
+        return queryGuard;
+    }
+
+    /**
      * 查询日志装配：路径以 storage.dataDir 为基准（相对 jar 目录，绝对路径直接用），
      * 保留时长统一按小时传递；文件存储不可用时降级为内存模式。
      */
@@ -500,25 +568,85 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     /** 上游变更：按最新服务器列表与查询方式重建 UpstreamForwarder 并注入流水线，关闭旧转发器。 */
     private synchronized void applyUpstreams(DnsConfig config) {
+        if (config == lastUpstreamConfig) {
+            // 同一次保存可能同时变更 upstreams 与 upstream 两段，监听器会各回调一次；
+            // 配置对象未变时跳过，避免无谓地二次重建转发器（旧装配会被立即关闭，
+            // 窗口内的在途查询可能因此拿到已释放的 resolver 而失败）。
+            return;
+        }
         UpstreamForwarder previous = forwarder;
+        WeightedUpstreamScheduling previousScheduling = weightedScheduling;
+        ForwarderBundle rebuilt;
         try {
-            UpstreamForwarder rebuilt = buildForwarder(config.upstreams(),
-                    config.upstream().strategy(), metrics);
-            forwarder = rebuilt;
-            if (pipeline != null) {
-                pipeline.updateResolver(rebuilt);
-            }
-            if (previous != null) {
-                try {
-                    previous.close();
-                } catch (RuntimeException ignored) {
-                }
-            }
-            System.out.println("[HOT] 上游配置已热更新，共 " + config.upstreams().size()
-                    + " 个上游，查询方式: " + config.upstream().strategy());
+            rebuilt = buildForwarder(config.upstreams(), config.upstream().strategy(), metrics);
         } catch (RuntimeException e) {
             System.err.println("[WARN] 上游配置热更新失败，保持原上游: " + e.getMessage());
+            return;
         }
+        try {
+            if (pipeline != null) {
+                pipeline.updateResolver(rebuilt.forwarder());
+            }
+        } catch (RuntimeException e) {
+            // 注入失败：释放新装配，旧转发器继续服务
+            try {
+                rebuilt.forwarder().close();
+            } catch (RuntimeException ignored) {
+            }
+            if (rebuilt.scheduling() != null) {
+                rebuilt.scheduling().close();
+            }
+            System.err.println("[WARN] 上游配置热更新失败（流水线注入异常），保持原上游: "
+                    + e.getMessage());
+            return;
+        }
+        forwarder = rebuilt.forwarder();
+        weightedScheduling = rebuilt.scheduling();
+        lastUpstreamConfig = config;
+        // 节点增删/重排（身份签名变化）或显式开启开关时清零复用的熔断与积分状态：
+        // 否则“删除后重新添加”的节点会直接沿用旧的熔断 open 状态，用户无法排查。
+        boolean resetState = config.upstream().resetStateOnUpdate()
+                || (!lastUpstreamIdentities.isEmpty()
+                && !rebuilt.identities().equals(lastUpstreamIdentities));
+        if (resetState) {
+            upstreamStateRegistry.reset();
+        }
+        lastUpstreamIdentities = rebuilt.identities();
+        if (previous != null) {
+            try {
+                previous.close();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (previousScheduling != null) {
+            previousScheduling.close();
+        }
+        // 旧采样线程已停止后再启动新线程，避免两个调度器并发写同一批 NodeMetrics。
+        if (weightedScheduling != null) {
+            weightedScheduling.start();
+        }
+        upstreamStateRegistry.retain(rebuilt.upstreamConfig().endpoints(),
+                rebuilt.upstreamConfig().failureThreshold(),
+                rebuilt.upstreamConfig().cooldownMs());
+        System.out.println("[HOT] 上游配置已热更新，共 " + config.upstreams().size()
+                + " 个上游，查询方式: " + config.upstream().strategy()
+                + (resetState ? "，已重置熔断/RTT 状态" : ""));
+    }
+
+    /**
+     * 管理端一键重置：清零全部活跃节点的熔断计数与 RTT 积分，并立即按清零后的指标
+     * 重算一次权重（趋势预测生效，其他策略仅清熔断）。
+     *
+     * @return 供界面展示的结果描述
+     */
+    public synchronized String resetUpstreamState() {
+        upstreamStateRegistry.reset();
+        if (weightedScheduling != null) {
+            weightedScheduling.refreshWeights();
+        }
+        int nodes = Math.max(upstreamStateRegistry.trackedHealthCount(),
+                upstreamStateRegistry.trackedMetricsCount());
+        return "已重置 " + nodes + " 个上游节点的熔断与 RTT 状态";
     }
 
     /** 缓存变更：重建缓存引擎并注入流水线（enabled=false 时置空）。 */
@@ -587,7 +715,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
         IOException last = null;
         for (int i = 0; i < 10; i++) {
             UdpDnsProxyServer udp = new UdpDnsProxyServer(
-                    new InetSocketAddress(server.bindAddress(), server.udpPort()), handler);
+                    new InetSocketAddress(server.bindAddress(), server.udpPort()), handler,
+                    queryGuard);
             try {
                 udp.start();
                 return udp;
@@ -681,7 +810,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return "frequency".equalsIgnoreCase(engine.trim());
     }
 
-    private UpstreamForwarder buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
+    private ForwarderBundle buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
                                              String strategyRaw, MetricsRegistry metrics) {
         List<UpstreamEndpoint> endpoints = new ArrayList<>();
         for (DnsConfig.UpstreamEntry entry : upstreams) {
@@ -696,17 +825,52 @@ public final class DnsGatewayApplication implements AutoCloseable {
             throw new GatewayStartupException("无可用上游服务器（upstreams 全部无效）");
         }
         LoadBalanceStrategy strategy = LoadBalanceStrategy.fromConfig(strategyRaw);
-        if (strategy == LoadBalanceStrategy.ROUND_ROBIN
-                || strategy == LoadBalanceStrategy.PRIORITY
-                || strategy == LoadBalanceStrategy.FAILOVER) {
-            // 旧策略保持按权重（priority）排序语义；顺序/随机/同时保持用户配置顺序
-            endpoints.sort(Comparator.comparingInt(UpstreamEndpoint::priority));
-        }
+
         UpstreamConfig upstreamConfig = UpstreamConfig.builder()
                 .endpoints(endpoints)
                 .strategy(strategy)
                 .build();
-        return new UpstreamForwarder(upstreamConfig, metrics);
+        List<UpstreamCandidate> candidates =
+                UpstreamForwarder.createCandidates(upstreamConfig, upstreamStateRegistry);
+        // 只有「趋势预测」启用动态权重调度器；负载均衡/并行请求保持原有选择器与零额外后台开销。
+        WeightedUpstreamScheduling scheduling = strategy == LoadBalanceStrategy.TREND_PREDICTION
+                ? WeightedUpstreamScheduling.create(candidates, upstreamStateRegistry)
+                : null;
+        try {
+            UpstreamSelector selector;
+            if (strategy == LoadBalanceStrategy.TREND_PREDICTION) {
+                // 趋势预测：SWRR 首选 + 发布权重降序 failover（无锁）
+                selector = scheduling.selector();
+            } else if (strategy == LoadBalanceStrategy.PARALLEL) {
+                // 并行请求不使用候选顺序，保留原顺序选择器
+                selector = new SequentialSelector(candidates);
+            } else {
+                // 负载均衡及旧策略：selector=null，由 UpstreamForwarder 按 strategy 创建原有选择器，
+                // 行为与接入动态调度前完全一致。
+                selector = null;
+            }
+            UpstreamForwarder.RttRecorder rttRecorder =
+                    scheduling == null ? null : scheduling::recordRtt;
+            UpstreamForwarder built = new UpstreamForwarder(
+                    upstreamConfig, candidates, selector, metrics, rttRecorder);
+            return new ForwarderBundle(built, scheduling, upstreamConfig,
+                    UpstreamStateRegistry.identitiesOf(endpoints));
+        } catch (RuntimeException e) {
+            if (scheduling != null) {
+                scheduling.close();
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * 一次上游装配的产物：转发器 + 与之共享候选/熔断实例的动态调度器 +
+     * 本次实际生效的上游配置与节点身份序列（供状态裁剪与签名比对）。
+     */
+    private record ForwarderBundle(UpstreamForwarder forwarder,
+                                   WeightedUpstreamScheduling scheduling,
+                                   UpstreamConfig upstreamConfig,
+                                   List<String> identities) {
     }
 
     /**
@@ -741,18 +905,21 @@ public final class DnsGatewayApplication implements AutoCloseable {
         if (dot.enabled()) {
             dotServer = new DoTServer(
                     new InetSocketAddress(server.bindAddress(), dot.port()),
-                    handler, tlsMaterial, connections, minTlsVersion, legacyRsaCompat);
+                    handler, tlsMaterial, connections, minTlsVersion, legacyRsaCompat,
+                    queryGuard);
             dotServer.start();
         }
         if (doh.enabled()) {
             dohServer = new DoHServer(
                     new InetSocketAddress(server.bindAddress(), doh.port()),
-                    handler, tlsMaterial, doh.path(), connections, minTlsVersion, legacyRsaCompat);
+                    handler, tlsMaterial, doh.path(), connections, minTlsVersion, legacyRsaCompat,
+                    queryGuard);
             dohServer.start();
         }
         if (doq.enabled()) {
             doqServer = new DoQServer(
-                    new InetSocketAddress(server.bindAddress(), doq.port()), handler, tlsMaterial);
+                    new InetSocketAddress(server.bindAddress(), doq.port()), handler, tlsMaterial,
+                    queryGuard);
             doqServer.start();
         }
     }
@@ -802,6 +969,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .connectionTracker(connections)
                 .restartHandler(this::requestRestart)
                 .shutdownHandler(this::requestShutdown)
+                .upstreamStateResetter(this::resetUpstreamState)
                 .build();
         try {
             webAdmin.start();
@@ -828,9 +996,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 host = host.substring(0, lastColon);
             }
         }
-        // weight 越大越优先：降序排序后按序号生成 priority（越小越优先）
-        return new UpstreamEndpoint(host, port, protocol, 0,
-                Math.max(0, 100 - entry.weight()), null, null);
+        // 节点权重统一由「趋势预测」后台调度器计算，priority 固定 0
+        return new UpstreamEndpoint(host, port, protocol, 0, 0, null, null);
     }
 
     private FilterEngine buildFilterEngine(DnsConfig config, RuleService dynamicRules) {
@@ -1006,6 +1173,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 : yianLinkServer.localAddress()));
         System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用"
                 : config.web().bindAddress() + ":" + webAdmin.port()));
+        System.out.println("  预测闸门 : " + (queryGuard == null ? "未启用"
+                : PREDICTIVE_MAX_VIRTUAL_THREADS + " (最小安全 " + PREDICTIVE_MIN_SAFETY_THRESHOLD
+                + ", jerk上限 " + PREDICTIVE_MAX_JERK_LIMIT + ")"));
         System.out.println("  上游数量 : " + config.upstreams().size()
                 + "（查询方式: " + config.upstream().strategy() + "）"
                 + "，插件数量: " + plugins.size()

@@ -1,0 +1,398 @@
+English | [简体中文](README.md)
+
+# DNS Gateway (v1.0.3-RC1)
+
+A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure transport, ad/tracker filtering, per-client group policies, W-TinyLFU caching, multi-upstream load balancing with circuit breaking and fail-safe degradation, query logging, metrics collection, a Web admin REST API, and ServiceLoader plugin extensions.
+
+- **Version**: v1.0.3-RC1
+- **Runtime**: JDK 21+ (built with `--release 21`)
+- **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
+
+---
+
+## Quick Start
+
+> ⚠️ **Security notice**: the Web admin ships with default credentials `admin` / `admin` (see `web.adminPassword` in the sample config).
+> Before exposing this service to the public internet or any untrusted network, **change the default password** and lock `web.bindAddress` down to a trusted subnet.
+
+### 1. Get the Release
+
+- If a Release is published: grab the prebuilt `dns-proxy-1.0.3-RC1.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If no Release is out yet, or you need a custom build: follow "Building from Source" below.
+
+> `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.
+
+### 2. Run
+
+```powershell
+# Start with the sample config (DNS on 0.0.0.0:53, Web admin on 127.0.0.1:8080)
+java -jar "dns-proxy\target\dns-proxy-1.0.3-RC1.jar" "config\config.example.yaml"
+
+# With no arguments, the launcher auto-detects config.yaml / config.yml / config.json
+# in the working directory; if none exist, it falls back to built-in defaults.
+```
+
+### 3. Verify & Access
+
+```powershell
+# Query the local DNS
+nslookup baidu.com 127.0.0.1
+```
+
+| Entry point | Address | Notes |
+|------|------|------|
+| DNS data plane | `0.0.0.0:53` (UDP + TCP) | Sample-config default; change to any free port |
+| Secure transport | DoT `853` / DoH `443` / DoQ `853` | Opt-in (see config `server.dot/doh/doq`); drop certs into `TLS/` under the working directory. DoT is pinned to plain TLS 1.2 with ALPN fully disabled; DoH defaults to TLS 1.2/1.3 with modern ECDHE/AEAD suites. JDK security properties are untouched by default — only the explicit `server.tls.legacyRsaCompat` switch temporarily re-enables TLS_RSA_* (SSLv3/TLSv1/TLSv1.1 stay blocked forever). With `server.hostname` set, startup validates that the certificate covers that domain and prints client connection hints in the banner |
+| Web admin | http://127.0.0.1:8080 | Default `admin` / `admin`, login page at `/index.html` |
+| Query logs | `data/querylog/` | JSONL, daily rotation |
+
+### 4. Graceful Shutdown
+
+Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → DoQ/DoH/DoT secure transport → UDP/TCP listeners → drain in-flight queries (default 500ms) → stop plugins → close upstream connection pools → flush query-log buffers.
+
+---
+
+## CLI & Exit Codes
+
+```
+java -jar dns-proxy-1.0.3-RC1.jar [path/to/config]
+```
+
+| Exit code | Constant | Meaning |
+|--------|------|------|
+| 0 | EXIT_OK | Clean shutdown |
+| 1 | EXIT_STARTUP_FAILURE | Startup failure (all upstreams invalid, unexpected exceptions, etc.) |
+| 2 | EXIT_CONFIG_ERROR | Config validation failed (every offending field path and reason printed) |
+| 3 | EXIT_PORT_IN_USE | DNS listen port already bound |
+
+Failure philosophy: missing filter rule files are skipped with a warning; a plugin that fails to start never takes the server down; an unwritable query-log directory degrades to in-memory mode automatically; runtime upstream outages are absorbed by circuit-breaker health checks with single-node failover — fail-safe degradation without deadlocks, and startup is never blocked.
+
+---
+
+## Configuration
+
+Full example in `config/config.example.yaml` (layered model: any field you omit falls back to built-in defaults).
+
+```yaml
+server:              # DNS listeners
+  bindAddress: 0.0.0.0
+  udpPort: 53        # 0 not allowed; tcpPort: 0 disables TCP
+  tcpPort: 53
+  hostname: ""        # Public service name (optional, e.g. dns.example.com): startup validates
+                      # that cert SAN/CN covers it, fails fast listing the cert's actual domains;
+                      # banner prints DoH/DoT/DoQ client connection hints
+  tls:               # Secure-transport certs (shared by DoT/DoH/DoQ; required if any is enabled)
+    certFile: TLS/fullchain.pem   # PEM full chain
+    keyFile: TLS/privkey.pem      # PEM private key (PKCS#8 or PKCS#1; DoQ supports RSA only)
+    minVersion: TLSv1.2           # DoH minimum TLS: TLSv1.2 (default) / TLSv1.3 (max security)
+                                  # DoT is pinned to plain TLSv1.2 with ALPN fully disabled (unaffected
+                                  # by this); DoQ is pinned to TLS 1.3; the deprecated TLSv1/TLSv1.1
+                                  # are rejected on every protocol
+    legacyRsaCompat: false        # Legacy-client compat (default false): additionally offers TLS_RSA_* and
+                                  # relaxes the JDK disabled list — only for devices you cannot upgrade;
+                                  # SSLv3/TLSv1/TLSv1.1 stay blocked. Requires TLSv1.2; enabling takes full
+                                  # effect after a restart, disabling is immediate
+  dot:               # DNS over TLS (RFC 7858), disabled by default
+    enabled: false
+    port: 853
+  doh:               # DNS over HTTPS (RFC 8484; HTTP/2 h2 and HTTP/1.1 both supported), disabled by default
+    enabled: false
+    port: 443
+    path: /dns-query
+  doq:               # DNS over QUIC (RFC 9250, ALPN doq), disabled by default; can coexist with DoT on one port
+    enabled: false
+    port: 853
+upstreams:           # Upstream DNS (at least one; node weights are computed automatically by Trend Prediction)
+  - address: 223.5.5.5        # host or host:port
+    protocol: UDP            # UDP / TCP / DOT / DOH (default ports 53/53/853/443)
+upstream:            # Upstream query strategy (Settings → DNS Service → Upstream strategy; hot-reloadable)
+  strategy: ROUND_ROBIN      # ROUND_ROBIN load balancing / TREND_PREDICTION trend prediction / PARALLEL parallel requests
+filter:              # AdGuard-style rules (missing files are skipped with a warning)
+  blocklists: [data/filters/ad-hosts.txt]   # Global blocklist (||domain^, hosts IP lines, etc.)
+  allowlists: [data/filters/allow.txt]      # Global allowlist (@@ exceptions beat blocklists)
+  rewrites:   [data/filters/rewrites.txt]   # Rewrites: source domain → target IP/IPv6/CNAME (strict 1:1, automatic CNAME loop detection)
+  clients:                          # Per-client IP/CIDR rule sets
+    - client: 192.168.2.0/24
+      blocklists: [data/filters/kid-block.txt]
+cache:
+  enabled: true
+  maxEntries: 100000                # Caffeine W-TinyLFU capacity
+  defaultTtlSeconds: 300
+  negativeTtlSeconds: 60            # NXDOMAIN negative cache
+logging:
+  queryLogEnabled: true
+  queryLogPath: data/querylog
+  storageType: JSONL                # JSONL / MEMORY
+web:                                # Web admin plane (isolated from the DNS data plane; never on the query path)
+  enabled: true
+  bindAddress: 127.0.0.1
+  port: 8080
+  adminUsername: admin
+  adminPassword: admin              # ⚠️ change this in production
+plugins:                            # Plugin-private config (read via DnsConfigProvider.subset("plugins.<name>"))
+  rate-limiter:
+    qps: 5000
+```
+
+> **Config persistence**: settings saved from the Web admin are validated as a whole first; on success they are atomically written back to the config file used at startup (YAML/JSON by extension), then applied to the runtime config. If the write fails, the entire save is rejected — "settings lost after restart" cannot happen. With multiple config files merged at startup, the first source file is written back.
+
+---
+
+## Web Admin REST API
+
+Everything except login and static pages requires the header `Authorization: Bearer <token returned by login>`.
+
+| Method | Path | Description |
+|------|------|------|
+| POST | /api/auth/login | Anonymous login, returns a token (valid 8h) |
+| POST | /api/auth/logout | Invalidate the current session |
+| GET | /api/auth/me | Current session info |
+| GET | /api/status | DNS/Web ports and runtime status |
+| GET | /api/queries?limit=N | Most recent query logs |
+| GET | /api/stats?topN=N | Query statistics and top domains |
+| GET | /api/rules?group= | Read a list's local rule text, counts, and upstream source status (group=blocklist/allowlist/rewrite/custom) |
+| POST | /api/rules | Append rule text (body: content + group=blocklist/allowlist/rewrite/custom); persists to `data/filters/user-rules.tsv` and hot-rebuilds the filter engine asynchronously |
+| PUT | /api/rules | Replace an entire rule group with text (group=blocklist/allowlist/rewrite/custom) |
+| GET | /api/rules/sources | HTTP(S) remote rule sources and their download status |
+| POST | /api/rules/sources | Add a remote source (name + url + group + intervalSeconds + enabled); fetched concurrently on schedule, with automatic Adblock/hosts/plain-domain/mixed format detection |
+| PUT | /api/rules/sources | Bulk-sync upstream list items per group (group + sources[{name,url}] + intervalSeconds + enabled; intervalSeconds=0 disables auto-update; legacy urls arrays accepted) |
+| DELETE | /api/rules/sources?id= | Delete a remote source and clear its cache |
+| POST | /api/rules/sources/refresh[?id= or ?group=] | Refresh one source, one group, or all — immediately |
+| GET | /api/plugins | Loaded plugins |
+| GET | /api/config | Config tree (sensitive fields masked) |
+| PUT | /api/config | Incremental patch update (deep merge, atomic whole-tree validation); on success written back to the startup config file (YAML/JSON), survives restarts |
+| POST | /api/system/restart | Async restart of DNS/Web services (Settings → General → System): re-reads config and rebinds ports |
+| POST | /api/system/shutdown | Async shutdown and process exit (Settings → General → System) |
+| GET | /api/metrics | Metric counters and average latency |
+| GET | /index.html | Admin UI (anonymous) |
+
+---
+
+## Building from Source
+
+### Prerequisites
+
+| Dependency | Version | Notes |
+|------|------|------|
+| JDK | 21+ | Configure `JAVA_HOME` and put `java` on `PATH` (compiled with `--release 21`; newer JDKs work) |
+| Maven | 3.6+ | Install globally with `mvn` on `PATH`; the build uses the in-repo `maven-settings.xml` (Aliyun mirror + local repo config) — no changes to your global settings |
+
+> **Cross-platform note**: the Java code and its runtime are fully cross-platform; `build.ps1` / `smoke.ps1` are currently Windows PowerShell scripts. Linux / macOS users can run the equivalent Maven commands directly (below).
+
+### Build & Test
+
+```powershell
+# Full build (compile + all unit tests + executable fat jar)
+powershell -File "build.ps1" clean package
+
+# Single-module tests (-am also builds its dependent modules — always required)
+powershell -File "build.ps1" -pl dns-proxy -am clean test
+
+# End-to-end smoke: boots UDP+TCP on random ports, 9 assertions
+# (NOERROR/NXDOMAIN/REFUSED/CNAME/AAAA/Drop/TCP/response-chain rewrite/cache hit); run package first
+powershell -File "smoke.ps1"
+```
+
+Linux / macOS equivalents:
+
+```bash
+mvn -s maven-settings.xml -B clean package          # full build
+mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
+```
+
+`build.ps1` injects `MAVEN_OPTS=-Daether.syncContext.named.factory=noop` before delegating to `mvn` (works around Maven file-lock contention in restricted environments; harmless everywhere else).
+
+### Executable Fat Jar Packaging
+
+The `package` phase uses maven-shade-plugin in the `dns-proxy` module to produce a single executable jar: merges all internal modules and third-party dependencies, stitches `META-INF/services` resources to preserve ServiceLoader extensions, strips dependency signature files and module-info, and writes:
+
+```
+Main-Class: com.example.dns.proxy.DnsGatewayApplication
+Implementation-Version: 1.0.3-RC1
+```
+
+---
+
+## Project Structure
+
+12 Maven reactor projects = 1 parent POM (`pom.xml`, aggregation + dependency management only) + these 11 code modules:
+
+| Module | Responsibility |
+|------|------|
+| dns-server-api | DNS message/exchange/codec interface layer |
+| dns-core | dnsjava codec implementation, response factories (NOERROR/NXDOMAIN/REFUSED/CNAME/A/AAAA) |
+| plugin-api | Plugin extension points (DnsPlugin, request/response filters, upstream/cache/config/metrics Providers) |
+| config | Layered YAML config loading with field-level validation (ConfigError list) |
+| logging | Query logging (JSONL daily rotation / in-memory ring buffer, async flush) |
+| metrics | In-memory metrics registry (counters/latency/gauges) |
+| filter-engine | AdGuard-style rule parsing, blocklist/allowlist/rewrite matching, per-client-group filtering engine |
+| upstream-resolver | UDP/TCP/DoT/DoH upstream transports, load balancing / Trend Prediction (RTT cost-energy + SWRR) / parallel requests, circuit-breaker health checks |
+| cache | Caffeine W-TinyLFU cache (per-entry TTL, negative caching, stats) |
+| dns-proxy | UDP/TCP/DoT/DoH/DoQ proxy servers, query pipeline (filter → cache → upstream), main entry point |
+| web-admin | Web admin REST API (JDK HttpServer + virtual threads, PBKDF2 passwords, Bearer sessions) |
+
+Boot entry `com.example.dns.proxy.DnsGatewayApplication` wires 12 steps in order: config load → metrics → query log → plugin loading → dynamic rule service → filter engine → cache → upstream forwarder → query pipeline → UDP/TCP listeners → secure transport (DoT/DoH/DoQ) → Web admin.
+
+---
+
+## Core Mathematical Models
+
+Two core algorithms in this project run on explicit mathematical models: the "Trend Prediction" dynamic upstream scheduler (the `com.example.dns.upstream.scheduler` package in `upstream-resolver`) and the frequency-aware dynamic TTL cache (`FrequencyAwareCache` in the `cache` module). No hand-waving — every formula below maps 1:1 to the code.
+
+### Upstream Scheduling: Trend Prediction (TREND_PREDICTION)
+
+This calculus-based adaptive scheduling model applies only to the Trend Prediction upstream strategy; Load Balancing (ROUND_ROBIN, plain rotation) and Parallel Requests (PARALLEL, race every upstream and take the fastest) do not use it. Node weights are computed entirely by the background scheduler — zero manual tuning, no config knobs.
+
+#### 1. Per-Node Time-Series Metrics (NodeMetrics)
+
+Each upstream node keeps an immutable metrics snapshot, updated lock-free via `AtomicReference` CAS (one RTT sample per successful query, in milliseconds):
+
+| Metric | Definition | Default |
+|------|------|----------|
+| μ (EMA RTT) | `μ(t) = α·rtt(t) + (1-α)·μ(t-1)` | α = 0.3 |
+| v (first derivative, degradation velocity) | `v(t) = μ(t) - μ(t-1)`; positive means getting slower | — |
+| a (second derivative, degradation acceleration) | `a(t) = μ(t) - 2·μ(t-1) + μ(t-2)` | — |
+| σ (RTT standard deviation) | Sample standard deviation over the recent window (n-1 denominator) | window = 5 samples |
+| Integral health window | Boolean ring buffer, one "not circuit-broken this cycle" record per second | N = 10 |
+
+#### 2. Cost Energy Function J
+
+```
+J = exp(0.01·μ) + 2·max(0, v) + 1.5·|a| + σ/μ
+```
+
+| Term | What it punishes | Design intent |
+|----|----------|----------|
+| `exp(0.01·μ)` | Absolute RTT level | Grows roughly e× per extra 100ms of μ (exponential penalty) |
+| `2·max(0, v)` | Upward trend | Only punishes slowdown (v>0); speedups earn nothing |
+| `1.5·|a|` | Curvature / jitter | The harsher the degradation acceleration, the higher the cost |
+| `σ/μ` | Relative dispersion | Coefficient of variation — a stability measure |
+
+Cold-start completion: a node with no samples yet has μ=σ=0, where `σ/μ` is mathematically undefined; the implementation defines that term's contribution as 0 (no observation, no dispersion), leaving the other three terms untouched.
+
+#### 3. Softmax Weights
+
+```
+logit_i = -0.5·J_i + ln(b_i)
+W_i = exp(logit_i) / Σ_k exp(logit_k)
+```
+
+- `b` is the integral health bonus: only when the integral window is **full and all-healthy** (10 consecutive seconds without circuit breaking) does `b = 1.2`, otherwise `b = 1`. This is equivalent to multiplying the unnormalized weight by `b` before the Softmax.
+- **Circuit-broken nodes get `W_i = 0` outright** (the `BackoffController` functional interface adapts `UpstreamHealth.isOpen`; nodes keyed by `host:port` authority).
+- The numerical implementation exploits Softmax shift invariance (subtract the max logit before exponentiating), avoiding total underflow of `exp(-0.5·J)` into 0/0 when J is large; mathematically identical to the original formula.
+
+#### 4. Quantized Publishing
+
+- Normalized weights `W × 100` are rounded to integers in 0–100 and published into an `AtomicIntegerArray`; a healthy node with positive weight that rounds to 0 is bumped to 1, preventing quantization starvation.
+- A background **single thread** (daemon `dns-weight-scheduler`) runs "sample → compute → publish" on a fixed **1-second** cadence; it publishes synchronously once at startup so weights aren't all zero during the first cycle; a failed cycle keeps the previous weights.
+- The request path only reads that array (lock-free, zero allocation); computation and publishing never touch the query path.
+
+#### 5. SWRR — Smooth Weighted Round-Robin (SmoothWeightedRoundRobinRouter)
+
+On top of the published weights, Nginx-style smooth weighted round-robin prevents high-weight nodes from being picked in consecutive bursts:
+
+```
+Each round: current[i] += weight[i] (all eligible nodes)
+Pick:       the node i* with the largest current
+Deduct:     current[i*] -= Σ weight
+```
+
+- Concurrency semantics: two `addAndGet` calls per node per selection; the **sum of all current weights is strictly conserved** (net change of 0 per call), so long-run selection ratios converge exactly to the weight ratios. "Pick max" and "deduct" are not a single atomic operation — weaker instantaneous smoothness is a deliberate trade for keeping the query path free of a global lock.
+- Zero-weight nodes (circuit-broken, or quantized to 0) are excluded from selection and their current weight reset to 0, preventing recovery-time streaks caused by historical debt; when every weight is 0, it returns -1 and the upper layer degrades.
+
+### Cache: Frequency-Aware Dynamic TTL (FrequencyAwareCache)
+
+The default cache engine is Caffeine (W-TinyLFU); switch to this temperature-aware engine with the JVM flag `-Ddns.cache.engine=frequency` (rollback = remove the flag and restart). Existing config fields and REST contracts stay untouched.
+
+#### 1. Access Frequency f (Exponentially Decayed)
+
+Every access to a domain's cache entry updates its frequency with a lock-free CAS (`AtomicReference` pointing at immutable data):
+
+```
+f ← f·exp(-λ·Δt) + 1        λ = ln2 / 300
+```
+
+- Half-life of 300 seconds: 5 idle minutes halve the heat — stale history can't prop up TTLs forever.
+- Reads decay on the fly via `f·exp(-λ·(now - lastAccess))`; CAS retries take `max(now, lastAccess)` as the time base, so a clock setback can't over-decay the frequency.
+
+#### 2. Multiplier Function mult(f)
+
+A Michaelis-Menten-style saturation curve (k defaults to 100 — the `frequencyK` half-saturation point):
+
+```
+mult(f) = 2/3 + (1.75 - 2/3)·f/(f+k)
+```
+
+| f | mult(f) | Meaning |
+|---|---------|------|
+| 0 | 2/3 | Cold domains get shorter TTLs for faster turnover |
+| k = 100 | 1.2083 (midpoint) | Minute-scale heat of a typical hot domain |
+| → ∞ | 1.75 | TTL amplification ceiling for hotspots — upstreams still get re-verified periodically |
+
+#### 3. TTL Pipeline & Bounds
+
+```
+ttlDyn = round(ttlBase · mult(f))
+  → absolute safety clamp to [10, 86400] seconds
+  → user bounds: truncate by maxCacheTime first, then lift by minCacheTime (0 = unlimited)
+```
+
+- The numeric path intercepts non-finite values and out-of-range results before `Math.round` — no relying on a tail clamp to rescue giant doubles.
+- Dynamic floating is **enabled only when all** of the following hold: `minCacheTime == 0 or ≥ 30`; `maxCacheTime == 0 or ≤ 86400`; if both are > 0, `min ≤ max`. Otherwise the constructor logs a warning and falls back to classic logic: `applyUserBounds(clamp(ttlBase, 10, 86400), min, max)`.
+
+#### 4. Negative Caching (NXDOMAIN) Semantics
+
+NXDOMAIN entries only get the safety clamp and `maxCacheTime` truncation — **never lifted by `minCacheTime`**. This is a deliberate divergence from the positive-cache path: negative caching exists to "let a domain come back to life fast"; lifting by min would artificially stretch the "does not resolve" window for freshly registered domains.
+
+#### 5. Capacity Eviction (Sampled Degradation)
+
+When over capacity, 5 entries are sampled at random and the one with the lowest "decayed access score" is evicted — no full-table sort:
+
+```
+s ← 0.99·s + 1 (per hit)
+```
+
+The score's steady-state ceiling is ~100 (`1/(1-0.99)`), keeping cold vs. hot entries distinguishable across long uptimes; frequency `f` (drives TTL) and access score `s` (drives eviction) are two independent heat semantics.
+
+---
+
+## Plugin Extension
+
+Implement `com.example.dns.plugin.DnsPlugin` from `plugin-api` and register via `META-INF/services/com.example.dns.plugin.DnsPlugin`:
+
+- **Classpath providers**: embedded in the fat jar (shade's `ServicesResourceTransformer` guarantees SPI merging across jars)
+- **External directory**: drop plugin jars into `plugins/` under the working directory — they load automatically
+
+Plugins read their config section in `DnsPlugin.start(PluginContext)` via `pluginConfig()` (maps to YAML `plugins.<name>`); a plugin that fails to start only logs a warning — the service carries on.
+
+---
+
+## Tech Stack
+
+Java 21 (virtual threads), Maven 3.6+, dnsjava 3.6.1, Caffeine 3.1.8, SnakeYAML 2.3, Jackson 2.18, Netty 4.1 (DoT/DoH transport + TLS via JDK SSLContext, zero native code), Kwik 0.8.6 (pure-Java QUIC for DoQ), BouncyCastle bcpkix (PEM key parsing), JUnit 5. The entire secure-transport chain is pure Java: one build runs directly on any distro (Alpine/musl included) and any architecture (x86/ARM) with zero native dependencies.
+
+## Performance & Testing
+
+- **Pure-blood cross-platform**: built on Java 21, 100% pure Java with zero native dependencies — first-class support for x86 and ARM64 (Raspberry Pi included).
+- **Hard numbers**: on a Raspberry Pi 4B (ARM64) + Huawei BiSheng JDK 21, under 1200 concurrent connections of real-internet load:
+  - **UDP**: 6599+ QPS at 95.6% success rate
+  - **TCP**: 3974+ QPS at 99.2% success rate
+  - Memory and GC rock steady — no OOM, near-zero pauses throughout the run.
+- **Against the incumbents**: on identical hardware, every performance and connection-stability metric consistently beats mainstream open-source peers.
+
+## Community Give-back
+
+This project is open-sourced under Mulan PSL v2 — free for commercial use, modification, and closed-source redistribution.
+
+But as a solo-driven infrastructure project, its growth depends on real feedback from the community. So we strongly encourage (never obligate): if you use this project in a commercial closed-source product or build on it, when circumstances allow, please consider:
+
+- **Reporting real-world bugs**: high-concurrency workloads and unusual network environments make the best Issues and improvement proposals.
+- **Giving back**: if this project has generated meaningful commercial value for you, support its growth with code (PRs), documentation, or sponsorship.
+
+(Note: the above is a moral call for community reciprocity, not a legal obligation. You are fully entitled to use this project — freely, and even closed-source — without honoring it.)
+
+## Disclaimer
+
+1. This project is for learning, research, and lawful enterprise internal network management only.
+2. Do not use it for anything that violates local laws or regulations (mass scanning, DDoS attacks, hijacking, etc.).
+3. You assume all risks arising from misconfiguration or your network environment. The author is not liable for any direct or indirect losses.

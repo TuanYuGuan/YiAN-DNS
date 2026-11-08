@@ -2,6 +2,7 @@ package com.example.dns.proxy.secure;
 
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
+import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import net.luminis.quic.QuicConnection;
 import net.luminis.quic.QuicStream;
 import net.luminis.quic.core.Version;
@@ -31,6 +32,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * DoQ 服务端（RFC 9250）：QUIC (UDP)，默认端口 853（可与 DoT 同端口共存），ALPN "doq"。
@@ -47,9 +50,18 @@ public final class DoQServer implements SecureDnsServer {
     /** RFC 9250 §8.4：服务端选择不回答该查询（应用层丢弃）。 */
     private static final long DOQ_REQUEST_DROP = 0x07;
 
+    /**
+     * 拒绝日志节流间隔：拒绝计数每递增到 10_000 的整数倍才同步写一条 stderr，
+     * 防止洪峰下逐条同步 WARN 把云服务器系统盘 I/O 打满。
+     */
+    private static final long REJECTED_LOG_INTERVAL = 10_000L;
+
     private final InetSocketAddress bindAddress;
     private final DnsServerHandler handler;
     private final TlsMaterial tlsMaterial;
+    private final PredictiveVirtualThreadGuard guard;
+    /** DoQ 数据面闸门拒绝累计计数（无锁，跨连接共享，热路径只递增）。 */
+    private final AtomicLong rejectedQueries = new AtomicLong();
 
     private volatile boolean running;
     private DatagramSocket serverSocket;
@@ -57,9 +69,19 @@ public final class DoQServer implements SecureDnsServer {
     private ExecutorService queryExecutor;
 
     public DoQServer(InetSocketAddress bindAddress, DnsServerHandler handler, TlsMaterial tlsMaterial) {
+        this(bindAddress, handler, tlsMaterial, null);
+    }
+
+    /**
+     * @param guard 全局预测性闸门；非空时每查询先取得许可再创建虚拟线程，
+     *              拒绝时按 RFC 9250 重置流（DoQ 无 HTTP 状态码，无法在未读取 query 前构造 SERVFAIL）
+     */
+    public DoQServer(InetSocketAddress bindAddress, DnsServerHandler handler, TlsMaterial tlsMaterial,
+                     PredictiveVirtualThreadGuard guard) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
+        this.guard = guard;
     }
 
     @Override
@@ -76,8 +98,11 @@ public final class DoQServer implements SecureDnsServer {
             throw new DnsGatewayApplication.PortInUseException(
                     "DoQ", bindAddress.getPort(), e);
         }
-        queryExecutor = Executors.newThreadPerTaskExecutor(
-                Thread.ofVirtual().name("dns-doq-query-", 0).factory());
+        queryExecutor = null;
+        if (guard == null) {
+            queryExecutor = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("dns-doq-query-", 0).factory());
+        }
         try {
             serverConnector = new ServerConnector(
                     serverSocket,
@@ -87,7 +112,7 @@ public final class DoQServer implements SecureDnsServer {
                     false,
                     new NullLogger());
             serverConnector.registerApplicationProtocol(DOQ_ALPN,
-                    new DoqConnectionFactory(handler, queryExecutor));
+                    new DoqConnectionFactory(handler, queryExecutor, guard, rejectedQueries));
             serverConnector.start();
         } catch (Exception e) {
             closeServerSocketQuietly();
@@ -199,10 +224,15 @@ public final class DoQServer implements SecureDnsServer {
 
         private final DnsServerHandler handler;
         private final ExecutorService executor;
+        private final PredictiveVirtualThreadGuard guard;
+        private final AtomicLong rejectedQueries;
 
-        DoqConnectionFactory(DnsServerHandler handler, ExecutorService executor) {
+        DoqConnectionFactory(DnsServerHandler handler, ExecutorService executor,
+                             PredictiveVirtualThreadGuard guard, AtomicLong rejectedQueries) {
             this.handler = handler;
             this.executor = executor;
+            this.guard = guard;
+            this.rejectedQueries = rejectedQueries;
         }
 
         @Override
@@ -211,7 +241,7 @@ public final class DoQServer implements SecureDnsServer {
                     ? serverConnection.getInitialClientAddress()
                     : InetAddress.getLoopbackAddress();
             InetSocketAddress client = new InetSocketAddress(clientInetAddress, 0);
-            return new DoqProtocolConnection(handler, executor, client);
+            return new DoqProtocolConnection(handler, executor, client, guard, rejectedQueries);
         }
     }
 
@@ -225,11 +255,17 @@ public final class DoQServer implements SecureDnsServer {
         private final DnsServerHandler handler;
         private final ExecutorService executor;
         private final InetSocketAddress client;
+        private final PredictiveVirtualThreadGuard guard;
+        private final AtomicLong rejectedQueries;
 
-        DoqProtocolConnection(DnsServerHandler handler, ExecutorService executor, InetSocketAddress client) {
+        DoqProtocolConnection(DnsServerHandler handler, ExecutorService executor,
+                              InetSocketAddress client, PredictiveVirtualThreadGuard guard,
+                              AtomicLong rejectedQueries) {
             this.handler = handler;
             this.executor = executor;
             this.client = client;
+            this.guard = guard;
+            this.rejectedQueries = rejectedQueries;
         }
 
         @Override
@@ -239,7 +275,30 @@ public final class DoQServer implements SecureDnsServer {
                 stream.abortReading(0);
                 return;
             }
+            if (guard != null) {
+                try {
+                    guard.executeTask(() -> handleStream(stream));
+                } catch (RejectedExecutionException rejected) {
+                    // DoQ 无法在未读取 query 的情况下构造 SERVFAIL；按 RFC 9250 §4.3 重置流，
+                    // 客户端会收到明确的应用层拒绝而非静默超时。
+                    logRejectionThrottled(rejected);
+                    tryReset(stream);
+                }
+                return;
+            }
             executor.execute(() -> handleStream(stream));
+        }
+
+        /**
+         * 拒绝日志节流：无锁累计计数，每达到 {@value #REJECTED_LOG_INTERVAL} 次才同步写一条 WARN。
+         * {@code incrementAndGet()} 返回值全局唯一，并发下也不会出现同阈值重复打印。
+         */
+        private void logRejectionThrottled(RejectedExecutionException rejected) {
+            long total = rejectedQueries.incrementAndGet();
+            if (total % REJECTED_LOG_INTERVAL == 0L) {
+                System.err.println("[WARN] DoQ 预测性闸门已累计拒绝 " + total
+                        + " 个请求，最后一次原因: " + rejected.getMessage());
+            }
         }
 
         private void handleStream(QuicStream stream) {

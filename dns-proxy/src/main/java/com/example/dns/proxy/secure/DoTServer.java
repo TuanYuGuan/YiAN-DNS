@@ -3,6 +3,7 @@ package com.example.dns.proxy.secure;
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
+import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -28,7 +29,9 @@ import java.net.InetSocketAddress;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * DoT 服务端（RFC 7858）：TCP + TLS，默认端口 853。
@@ -44,12 +47,20 @@ public final class DoTServer implements SecureDnsServer {
     private static final int DEFAULT_IDLE_SECONDS = 30;
     private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.2";
 
+    /**
+     * 拒绝日志节流间隔：拒绝计数每递增到 10_000 的整数倍才同步写一条 stderr，
+     * 防止洪峰下逐条同步 WARN 把云服务器系统盘 I/O 打满。
+     */
+    private static final long REJECTED_LOG_INTERVAL = 10_000L;
 
     private final InetSocketAddress bindAddress;
     private final DnsServerHandler handler;
     private final TlsMaterial tlsMaterial;
     private final int idleSeconds;
     private final ConnectionsTracker connections;
+    private final PredictiveVirtualThreadGuard guard;
+    /** DoT 数据面闸门拒绝累计计数（无锁，跨连接共享，热路径只递增）。 */
+    private final AtomicLong rejectedQueries = new AtomicLong();
 
     private final boolean legacyRsaCompat;
 
@@ -80,6 +91,14 @@ public final class DoTServer implements SecureDnsServer {
                 legacyRsaCompat);
     }
 
+    /** 默认空闲超时 + 预测性闸门。 */
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, ConnectionsTracker connections, String minTlsVersion,
+                     boolean legacyRsaCompat, PredictiveVirtualThreadGuard guard) {
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
+                legacyRsaCompat, guard);
+    }
+
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections) {
         this(bindAddress, handler, tlsMaterial, idleSeconds, connections, DEFAULT_MIN_TLS_VERSION, false);
@@ -94,11 +113,24 @@ public final class DoTServer implements SecureDnsServer {
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
                      String minTlsVersion, boolean legacyRsaCompat) {
+        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, minTlsVersion,
+                legacyRsaCompat, null);
+    }
+
+    /**
+     * 全参构造器：guard 非空时每查询先取得预测性许可再创建虚拟线程；
+     * guard 为空时保持原有每任务虚拟线程 executor（测试/嵌入兼容）。
+     */
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
+                     String minTlsVersion, boolean legacyRsaCompat,
+                     PredictiveVirtualThreadGuard guard) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
         this.connections = connections;
+        this.guard = guard;
         // minTlsVersion 参数仅为构造器兼容保留：DoT 实际固定纯 TLSv1.2，兼容开关在 1.2 下始终有效
         this.legacyRsaCompat = legacyRsaCompat;
     }
@@ -109,8 +141,10 @@ public final class DoTServer implements SecureDnsServer {
             throw new IllegalStateException("DoT 服务已启动");
         }
         SslContext sslContext = buildSslContext();
-        queryExecutor = Executors.newThreadPerTaskExecutor(
-                Thread.ofVirtual().name("dns-dot-query-", 0).factory());
+        if (guard == null) {
+            queryExecutor = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("dns-dot-query-", 0).factory());
+        }
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
         ServerBootstrap bootstrap = new ServerBootstrap()
@@ -131,7 +165,8 @@ public final class DoTServer implements SecureDnsServer {
                                 .addLast("frameDecoder", new LengthFieldBasedFrameDecoder(
                                         MAX_MESSAGE_LENGTH, 0, 2, 0, 2))
                                 .addLast("framePrepender", new LengthFieldPrepender(2))
-                                .addLast("dns", new DoTQueryHandler(handler, queryExecutor, connections));
+                                .addLast("dns", new DoTQueryHandler(handler, queryExecutor, connections, guard,
+                                rejectedQueries));
                     }
                 });
         ChannelFuture bindFuture = bootstrap.bind(bindAddress).awaitUninterruptibly();
@@ -237,11 +272,17 @@ public final class DoTServer implements SecureDnsServer {
         private final DnsServerHandler handler;
         private final ExecutorService executor;
         private final ConnectionsTracker connections;
+        private final PredictiveVirtualThreadGuard guard;
+        private final AtomicLong rejectedQueries;
 
-        DoTQueryHandler(DnsServerHandler handler, ExecutorService executor, ConnectionsTracker connections) {
+        DoTQueryHandler(DnsServerHandler handler, ExecutorService executor,
+                        ConnectionsTracker connections, PredictiveVirtualThreadGuard guard,
+                        AtomicLong rejectedQueries) {
             this.handler = handler;
             this.executor = executor;
             this.connections = connections;
+            this.guard = guard;
+            this.rejectedQueries = rejectedQueries;
         }
 
         @Override
@@ -272,7 +313,7 @@ public final class DoTServer implements SecureDnsServer {
             byte[] payload = new byte[readable];
             frame.readBytes(payload);
             InetSocketAddress client = (InetSocketAddress) ctx.channel().remoteAddress();
-            executor.execute(() -> {
+            Runnable task = () -> {
                 byte[] encoded = handler.process(payload, client, "DoT");
                 if (encoded == null) {
                     return;
@@ -282,7 +323,35 @@ public final class DoTServer implements SecureDnsServer {
                     return;
                 }
                 ctx.writeAndFlush(Unpooled.wrappedBuffer(encoded));
-            });
+            };
+            if (guard != null) {
+                try {
+                    guard.executeTask(task);
+                } catch (RejectedExecutionException rejected) {
+                    logRejectionThrottled(rejected);
+                    byte[] servfail = handler.servfail(payload);
+                    if (servfail != null && servfail.length > 0
+                            && servfail.length <= MAX_MESSAGE_LENGTH) {
+                        ctx.writeAndFlush(Unpooled.wrappedBuffer(servfail));
+                    } else {
+                        ctx.close();
+                    }
+                }
+            } else {
+                executor.execute(task);
+            }
+        }
+
+        /**
+         * 拒绝日志节流：无锁累计计数，每达到 {@value #REJECTED_LOG_INTERVAL} 次才同步写一条 WARN。
+         * {@code incrementAndGet()} 返回值全局唯一，并发下也不会出现同阈值重复打印。
+         */
+        private void logRejectionThrottled(RejectedExecutionException rejected) {
+            long total = rejectedQueries.incrementAndGet();
+            if (total % REJECTED_LOG_INTERVAL == 0L) {
+                System.err.println("[WARN] DoT 预测性闸门已累计拒绝 " + total
+                        + " 个请求，最后一次原因: " + rejected.getMessage());
+            }
         }
 
         @Override

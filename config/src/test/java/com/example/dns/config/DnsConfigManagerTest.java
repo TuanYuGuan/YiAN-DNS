@@ -86,7 +86,7 @@ class DnsConfigManagerTest {
                 upstreams:
                   - address: 9.9.9.9
                     protocol: UDP
-                    weight: 3
+                    weight: 3            # 已废弃的手动权重，旧配置键应被忽略
                 filter:
                   blocklists: [b1.txt, b2.txt]
                   allowlists: [a1.txt]
@@ -108,7 +108,10 @@ class DnsConfigManagerTest {
         DnsConfig config = DnsConfigManager.fromFiles(yaml).load();
         assertEquals(1, config.upstreams().size());
         assertEquals("9.9.9.9", config.upstreams().get(0).address());
-        assertEquals(3, config.upstreams().get(0).weight());
+        assertEquals("UDP", config.upstreams().get(0).protocol());
+        Map<?, ?> upstreamNode = (Map<?, ?>) ((List<?>) config.toTree().get("upstreams")).get(0);
+        assertFalse(upstreamNode.containsKey("weight"),
+                "手动权重已废弃，toTree 不得再输出 weight");
         assertEquals(List.of("b1.txt", "b2.txt"), config.filter().blocklistPaths());
         assertEquals(List.of("a1.txt"), config.filter().allowlistPaths());
         assertEquals(List.of("r1.txt"), config.filter().rewritePaths());
@@ -525,7 +528,7 @@ class DnsConfigManagerTest {
     }
 
     @Test
-    void 上游查询方式仅保留负载均衡与并行请求() throws Exception {
+    void 上游查询方式支持负载均衡趋势预测与并行请求() throws Exception {
         DnsConfigManager manager = new DnsConfigManager();
         DnsConfig defaults = manager.load();
         assertEquals("ROUND_ROBIN", defaults.upstream().strategy());
@@ -535,6 +538,13 @@ class DnsConfigManagerTest {
                 "配置值应规范化为大写枚举名");
         assertEquals("PARALLEL", ((Map<?, ?>) manager.current().toTree().get("upstream")).get("strategy"),
                 "toTree 应输出规范化后的查询方式");
+
+        manager.updateOverlay(Map.of("upstream", Map.of("strategy", "trend_prediction")));
+        assertEquals("TREND_PREDICTION", manager.current().upstream().strategy(),
+                "趋势预测配置值应规范化为大写枚举名");
+        assertEquals("TREND_PREDICTION",
+                ((Map<?, ?>) manager.current().toTree().get("upstream")).get("strategy"),
+                "toTree 应输出趋势预测方式");
     }
 
     @Test

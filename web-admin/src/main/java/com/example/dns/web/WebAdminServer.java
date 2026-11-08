@@ -18,6 +18,7 @@ import com.example.dns.web.controller.RuleController;
 import com.example.dns.web.controller.StatusController;
 import com.example.dns.web.controller.SystemController;
 import com.example.dns.web.controller.SystemInfoController;
+import com.example.dns.web.controller.UpstreamController;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
@@ -50,6 +51,7 @@ public final class WebAdminServer implements AdminServer {
     private final ConnectionsTracker connectionTracker;
     private final Runnable restartHandler;
     private final Runnable shutdownHandler;
+    private final UpstreamStateResetter upstreamStateResetter;
     private final Executor executor;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
@@ -66,6 +68,7 @@ public final class WebAdminServer implements AdminServer {
         this.connectionTracker = builder.connectionTracker;
         this.restartHandler = builder.restartHandler;
         this.shutdownHandler = builder.shutdownHandler;
+        this.upstreamStateResetter = builder.upstreamStateResetter;
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
@@ -92,6 +95,7 @@ public final class WebAdminServer implements AdminServer {
         new MaintenanceController(queryLog, metrics).register(router);
         new SystemController(restartHandler, shutdownHandler).register(router);
         new SystemInfoController().register(router);
+        new UpstreamController(upstreamStateResetter).register(router);
         router.anonymous("GET", "/", this::dashboard);
         router.anonymous("GET", "/index.html", this::dashboard);
         server.createContext("/assets/", this::staticAsset);
@@ -175,6 +179,7 @@ public final class WebAdminServer implements AdminServer {
         private Consumer<RuleService> engineRebuilder;
         private Runnable restartHandler;
         private Runnable shutdownHandler;
+        private UpstreamStateResetter upstreamStateResetter;
 
         private Builder(InetSocketAddress bindAddress) {
             this.bindAddress = bindAddress;
@@ -242,6 +247,12 @@ public final class WebAdminServer implements AdminServer {
         /** 系统设置页“关闭服务”动作；为空时 API 返回 503。 */
         public Builder shutdownHandler(Runnable shutdownHandler) {
             this.shutdownHandler = shutdownHandler;
+            return this;
+        }
+
+        /** 上游设置页“重置上游状态”动作；为空时 POST /api/upstream/reset 返回 503。 */
+        public Builder upstreamStateResetter(UpstreamStateResetter upstreamStateResetter) {
+            this.upstreamStateResetter = upstreamStateResetter;
             return this;
         }
 

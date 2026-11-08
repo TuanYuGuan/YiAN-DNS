@@ -10,6 +10,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * 轮询策略：在健康候选间按游标轮询；熔断中的候选排在末尾，
  * 保证健康候选耗尽后仍可作为兜底尝试。
+ *
+ * <p>游标只在健康子集上轮转：有 k 个健康候选时，每个候选成为首选的概率严格为 1/k；
+ * 全部健康时与原有实现（按全量候选数取模）逐次等价。</p>
  */
 public final class RoundRobinSelector implements UpstreamSelector {
 
@@ -26,12 +29,22 @@ public final class RoundRobinSelector implements UpstreamSelector {
     @Override
     public List<UpstreamCandidate> candidates(DnsRequest request) {
         int size = candidates.size();
-        int start = Math.floorMod(cursor.getAndIncrement(), size);
         List<UpstreamCandidate> healthy = new ArrayList<>(size);
         List<UpstreamCandidate> degraded = new ArrayList<>(size);
-        for (int i = 0; i < size; i++) {
-            UpstreamCandidate candidate = candidates.get((start + i) % size);
+        for (UpstreamCandidate candidate : candidates) {
             (candidate.health().allows() ? healthy : degraded).add(candidate);
+        }
+        // 游标只在健康子集上轮转：健康候选数为 k 时，首选分布严格为 1/k。
+        // 全健康时 healthy.size() == size，与原实现（按全量候选数取模）逐次等价。
+        if (!healthy.isEmpty()) {
+            int start = Math.floorMod(cursor.getAndIncrement(), healthy.size());
+            if (start != 0) {
+                List<UpstreamCandidate> rotated = new ArrayList<>(healthy.size());
+                for (int i = 0; i < healthy.size(); i++) {
+                    rotated.add(healthy.get((start + i) % healthy.size()));
+                }
+                healthy = rotated;
+            }
         }
         healthy.addAll(degraded);
         return healthy;

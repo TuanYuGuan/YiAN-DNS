@@ -39,6 +39,8 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -68,6 +70,28 @@ public final class SecureDnsTestSupport {
         Record question = Record.newRecord(
                 Name.fromConstantString("www.example.com."), Type.A, DClass.IN);
         return Message.newQuery(question);
+    }
+
+    /**
+     * 构造可阻塞的查询处理器：首个查询进入后占住 Guard 许可，直到测试释放 latch，
+     * 用于验证“许可耗尽时拒绝且不创建额外虚拟线程”。
+     */
+    static DnsServerHandler newBlockingHandler(CountDownLatch entered, CountDownLatch release) {
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(
+                null, null,
+                request -> {
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return CompletableFuture.completedFuture(
+                            ResponseFactory.noerror(request.id(),
+                                    ResponseFactory.a(request.normalizedQname(), 60, "1.2.3.4")));
+                },
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+        return new DnsServerHandler(new DnsjavaCodec(), pipeline);
     }
 
     /** keytool 生成单条 RSA 自签证书并组装为 TlsMaterial（PKCS#12 内存读取，不经 PEM 文件）。 */

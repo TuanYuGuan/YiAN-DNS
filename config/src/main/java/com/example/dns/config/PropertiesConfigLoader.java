@@ -31,7 +31,7 @@ public final class PropertiesConfigLoader implements ConfigLoader {
         for (String item : upstreamsValue.split(",")) {
             String trimmed = item.trim();
             if (!trimmed.isEmpty()) {
-                upstreams.add(new DnsConfig.UpstreamEntry(trimmed, "UDP", 1));
+                upstreams.add(new DnsConfig.UpstreamEntry(trimmed, "UDP"));
             }
         }
         var cache = new DnsConfig.CacheConfig(

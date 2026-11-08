@@ -1,8 +1,8 @@
-# DNS Gateway（v1.0.2-RC1）
+# DNS Gateway（v1.0.3-RC1）
 
 企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：v1.0.2-RC1
+- **版本**：v1.0.3-RC1
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
@@ -15,7 +15,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.2-RC1.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.3-RC1.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -24,7 +24,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.0.2-RC1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.3-RC1.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -53,7 +53,7 @@ nslookup baidu.com 127.0.0.1
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.0.2-RC1.jar [配置文件路径]
+java -jar dns-proxy-1.0.3-RC1.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -97,12 +97,11 @@ server:              # DNS 监听
   doq:               # DNS over QUIC（RFC 9250，ALPN doq），默认禁用，可与 DoT 同端口共存
     enabled: false
     port: 853
-upstreams:           # 上游 DNS（至少一条）
+upstreams:           # 上游 DNS（至少一条；节点权重无需配置，由趋势预测自动计算）
   - address: 223.5.5.5        # 支持 host 或 host:port
     protocol: UDP            # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
-    weight: 2                # 越大越优先（映射为内部 priority）
 upstream:            # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
-  strategy: ROUND_ROBIN      # ROUND_ROBIN 负载均衡 / PARALLEL 并行请求
+  strategy: ROUND_ROBIN      # ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求
 filter:              # AdGuard 风格规则（文件不存在则告警跳过）
   blocklists: [data/filters/ad-hosts.txt]   # 全局黑名单（||domain^、hosts IP 行等）
   allowlists: [data/filters/allow.txt]      # 全局白名单（@@ 例外优先于黑名单）
@@ -204,7 +203,7 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.2-RC1
+Implementation-Version: 1.0.3-RC1
 ```
 ---
 
@@ -221,12 +220,133 @@ Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖�
 | logging | 查询日志（JSONL 按天轮转 / 内存环形缓冲，异步刷盘） |
 | metrics | 内存指标注册表（计数器/延迟/仪表） |
 | filter-engine | AdGuard 风格规则解析、黑名单/白名单/重写匹配、按客户端分组的过滤引擎 |
-| upstream-resolver | UDP/TCP/DoT/DoH 上游传输、轮询/优先级/failover 负载均衡、熔断健康检查 |
+| upstream-resolver | UDP/TCP/DoT/DoH 上游传输、负载均衡/趋势预测（RTT 代价能量 + SWRR）/并行请求、熔断健康检查 |
 | cache | Caffeine W-TinyLFU 缓存（per-entry TTL、负缓存、统计） |
 | dns-proxy | UDP/TCP/DoT/DoH/DoQ 代理服务器、查询流水线（过滤→缓存→上游）、整体启动入口 |
 | web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话） |
 
 启动入口 `com.example.dns.proxy.DnsGatewayApplication` 按 12 步装配：配置加载 → 指标 → 查询日志 → 插件装载 → 动态规则服务 → 过滤引擎 → 缓存 → 上游转发器 → 查询流水线 → UDP/TCP 监听 → 安全传输（DoT/DoH/DoQ） → Web 管理。
+
+---
+
+## 核心数学模型
+
+本项目有两处核心算法基于明确的数学模型：上游「趋势预测」动态调度（`upstream-resolver` 的 `com.example.dns.upstream.scheduler` 包）与缓存「频率感知动态 TTL」（`cache` 模块的 `FrequencyAwareCache`）。以下公式与代码实现严格一一对应。
+
+### 上游调度：趋势预测（TREND_PREDICTION）
+
+该模型仅用于上游查询方式「趋势预测」；「负载均衡」（ROUND_ROBIN，顺序轮换）与「并行请求」（PARALLEL，并发全部取最快）不使用本模型。节点权重完全由后台调度器自动计算，无需手动配置。
+
+#### 1. 节点时序指标（NodeMetrics）
+
+每个上游节点维护一份不可变指标快照，通过 `AtomicReference` CAS 无锁更新（每次成功查询采样一次 RTT，单位毫秒）：
+
+| 指标 | 定义 | 默认参数 |
+|------|------|----------|
+| μ（EMA RTT） | `μ(t) = α·rtt(t) + (1-α)·μ(t-1)` | α = 0.3 |
+| v（一阶导，恶化速度） | `v(t) = μ(t) - μ(t-1)`，正数表示变慢 | — |
+| a（二阶导，恶化加速度） | `a(t) = μ(t) - 2·μ(t-1) + μ(t-2)` | — |
+| σ（RTT 标准差） | 最近窗口的样本标准差（分母 n-1） | 窗口 = 5 个样本 |
+| 积分健康窗口 | 布尔环形窗口，每秒记录一次「本周期未被熔断」 | N = 10 |
+
+#### 2. 代价能量函数 J
+
+```
+J = exp(0.01·μ) + 2·max(0, v) + 1.5·|a| + σ/μ
+```
+
+| 项 | 惩罚对象 | 设计语义 |
+|----|----------|----------|
+| `exp(0.01·μ)` | RTT 绝对水平 | μ 每增加 100ms，该项放大约 e 倍（指数惩罚） |
+| `2·max(0, v)` | 上行趋势 | 只惩罚变慢（v>0），变快不奖励 |
+| `1.5·|a|` | 曲率 / 抖动 | 恶化加速度越剧烈代价越高 |
+| `σ/μ` | 相对离散度 | 变异系数，衡量节点稳定性 |
+
+冷启动补全：节点尚无样本时 μ=σ=0，`σ/μ` 数学上未定义；实现将该项贡献定义为 0（无观测即无离散度），其余三项不变。
+
+#### 3. Softmax 权重
+
+```
+logit_i = -0.5·J_i + ln(b_i)
+W_i = exp(logit_i) / Σ_k exp(logit_k)
+```
+
+- `b` 为积分健康加成倍率：仅当积分窗口**已填满且全部健康**（连续 10 秒无熔断）时 `b = 1.2`，否则 `b = 1`。该加成等价于对未归一化权重乘以 `b`。
+- **熔断节点 `W_i` 直接置 0**（由 `BackoffController` 函数式接口适配 `UpstreamHealth.isOpen` 判定，节点键为 `host:port` authority）。
+- 数值实现利用 Softmax 的平移不变性（先减去最大 logit 再取指数），避免 `exp(-0.5·J)` 在 J 很大时整体下溢为 0 导致 0/0；数学结果与原式完全相同。
+
+#### 4. 量化发布
+
+- 归一化权重 `W × 100` 四舍五入为 0~100 的整数，写入 `AtomicIntegerArray`；健康节点权重为正但取整后为 0 时提升为 1，防止量化饿死。
+- 后台**单线程**（守护线程 `dns-weight-scheduler`）固定 **1 秒**周期执行「采样 → 计算 → 发布」；启动时先同步发布一次，避免首个周期内权重全 0；单轮计算失败保留上一版权重。
+- 主请求链路只读该数组（无锁、无分配），计算与发布完全不在查询路径上。
+
+#### 5. SWRR 平滑加权轮询（SmoothWeightedRoundRobinRouter）
+
+在发布权重之上执行 Nginx 风格平滑加权轮询，避免高权重节点被连续扎堆选中：
+
+```
+每轮：current[i] += weight[i]（所有可用节点）
+选中：current 最大的节点 i*
+扣减：current[i*] -= Σ weight
+```
+
+- 并发语义：每节点两次 `addAndGet`，**所有 current 权重之和严格守恒**（每次调用净变化为 0），长期选中比例严格收敛到权重比；「选最大」与「扣减」非同一原子操作，瞬时平滑性弱化是有意取舍（避免查询路径全局锁）。
+- 权重为 0 的节点（熔断或量化为 0）不参与选路且 current 归零，避免恢复瞬间因历史欠账被连续选中；全部节点权重为 0 时返回 -1，由上层降级处理。
+
+### 缓存：频率感知动态 TTL（FrequencyAwareCache）
+
+默认缓存引擎为 Caffeine（W-TinyLFU）；通过 JVM 参数 `-Ddns.cache.engine=frequency` 切换到本引擎（回滚 = 删参数重启），既有配置字段与 REST 契约不变。
+
+#### 1. 访问频率 f（指数衰减频次）
+
+每次访问该域名的缓存条目，以无锁 CAS（`AtomicReference` 指向不可变数据）更新频率：
+
+```
+f ← f·exp(-λ·Δt) + 1        λ = ln2 / 300
+```
+
+- 半衰期 300 秒：5 分钟不访问则热度减半，避免历史访问永久抬高 TTL。
+- 读取时按 `f·exp(-λ·(now - lastAccess))` 折算当前值；CAS 重试时取 `max(now, lastAccess)` 作为时间基准，防止时钟倒挂导致频次被过度衰减。
+
+#### 2. 频率倍率函数 mult(f)
+
+Michaelis-Menten 形式的饱和函数（k 默认 100，即 `frequencyK` 半饱和点）：
+
+```
+mult(f) = 2/3 + (1.75 - 2/3)·f/(f+k)
+```
+
+| f | mult(f) | 语义 |
+|---|---------|------|
+| 0 | 2/3 | 冷域名缩短 TTL，加快失效周转 |
+| k = 100 | 1.2083（中值） | 典型热点域名的分钟级热度 |
+| → ∞ | 1.75 | 热点 TTL 放大上限，避免长期不复核上游 |
+
+#### 3. TTL 计算链与边界
+
+```
+ttlDyn = round(ttlBase · mult(f))
+  → 绝对安全 clamp [10, 86400] 秒
+  → 用户边界：先按 maxCacheTime 截断，再按 minCacheTime 提升（0 = 不限制）
+```
+
+- 数值实现先做有限性与区间拦截再 `Math.round`，不依赖尾部 clamp 兜底超大 double。
+- 动态浮动**开启条件**（全部满足）：`minCacheTime == 0 或 ≥ 30`；`maxCacheTime == 0 或 ≤ 86400`；两者均 > 0 时 `min ≤ max`。不满足时构造器告警并退化为传统逻辑：`applyUserBounds(clamp(ttlBase, 10, 86400), min, max)`。
+
+#### 4. 负缓存（NXDOMAIN）语义
+
+NXDOMAIN 只做安全 clamp 与 `maxCacheTime` 截断，**绝不被 `minCacheTime` 提升**。这是与正缓存的有意分歧：负缓存的业务意义是「允许域名快速复活」，被 min 提升会人为拉长新注册域名「解析不存在」的窗口。
+
+#### 5. 容量淘汰（采样退化）
+
+容量超限时随机采样 5 条，淘汰「衰减访问分数」最低者，不做全表排序：
+
+```
+s ← 0.99·s + 1（每次命中）
+```
+
+访问分数稳态上限约 100（`1/(1-0.99)`），长期运行后冷热条目仍可区分；频率 `f`（管 TTL）与访问分数 `s`（管淘汰）是两套独立的热度语义。
 
 ---
 

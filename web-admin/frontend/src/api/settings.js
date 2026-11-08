@@ -25,6 +25,10 @@ export function restartService() {
 export function shutdownService() {
   return request('/api/system/shutdown', { method: 'POST' })
 }
+
+export function resetUpstreamState() {
+  return request('/api/upstream/reset', { method: 'POST' })
+}
 export function fetchSystemInfo() {
   return request('/api/system/info')
 }

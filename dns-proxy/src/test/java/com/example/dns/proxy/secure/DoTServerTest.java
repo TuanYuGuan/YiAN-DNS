@@ -7,6 +7,7 @@ import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsHandlerPipeline;
 import com.example.dns.proxy.DnsServerHandler;
+import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +15,7 @@ import org.xbill.DNS.DClass;
 
 import org.xbill.DNS.Message;
 import org.xbill.DNS.Name;
+import org.xbill.DNS.Rcode;
 import org.xbill.DNS.Record;
 import org.xbill.DNS.Section;
 import org.xbill.DNS.Type;
@@ -40,7 +42,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -274,6 +278,63 @@ class DoTServerTest {
         try (ServerSocket rebound = new ServerSocket()) {
             rebound.bind(new InetSocketAddress("127.0.0.1", port));
         }
+    }
+
+    @Test
+    void rejectsWithServfailWhenPredictiveGuardExhausted() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (PredictiveVirtualThreadGuard guard = new PredictiveVirtualThreadGuard(
+                1, 1, 8.0, 1, 1, 0, () -> 0)) {
+            DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                    SecureDnsTestSupport.newBlockingHandler(entered, release),
+                    generateTlsMaterial(), null, "TLSv1.2", false, guard);
+            try {
+                server.start();
+                try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                    socket.setSoTimeout(5_000);
+                    DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                    DataInputStream in = new DataInputStream(socket.getInputStream());
+
+                    Message first = buildQuery();
+                    writeFrame(out, first);
+                    assertTrue(entered.await(2, TimeUnit.SECONDS), "首个查询应进入流水线");
+                    assertEquals(1, guard.activeVirtualThreads(), "首个查询应占用唯一许可");
+
+                    Message second = buildQuery();
+                    writeFrame(out, second);
+                    Message rejected = readFrame(in);
+                    assertEquals(Rcode.SERVFAIL, rejected.getHeader().getRcode(),
+                            "闸门拒绝必须回 SERVFAIL");
+                    assertEquals(second.getHeader().getID(), rejected.getHeader().getID(),
+                            "SERVFAIL 必须复用原查询 ID");
+                    assertEquals(1, guard.rejectedTasks(), "拒绝计数应为 1");
+                    assertEquals(1, guard.activeVirtualThreads(),
+                            "拒绝不得创建额外虚拟线程");
+
+                    release.countDown();
+                    Message firstResponse = readFrame(in);
+                    assertEquals(Rcode.NOERROR, firstResponse.getHeader().getRcode(),
+                            "释放许可后首个查询应正常返回");
+                }
+            } finally {
+                server.stop();
+            }
+        }
+    }
+
+    private static void writeFrame(DataOutputStream out, Message query) throws IOException {
+        byte[] wire = query.toWire();
+        out.writeShort(wire.length);
+        out.write(wire);
+        out.flush();
+    }
+
+    private static Message readFrame(DataInputStream in) throws IOException {
+        int length = in.readUnsignedShort();
+        byte[] payload = new byte[length];
+        in.readFully(payload);
+        return new Message(payload);
     }
 
     private static DnsServerHandler newHandler() {

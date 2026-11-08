@@ -1,9 +1,11 @@
 package com.example.dns.proxy.secure;
 
 import com.example.dns.proxy.DnsGatewayApplication;
+import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.xbill.DNS.Message;
+import org.xbill.DNS.Rcode;
 import org.xbill.DNS.Section;
 
 import javax.net.ssl.SSLContext;
@@ -29,6 +31,9 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -243,6 +248,49 @@ class DoHServerTest {
                     "ALPN 无交集应明确终止连接: " + error);
         } finally {
             server.stop();
+        }
+    }
+
+    @Test
+    void rejectsWithServfailWhenPredictiveGuardExhausted() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (PredictiveVirtualThreadGuard guard = new PredictiveVirtualThreadGuard(
+                1, 1, 8.0, 1, 1, 0, () -> 0)) {
+            DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
+                    SecureDnsTestSupport.newBlockingHandler(entered, release),
+                    tlsMaterial(), "/dns-query", null, "TLSv1.2", false, guard);
+            try {
+                server.start();
+                HttpClient client = newHttpClient();
+                byte[] query = SecureDnsTestSupport.buildQuery().toWire();
+                HttpRequest post = HttpRequest.newBuilder()
+                        .uri(dohUri(server, "/dns-query"))
+                        .header("Content-Type", DNS_MEDIA_TYPE)
+                        .timeout(Duration.ofSeconds(5))
+                        .POST(HttpRequest.BodyPublishers.ofByteArray(query))
+                        .build();
+
+                CompletableFuture<HttpResponse<byte[]>> firstFuture =
+                        client.sendAsync(post, HttpResponse.BodyHandlers.ofByteArray());
+                assertTrue(entered.await(2, TimeUnit.SECONDS), "首个查询应进入流水线");
+                assertEquals(1, guard.activeVirtualThreads(), "首个查询应占用唯一许可");
+
+                HttpResponse<byte[]> second = client.send(post, HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(200, second.statusCode(), "DoH 拒绝仍应返回 HTTP 200");
+                Message rejected = new Message(second.body());
+                assertEquals(Rcode.SERVFAIL, rejected.getHeader().getRcode(),
+                        "闸门拒绝必须在 DNS 层返回 SERVFAIL");
+                assertEquals(1, guard.rejectedTasks(), "拒绝计数应为 1");
+
+                release.countDown();
+                HttpResponse<byte[]> first = firstFuture.get(5, TimeUnit.SECONDS);
+                assertEquals(200, first.statusCode());
+                assertEquals(Rcode.NOERROR, new Message(first.body()).getHeader().getRcode(),
+                        "释放许可后首个查询应正常返回");
+            } finally {
+                server.stop();
+            }
         }
     }
 

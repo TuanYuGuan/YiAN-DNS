@@ -3,6 +3,7 @@ package com.example.dns.proxy.secure;
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
+import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -56,7 +57,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.SSLEngine;
 
@@ -74,6 +77,12 @@ public final class DoHServer implements SecureDnsServer {
     private static final String DEFAULT_PATH = "/dns-query";
     private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.2";
     private static final String DNS_MEDIA_TYPE = "application/dns-message";
+
+    /**
+     * 拒绝日志节流间隔：拒绝计数每递增到 10_000 的整数倍才同步写一条 stderr，
+     * 防止洪峰下逐条同步 WARN 把云服务器系统盘 I/O 打满。
+     */
+    private static final long REJECTED_LOG_INTERVAL = 10_000L;
     private static final Set<String> SUPPORTED_ALPN_PROTOCOLS =
             Set.of(ApplicationProtocolNames.HTTP_2, ApplicationProtocolNames.HTTP_1_1);
     private static final AttributeKey<String> ALPN_NO_COMMON_PROTOCOL =
@@ -85,6 +94,9 @@ public final class DoHServer implements SecureDnsServer {
     private final String path;
     private final int idleSeconds;
     private final ConnectionsTracker connections;
+    private final PredictiveVirtualThreadGuard guard;
+    /** DoH 数据面闸门拒绝累计计数（无锁，跨连接/stream 共享，热路径只递增）。 */
+    private final AtomicLong rejectedQueries = new AtomicLong();
     private final String minTlsVersion;
     private final boolean legacyRsaCompat;
 
@@ -125,6 +137,15 @@ public final class DoHServer implements SecureDnsServer {
                 legacyRsaCompat);
     }
 
+    /** 默认空闲超时 + 预测性闸门。 */
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, ConnectionsTracker connections,
+                     String minTlsVersion, boolean legacyRsaCompat,
+                     PredictiveVirtualThreadGuard guard) {
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections,
+                minTlsVersion, legacyRsaCompat, guard);
+    }
+
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
                      ConnectionsTracker connections) {
@@ -141,12 +162,25 @@ public final class DoHServer implements SecureDnsServer {
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
                      ConnectionsTracker connections, String minTlsVersion, boolean legacyRsaCompat) {
+        this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, minTlsVersion,
+                legacyRsaCompat, null);
+    }
+
+    /**
+     * 全参构造器：guard 非空时每查询先取得预测性许可再创建虚拟线程；
+     * guard 为空时保持原有每任务虚拟线程 executor（测试/嵌入兼容）。
+     */
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, int idleSeconds,
+                     ConnectionsTracker connections, String minTlsVersion, boolean legacyRsaCompat,
+                     PredictiveVirtualThreadGuard guard) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.path = normalizePath(path);
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
         this.connections = connections;
+        this.guard = guard;
         this.minTlsVersion = TlsPolicy.normalize(minTlsVersion);
         this.legacyRsaCompat = legacyRsaCompat && TlsPolicy.TLS_1_2.equals(this.minTlsVersion);
     }
@@ -157,8 +191,10 @@ public final class DoHServer implements SecureDnsServer {
             throw new IllegalStateException("DoH 服务已启动");
         }
         SslContext sslContext = buildSslContext();
-        queryExecutor = Executors.newThreadPerTaskExecutor(
-                Thread.ofVirtual().name("dns-doh-query-", 0).factory());
+        if (guard == null) {
+            queryExecutor = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("dns-doh-query-", 0).factory());
+        }
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
         ServerBootstrap bootstrap = new ServerBootstrap()
@@ -190,7 +226,9 @@ public final class DoHServer implements SecureDnsServer {
                                                         @Override
                                                         protected void initChannel(Channel streamChannel) {
                                                             streamChannel.pipeline().addLast(
-                                                                    new DoHStreamHandler(handler, path, queryExecutor));
+                                                                    new DoHStreamHandler(handler, path,
+                                                                            queryExecutor, guard,
+                                                                            rejectedQueries));
                                                         }
                                                     }));
                                             // 连接级 HTTP/2 异常（如 preface 非法）记录限流日志后关闭，避免 Netty 尾部堆栈刷屏
@@ -210,7 +248,8 @@ public final class DoHServer implements SecureDnsServer {
                                             // HTTP/1.1（含未协商 ALPN 的客户端）：RFC 8484 允许 HTTP/1.1 与 HTTP/2
                                             ctx.pipeline().addLast(new HttpServerCodec());
                                             ctx.pipeline().addLast(new HttpObjectAggregator(MAX_MESSAGE_LENGTH + 8192));
-                                            ctx.pipeline().addLast(new DoHHttp1Handler(handler, path, queryExecutor));
+                                            ctx.pipeline().addLast(new DoHHttp1Handler(handler, path, queryExecutor, guard,
+                                                    rejectedQueries));
                                             return;
                                         }
                                         // 服务端 selector 只选择双方都支持的协议，此处为防御性兜底：不再静默回落 HTTP/1.1
@@ -408,16 +447,21 @@ public final class DoHServer implements SecureDnsServer {
         private final DnsServerHandler handler;
         private final String path;
         private final ExecutorService executor;
+        private final PredictiveVirtualThreadGuard guard;
+        private final AtomicLong rejectedQueries;
 
 
         private boolean bodyExpected;
         private boolean completed;
         private ByteBuf bodyBuffer;
 
-        DoHStreamHandler(DnsServerHandler handler, String path, ExecutorService executor) {
+        DoHStreamHandler(DnsServerHandler handler, String path, ExecutorService executor,
+                         PredictiveVirtualThreadGuard guard, AtomicLong rejectedQueries) {
             this.handler = handler;
             this.path = path;
             this.executor = executor;
+            this.guard = guard;
+            this.rejectedQueries = rejectedQueries;
         }
 
         @Override
@@ -509,7 +553,7 @@ public final class DoHServer implements SecureDnsServer {
         /** 查询在虚拟线程执行避免阻塞 IO 线程，完成后回写本 stream。 */
         private void processQuery(ChannelHandlerContext ctx, byte[] payload) {
             InetSocketAddress client = (InetSocketAddress) ctx.channel().parent().remoteAddress();
-            executor.execute(() -> {
+            Runnable task = () -> {
                 byte[] encoded;
                 try {
                     encoded = handler.process(payload, client, "DoH");
@@ -522,7 +566,31 @@ public final class DoHServer implements SecureDnsServer {
                 if (ctx.channel().isActive()) {
                     writeDnsResponse(ctx, encoded);
                 }
-            });
+            };
+            if (guard != null) {
+                try {
+                    guard.executeTask(task);
+                } catch (RejectedExecutionException rejected) {
+                    logRejectionThrottled(rejected);
+                    if (ctx.channel().isActive()) {
+                        writeDnsResponse(ctx, handler.servfail(payload));
+                    }
+                }
+            } else {
+                executor.execute(task);
+            }
+        }
+
+        /**
+         * 拒绝日志节流：无锁累计计数，每达到 {@value #REJECTED_LOG_INTERVAL} 次才同步写一条 WARN。
+         * {@code incrementAndGet()} 返回值全局唯一，并发下也不会出现同阈值重复打印。
+         */
+        private void logRejectionThrottled(RejectedExecutionException rejected) {
+            long total = rejectedQueries.incrementAndGet();
+            if (total % REJECTED_LOG_INTERVAL == 0L) {
+                System.err.println("[WARN] DoH 预测性闸门已累计拒绝 " + total
+                        + " 个请求，最后一次原因: " + rejected.getMessage());
+            }
         }
 
         private void writeDnsResponse(ChannelHandlerContext ctx, byte[] encoded) {
@@ -582,11 +650,16 @@ public final class DoHServer implements SecureDnsServer {
         private final DnsServerHandler handler;
         private final String path;
         private final ExecutorService executor;
+        private final PredictiveVirtualThreadGuard guard;
+        private final AtomicLong rejectedQueries;
 
-        DoHHttp1Handler(DnsServerHandler handler, String path, ExecutorService executor) {
+        DoHHttp1Handler(DnsServerHandler handler, String path, ExecutorService executor,
+                        PredictiveVirtualThreadGuard guard, AtomicLong rejectedQueries) {
             this.handler = handler;
             this.path = path;
             this.executor = executor;
+            this.guard = guard;
+            this.rejectedQueries = rejectedQueries;
         }
 
         @Override
@@ -629,7 +702,7 @@ public final class DoHServer implements SecureDnsServer {
         private void process(ChannelHandlerContext ctx, FullHttpRequest request, byte[] payload) {
             InetSocketAddress client = (InetSocketAddress) ctx.channel().remoteAddress();
             boolean keepAlive = HttpUtil.isKeepAlive(request);
-            executor.execute(() -> {
+            Runnable task = () -> {
                 byte[] encoded;
                 try {
                     encoded = handler.process(payload, client, "DoH");
@@ -651,7 +724,31 @@ public final class DoHServer implements SecureDnsServer {
                     return;
                 }
                 write(ctx, keepAlive, HttpResponseStatus.OK, encoded);
-            });
+            };
+            if (guard != null) {
+                try {
+                    guard.executeTask(task);
+                } catch (RejectedExecutionException rejected) {
+                    logRejectionThrottled(rejected);
+                    if (ctx.channel().isActive()) {
+                        write(ctx, keepAlive, HttpResponseStatus.OK, handler.servfail(payload));
+                    }
+                }
+            } else {
+                executor.execute(task);
+            }
+        }
+
+        /**
+         * 拒绝日志节流：无锁累计计数，每达到 {@value #REJECTED_LOG_INTERVAL} 次才同步写一条 WARN。
+         * {@code incrementAndGet()} 返回值全局唯一，并发下也不会出现同阈值重复打印。
+         */
+        private void logRejectionThrottled(RejectedExecutionException rejected) {
+            long total = rejectedQueries.incrementAndGet();
+            if (total % REJECTED_LOG_INTERVAL == 0L) {
+                System.err.println("[WARN] DoH(HTTP/1.1) 预测性闸门已累计拒绝 " + total
+                        + " 个请求，最后一次原因: " + rejected.getMessage());
+            }
         }
 
         /** 在虚拟线程或 IO 线程写回；body 为 null 表示空响应。 */

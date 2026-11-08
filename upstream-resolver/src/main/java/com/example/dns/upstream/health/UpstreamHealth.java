@@ -47,6 +47,15 @@ public final class UpstreamHealth {
         }
     }
 
+    /**
+     * 原地复位熔断状态：连续失败计数清零、冷却窗口立即结束。
+     * 供管理端“重置上游状态”与热更新状态重置开关使用；不改变阈值与冷却参数。
+     */
+    public synchronized void reset() {
+        consecutiveFailures.set(0);
+        openUntilEpochMs = 0;
+    }
+
     public int consecutiveFailures() {
         return consecutiveFailures.get();
     }

@@ -5,7 +5,8 @@ import java.util.Objects;
 /**
  * 单个上游 DNS 服务器的配置：地址、端口、协议、单次超时、优先级、DoH 路径与 DoT SNI。
  * timeoutMs <= 0 时由 UpstreamConfig 使用默认超时。
- * priority 越小越优先（PRIORITY/FAILOVER 策略按此排序）。
+ * priority 越小越优先（PRIORITY/FAILOVER 策略按此排序）；网关路径
+ * （{@code DnsGatewayApplication.toEndpoint}）恒传 0，仅当库调用方自行设置时该字段才有意义。
  */
 public record UpstreamEndpoint(
         String address,

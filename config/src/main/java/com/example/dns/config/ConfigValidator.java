@@ -132,9 +132,7 @@ public final class ConfigValidator {
                 errors.add(new ConfigError(base + ".protocol",
                         "不支持的协议: " + entry.protocol() + "（允许 UDP/TCP/DOT/DOH）"));
             }
-            if (entry.weight() <= 0) {
-                errors.add(new ConfigError(base + ".weight", "权重必须为正整数"));
-            }
+
         }
     }
 
@@ -143,7 +141,7 @@ public final class ConfigValidator {
         if (!policy.isSupported()) {
             errors.add(new ConfigError("upstream.strategy",
                     "不支持的上游查询方式: " + policy.strategy()
-                            + "（仅支持 ROUND_ROBIN 负载均衡 / PARALLEL 并行请求）"));
+                            + "（仅支持 ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求）"));
         }
     }
 

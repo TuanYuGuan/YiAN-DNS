@@ -34,16 +34,14 @@ yianlink:                   # YiAN-Link 私有应用层传输（仅搬运加密 
 upstreams:                  # 上游 DNS
   - address: 223.5.5.5      # 阿里 DNS
     protocol: UDP           # UDP / TCP / DOT / DOH
-    weight: 2
   - address: 119.29.29.29   # 腾讯 DNSPod
     protocol: UDP
-    weight: 1
   - address: 1.1.1.1        # Cloudflare DoT
     protocol: DOT
-    weight: 1
 
 upstream:                   # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
-  strategy: ROUND_ROBIN     # ROUND_ROBIN 负载均衡 / PARALLEL 并行请求
+  strategy: ROUND_ROBIN     # ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求
+  resetStateOnUpdate: false # 保存配置时是否重置熔断与 RTT 状态（默认 false=尽量保留）
 
 filter:                     # 过滤规则（AdGuard Home 风格分层名单）
   blocklists:               # 全局黑名单

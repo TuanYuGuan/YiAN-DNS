@@ -7,12 +7,13 @@
     "threads": 8
   },
   "upstreams": [
-    { "address": "223.5.5.5", "protocol": "UDP", "weight": 2 },
-    { "address": "119.29.29.29", "protocol": "UDP", "weight": 1 },
-    { "address": "1.1.1.1", "protocol": "DOT", "weight": 1 }
+    { "address": "223.5.5.5", "protocol": "UDP" },
+    { "address": "119.29.29.29", "protocol": "UDP" },
+    { "address": "1.1.1.1", "protocol": "DOT" }
   ],
   "upstream": {
-    "strategy": "ROUND_ROBIN"
+    "strategy": "ROUND_ROBIN",
+    "resetStateOnUpdate": false
   },
   "filter": {
     "blocklists": [

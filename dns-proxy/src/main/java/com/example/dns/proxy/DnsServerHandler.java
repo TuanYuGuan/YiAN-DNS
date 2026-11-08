@@ -76,4 +76,34 @@ public final class DnsServerHandler {
         head[3] = (byte) 0x81;
         return head;
     }
+
+    /**
+     * 为预测性闸门拒绝路径编码 SERVFAIL 应答（回显原查询 ID/Question/EDNS0）。
+     *
+     * <p>拒绝发生在创建虚拟线程之前，不进入查询流水线，因此这里独立编码；
+     * 原始报文不可解析时回退到 12 字节最小 DNS 头，保证客户端至少收到 SERVFAIL，
+     * 不会因闸门拒绝而超时或收到空包。</p>
+     *
+     * @param payload 原始 DNS 查询报文
+     * @return 可直接回写的 SERVFAIL 报文
+     */
+    public byte[] servfail(byte[] payload) {
+        try {
+            return codec.encodeResponse(
+                    DnsResponse.error("servfail", DnsErrorCode.SERVFAIL), payload);
+        } catch (RuntimeException e) {
+            return minimalServfail(payload);
+        }
+    }
+
+    private static byte[] minimalServfail(byte[] payload) {
+        byte[] head = new byte[12];
+        if (payload != null && payload.length >= 2) {
+            head[0] = payload[0];
+            head[1] = payload[1];
+        }
+        head[2] = (byte) 0x81; // QR=1, RD=1
+        head[3] = (byte) 0x82; // RA=1, RCODE=SERVFAIL(2)
+        return head;
+    }
 }

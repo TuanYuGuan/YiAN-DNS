@@ -11,6 +11,7 @@ import com.example.dns.upstream.selector.RandomSelector;
 import com.example.dns.upstream.selector.RoundRobinSelector;
 import com.example.dns.upstream.selector.SequentialSelector;
 import com.example.dns.upstream.selector.UpstreamSelector;
+import com.example.dns.upstream.state.UpstreamStateRegistry;
 import com.example.dns.upstream.transport.TransportFactory;
 import com.example.dns.upstream.transport.UpstreamTransport;
 
@@ -60,6 +61,13 @@ public final class UpstreamForwarder
     private final Semaphore concurrency;
     private final UpstreamStats stats = new UpstreamStats();
     private final MetricsRegistry metrics;
+    private final RttRecorder rttRecorder;
+
+    /** RTT 打点回调：网络请求成功返回后调用；允许为 null（不启用动态调度）。 */
+    @FunctionalInterface
+    public interface RttRecorder {
+        void record(UpstreamCandidate candidate, double rttMillis);
+    }
 
     public UpstreamForwarder(UpstreamConfig config) {
         this(config, null, DEFAULT_EXECUTOR, false);
@@ -75,27 +83,90 @@ public final class UpstreamForwarder
 
     public UpstreamForwarder(UpstreamConfig config, MetricsRegistry metrics,
                              ExecutorService executor, boolean ownsExecutor) {
+        this(config, createCandidates(config), null, metrics, executor, ownsExecutor, null);
+    }
+
+    /**
+     * 动态调度装配入口：由调用方提供候选列表（与调度器共享同一批 {@link UpstreamHealth} 实例）
+     * 与选择器；超时、重试、并发闸门逻辑与既有构造器完全一致。
+     *
+     * @param config      上游配置（超时/重试/并发上限仍从这里读取）
+     * @param candidates  已创建的候选列表；为 null/空时回退到内部构建
+     * @param selector    选择器；为 null 时按 {@code config.strategy()} 创建原策略
+     * @param metrics     指标注册表，可为 null
+     * @param rttRecorder RTT 打点回调，可为 null
+     */
+    public UpstreamForwarder(UpstreamConfig config, List<UpstreamCandidate> candidates,
+                             UpstreamSelector selector, MetricsRegistry metrics,
+                             RttRecorder rttRecorder) {
+        this(config, candidates, selector, metrics, DEFAULT_EXECUTOR, false, rttRecorder);
+    }
+
+    public UpstreamForwarder(UpstreamConfig config, List<UpstreamCandidate> candidates,
+                             UpstreamSelector selector, MetricsRegistry metrics,
+                             ExecutorService executor, boolean ownsExecutor,
+                             RttRecorder rttRecorder) {
         this.config = Objects.requireNonNull(config, "config");
         this.metrics = metrics;
         this.executor = Objects.requireNonNull(executor, "executor");
         this.ownsExecutor = ownsExecutor;
+        this.rttRecorder = rttRecorder;
         this.concurrency = new Semaphore(config.maxConcurrent());
-        List<UpstreamCandidate> built = new ArrayList<>(config.endpoints().size());
-        for (UpstreamEndpoint endpoint : config.endpoints()) {
+        List<UpstreamCandidate> effective = (candidates == null || candidates.isEmpty())
+                ? createCandidates(config) : candidates;
+        this.candidates = List.copyOf(effective);
+        this.selector = selector != null ? selector : defaultSelector(config, this.candidates);
+    }
+
+    /**
+     * 按配置构建候选：每条上游一个传输通道 + 一个独立的 {@link UpstreamHealth}。
+     * 装配方与 {@link #UpstreamForwarder(UpstreamConfig, List, UpstreamSelector, MetricsRegistry, RttRecorder)}
+     * 必须共用同一批候选对象，否则熔断状态与 RTT 打点会分裂到两套实例上。
+     */
+    public static List<UpstreamCandidate> createCandidates(UpstreamConfig config) {
+        return createCandidates(config, null);
+    }
+
+    /**
+     * 热更新装配入口：熔断器按 {@link UpstreamStateRegistry} 复用，transport 每次重建
+     * （旧转发器 close 会关闭旧通道，复用通道会拿到已关闭对象）。
+     *
+     * @param registry 状态复用表；为 null 时每次全新构建（启动/测试默认行为）
+     */
+    public static List<UpstreamCandidate> createCandidates(UpstreamConfig config,
+                                                           UpstreamStateRegistry registry) {
+        Objects.requireNonNull(config, "config");
+        List<UpstreamEndpoint> endpoints = config.endpoints();
+        List<String> identities = registry == null
+                ? null : UpstreamStateRegistry.identitiesOf(endpoints);
+        List<UpstreamCandidate> built = new ArrayList<>(endpoints.size());
+        for (int i = 0; i < endpoints.size(); i++) {
+            UpstreamEndpoint endpoint = endpoints.get(i);
+            UpstreamHealth health = registry == null
+                    ? new UpstreamHealth(config.failureThreshold(), config.cooldownMs())
+                    : registry.healthFor(identities.get(i),
+                            config.failureThreshold(), config.cooldownMs());
             built.add(new UpstreamCandidate(
                     endpoint,
                     TransportFactory.create(endpoint),
-                    new UpstreamHealth(config.failureThreshold(), config.cooldownMs())));
+                    health));
         }
-        this.candidates = List.copyOf(built);
-        this.selector = switch (config.strategy()) {
-            case SEQUENTIAL -> new SequentialSelector(this.candidates);
-            case ROUND_ROBIN -> new RoundRobinSelector(this.candidates);
-            case RANDOM -> new RandomSelector(this.candidates);
+        return List.copyOf(built);
+    }
+
+    private static UpstreamSelector defaultSelector(UpstreamConfig config,
+                                                    List<UpstreamCandidate> candidates) {
+        return switch (config.strategy()) {
+            case SEQUENTIAL -> new SequentialSelector(candidates);
+            case ROUND_ROBIN -> new RoundRobinSelector(candidates);
+            case RANDOM -> new RandomSelector(candidates);
             // PARALLEL 不依赖候选顺序，使用顺序选择器保持配置原序
-            case PARALLEL -> new SequentialSelector(this.candidates);
-            case PRIORITY -> new PrioritySelector(this.candidates);
-            case FAILOVER -> new FailoverSelector(this.candidates);
+            case PARALLEL -> new SequentialSelector(candidates);
+            case PRIORITY -> new PrioritySelector(candidates);
+            case FAILOVER -> new FailoverSelector(candidates);
+            // 趋势预测需要装配方注入 DynamicWeightedUpstreamSelector；
+            // 未注入时退化为原有轮询语义，避免空构造器直接失败。
+            case TREND_PREDICTION -> new RoundRobinSelector(candidates);
         };
     }
 
@@ -274,14 +345,18 @@ public final class UpstreamForwarder
         IOException lastError = null;
 
         for (int i = 0; i < attempts; i++) {
-            long start = System.currentTimeMillis();
+            long startedNanos = System.nanoTime();
             String endpointKey = endpoint.address() + ":" + endpoint.port();
             if (metrics != null) {
                 metrics.incrementCounter("dns.upstream.queries", endpointKey);
             }
             try {
                 byte[] responseWire = candidate.transport().exchange(wire, timeout);
-                long elapsed = System.currentTimeMillis() - start;
+                long elapsedNanos = System.nanoTime() - startedNanos;
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(elapsedNanos);
+                // RTT 样本只在网络请求成功返回时记录；失败交给 UpstreamHealth 熔断，
+                // 不写入惩罚 RTT，避免 5000ms 假样本污染 EMA/σ/导数导致恢复期抖动。
+                recordRtt(candidate, elapsedNanos);
                 stats.lastLatencyMs.set(elapsed);
                 if (metrics != null) {
                     metrics.recordLatency("dns.upstream.latency", elapsed, endpointKey);
@@ -307,6 +382,24 @@ public final class UpstreamForwarder
             }
         }
         return DnsEndpointOutcome.failure(null, lastError);
+    }
+
+    /**
+     * 把纳秒耗时换算为毫秒并回调动态调度器。
+     *
+     * <p>{@link com.example.dns.upstream.scheduler.NodeMetrics#recordSample(double)}
+     * 要求样本为正的有限值；{@code System.nanoTime()} 在极快回环请求上可能给出 0 纳秒，
+     * 因此下限钳到 1 微秒（0.001ms），避免把合法成功请求变成非法样本。</p>
+     */
+    private void recordRtt(UpstreamCandidate candidate, long elapsedNanos) {
+        if (rttRecorder == null) {
+            return;
+        }
+        double rttMillis = elapsedNanos / 1_000_000.0;
+        if (!(rttMillis > 0.0) || !Double.isFinite(rttMillis)) {
+            rttMillis = 0.001;
+        }
+        rttRecorder.record(candidate, rttMillis);
     }
 
     /**

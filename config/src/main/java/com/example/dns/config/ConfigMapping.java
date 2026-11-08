@@ -52,19 +52,23 @@ final class ConfigMapping {
                     if (address == null) {
                         continue;
                     }
+                    if (map.containsKey("weight")) {
+                        System.err.println("[WARN] 上游手动权重已废弃，该字段将被忽略: " + address);
+                    }
                     upstreams.add(new DnsConfig.UpstreamEntry(
                             String.valueOf(address),
-                            map.get("protocol") == null ? "UDP" : String.valueOf(map.get("protocol")),
-                            asInt(map.get("weight"), 1)));
+                            map.get("protocol") == null ? "UDP" : String.valueOf(map.get("protocol"))));
                 } else if (item != null) {
-                    upstreams.add(new DnsConfig.UpstreamEntry(String.valueOf(item), "UDP", 1));
+                    upstreams.add(new DnsConfig.UpstreamEntry(String.valueOf(item), "UDP"));
                 }
             }
         }
 
         ConfigNode upstreamNode = tree.node("upstream");
         UpstreamPolicy upstreamPolicy = new UpstreamPolicy(
-                upstreamNode.getString("strategy", defaults.upstream().strategy()));
+                upstreamNode.getString("strategy", defaults.upstream().strategy()),
+                upstreamNode.getBoolean("resetStateOnUpdate",
+                        defaults.upstream().resetStateOnUpdate()));
 
         ConfigNode filter = tree.node("filter");
         DnsConfig.FilterConfig filterConfig = new DnsConfig.FilterConfig(
@@ -186,17 +190,4 @@ final class ConfigMapping {
         return clients;
     }
 
-    private static int asInt(Object value, int defaultValue) {
-        if (value instanceof Number number) {
-            return number.intValue();
-        }
-        if (value instanceof String s) {
-            try {
-                return Integer.parseInt(s.trim());
-            } catch (NumberFormatException ex) {
-                return defaultValue;
-            }
-        }
-        return defaultValue;
     }
-}

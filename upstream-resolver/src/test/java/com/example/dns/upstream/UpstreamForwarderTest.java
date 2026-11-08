@@ -378,4 +378,14 @@ class UpstreamForwarderTest {
             assertEquals(DnsErrorCode.INTERNAL_ERROR, response.rcode());
         }
     }
+
+    @Test
+    void 趋势预测策略映射为独立查询方式() {
+        assertEquals(LoadBalanceStrategy.TREND_PREDICTION,
+                LoadBalanceStrategy.fromConfig("trend_prediction"));
+        assertEquals(LoadBalanceStrategy.TREND_PREDICTION,
+                LoadBalanceStrategy.fromConfig(" TREND_PREDICTION "));
+        assertEquals(LoadBalanceStrategy.PARALLEL, LoadBalanceStrategy.fromConfig("parallel"));
+        assertEquals(LoadBalanceStrategy.ROUND_ROBIN, LoadBalanceStrategy.fromConfig("something_else"));
+    }
 }

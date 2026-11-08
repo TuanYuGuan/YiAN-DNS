@@ -14,7 +14,9 @@ import org.xbill.DNS.Rcode;
 import org.xbill.DNS.Record;
 import org.xbill.DNS.Type;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
@@ -37,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class DnsGatewayApplicationTest {
+public class DnsGatewayApplicationTest {
 
     @TempDir
     Path tempDir;
@@ -65,6 +67,7 @@ class DnsGatewayApplicationTest {
             assertEquals(tcpPort, app.tcpServer().localAddress().getPort());
             assertNotNull(app.metrics());
             assertNotNull(app.queryLog());
+            assertNotNull(app.queryGuard());
             assertNotNull(app.webAdmin());
             assertEquals(webPort, app.webAdmin().port());
             assertEquals(1, app.ruleService().blockRules().size()
@@ -73,6 +76,7 @@ class DnsGatewayApplicationTest {
             app.close();
         }
         assertFalse(app.isStarted());
+        assertTrue(app.queryGuard().isClosed(), "Gateway.close() 必须关闭全局预测闸门采样器");
 
         // 端口已释放：UDP socket 可重新绑定
         try (DatagramSocket probe = new DatagramSocket(new InetSocketAddress("127.0.0.1", udpPort))) {
@@ -109,6 +113,37 @@ class DnsGatewayApplicationTest {
     }
 
     @Test
+    void 同时修改upstreams与upstream只重建一次上游转发器() throws Exception {
+        int webPort = pickFreePort();
+        Path configFile = writeConfig(pickFreePort(), pickFreePort(), webPort, false);
+
+        DnsGatewayApplication app = DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .build();
+        app.start();
+        ByteArrayOutputStream hotLog = new ByteArrayOutputStream();
+        PrintStream originalOut = System.out;
+        try {
+            System.setOut(new PrintStream(hotLog, true, StandardCharsets.UTF_8));
+            Map<String, Object> patch = new java.util.LinkedHashMap<>();
+            patch.put("upstreams",
+                    List.of(Map.of("address", "127.0.0.1:2", "protocol", "UDP")));
+            patch.put("upstream", Map.of("strategy", "PARALLEL"));
+            app.configManager().updateOverlay(patch);
+        } finally {
+            System.setOut(originalOut);
+            app.close();
+        }
+        long rebuilds = hotLog.toString(StandardCharsets.UTF_8).lines()
+                .filter(line -> line.contains("[HOT] 上游配置已热更新"))
+                .count();
+        assertEquals(1, rebuilds,
+                "upstreams 与 upstream 同时变更时，监听器各回调一次但只能重建一次上游转发器");
+    }
+
+    @Test
     void portInUseFailsFastWithPortInUseException() throws Exception {
         int udpPort = pickFreePort();
         Path configFile = writeConfig(udpPort, pickFreePort(), pickFreePort(), false);
@@ -122,6 +157,7 @@ class DnsGatewayApplicationTest {
                     .build();
             assertThrows(DnsGatewayApplication.PortInUseException.class, app::start);
             assertFalse(app.isStarted());
+            assertTrue(app.queryGuard().isClosed(), "启动失败回滚必须关闭预测闸门采样器");
         }
     }
 
@@ -533,5 +569,194 @@ class DnsGatewayApplicationTest {
         try (ServerSocket socket = new ServerSocket(0)) {
             return socket.getLocalPort();
         }
+    }
+
+    // 场景：热更新只改查询方式、节点签名不变时，已熔断的节点必须继续被跳过
+    @Test
+    void 热更新保持节点签名时熔断状态不被重置() throws Exception {
+        try (UpstreamStubDnsServer upstream =
+                     new UpstreamStubDnsServer(UpstreamStubDnsServer.Mode.SERVFAIL)) {
+            int udpPort = pickFreePort();
+            Path configFile = writeUpstreamConfig(udpPort,
+                    List.of("127.0.0.1:" + upstream.port()), "ROUND_ROBIN");
+            DnsGatewayApplication app = buildApp(configFile);
+            app.start();
+            try {
+                for (int i = 0; i < 3; i++) {
+                    assertEquals(Rcode.SERVFAIL, queryUdp(udpPort, "circuit.example"),
+                            "第 " + (i + 1) + " 次上游失败应按 SERVFAIL 透传");
+                }
+                assertEquals(3, upstream.receivedCount(),
+                        "前置条件：3 次失败都必须真实打到上游");
+
+                assertEquals(Rcode.SERVFAIL, queryUdp(udpPort, "circuit.example"));
+                assertEquals(3, upstream.receivedCount(),
+                        "连续失败达到阈值后，熔断 open 的节点必须被跳过，不再打上游");
+
+                upstream.mode(UpstreamStubDnsServer.Mode.NOERROR);
+                app.configManager().updateOverlay(Map.of(
+                        "upstream", Map.of("strategy", "TREND_PREDICTION")));
+
+                assertEquals(Rcode.SERVFAIL, queryUdp(udpPort, "circuit.example"),
+                        "节点签名未变时不得重置熔断状态，已恢复的上游仍应被跳过");
+                assertEquals(3, upstream.receivedCount(),
+                        "熔断状态若被误重置，本次查询会再次打到上游（计数变为 4）");
+            } finally {
+                app.close();
+            }
+        }
+    }
+
+    // 场景：热更新保持节点签名时，RTT 指标条目必须被复用而不是被 retain 淘汰
+    @Test
+    void 热更新保持节点签名时RTT指标条目被复用() throws Exception {
+        try (UpstreamStubDnsServer upstream =
+                     new UpstreamStubDnsServer(UpstreamStubDnsServer.Mode.NOERROR)) {
+            int udpPort = pickFreePort();
+            Path configFile = writeUpstreamConfig(udpPort,
+                    List.of("127.0.0.1:" + upstream.port()), "TREND_PREDICTION");
+            DnsGatewayApplication app = buildApp(configFile);
+            app.start();
+            try {
+                assertEquals(Rcode.NOERROR, queryUdp(udpPort, "rtt.example"));
+                assertEquals(Rcode.NOERROR, queryUdp(udpPort, "rtt.example"));
+                assertEquals(2, upstream.receivedCount(),
+                        "前置条件：两次查询都必须打到上游并记录 RTT 样本");
+
+                app.configManager().updateOverlay(Map.of(
+                        "upstream", Map.of("strategy", "PARALLEL")));
+
+                String message = app.resetUpstreamState();
+                assertTrue(message.contains("1 个上游节点"),
+                        "热更新后节点指标条目必须仍在 registry 中（RTT 积分未被丢弃），实际: "
+                                + message);
+            } finally {
+                app.close();
+            }
+        }
+    }
+
+    // 场景：resetStateOnUpdate=true 时，即使节点签名不变也必须强制清零熔断状态
+    @Test
+    void 保存时重置开关开启则强制清空熔断状态() throws Exception {
+        try (UpstreamStubDnsServer upstream =
+                     new UpstreamStubDnsServer(UpstreamStubDnsServer.Mode.SERVFAIL)) {
+            int udpPort = pickFreePort();
+            Path configFile = writeUpstreamConfig(udpPort,
+                    List.of("127.0.0.1:" + upstream.port()), "ROUND_ROBIN");
+            DnsGatewayApplication app = buildApp(configFile);
+            app.start();
+            try {
+                for (int i = 0; i < 3; i++) {
+                    assertEquals(Rcode.SERVFAIL, queryUdp(udpPort, "force-reset.example"));
+                }
+                assertEquals(3, upstream.receivedCount());
+                assertEquals(Rcode.SERVFAIL, queryUdp(udpPort, "force-reset.example"));
+                assertEquals(3, upstream.receivedCount(),
+                        "前置条件：节点必须已因连续失败进入熔断 open");
+
+                upstream.mode(UpstreamStubDnsServer.Mode.NOERROR);
+                app.configManager().updateOverlay(Map.of("upstream",
+                        Map.of("strategy", "ROUND_ROBIN", "resetStateOnUpdate", true)));
+
+                assertEquals(Rcode.NOERROR, queryUdp(udpPort, "force-reset.example"),
+                        "显式开启重置开关后熔断必须被清空，恢复的上游应立刻可用");
+                assertEquals(4, upstream.receivedCount(), "重置后查询必须重新打到上游");
+            } finally {
+                app.close();
+            }
+        }
+    }
+
+    // 场景：删除上游节点后，registry 中该节点的条目必须被清理
+    @Test
+    void 删除节点后registry条目被清理() throws Exception {
+        try (UpstreamStubDnsServer upstream =
+                     new UpstreamStubDnsServer(UpstreamStubDnsServer.Mode.NOERROR)) {
+            int udpPort = pickFreePort();
+            int removedPort = pickFreePort();
+            Path configFile = writeUpstreamConfig(udpPort,
+                    List.of("127.0.0.1:" + upstream.port(), "127.0.0.1:" + removedPort),
+                    "TREND_PREDICTION");
+            DnsGatewayApplication app = buildApp(configFile);
+            app.start();
+            try {
+                assertTrue(app.resetUpstreamState().contains("2 个上游节点"),
+                        "前置条件：两个节点都必须已注册指标条目");
+
+                app.configManager().updateOverlay(Map.of("upstreams", List.of(
+                        Map.of("address", "127.0.0.1:" + upstream.port(), "protocol", "UDP"))));
+
+                String message = app.resetUpstreamState();
+                assertTrue(message.contains("1 个上游节点"),
+                        "删除节点后 registry 必须清理其条目，实际: " + message);
+            } finally {
+                app.close();
+            }
+        }
+    }
+
+    // 场景：热更新配置里的上游全部无效时，必须保持原上游继续服务（失败回滚）
+    @Test
+    void 上游配置全部无效时热更新失败并保持原上游() throws Exception {
+        try (UpstreamStubDnsServer upstream =
+                     new UpstreamStubDnsServer(UpstreamStubDnsServer.Mode.NOERROR)) {
+            int udpPort = pickFreePort();
+            Path configFile = writeUpstreamConfig(udpPort,
+                    List.of("127.0.0.1:" + upstream.port()), "ROUND_ROBIN");
+            DnsGatewayApplication app = buildApp(configFile);
+            app.start();
+            try {
+                assertEquals(Rcode.NOERROR, queryUdp(udpPort, "keep.example"));
+                int receivedBefore = upstream.receivedCount();
+
+                app.configManager().updateOverlay(Map.of("upstreams",
+                        List.of(Map.of("address", "127.0.0.1:70000", "protocol", "UDP"))));
+
+                assertEquals(Rcode.NOERROR, queryUdp(udpPort, "keep.example"),
+                        "热更新失败后必须继续使用原上游，查询不得中断");
+                assertEquals(receivedBefore + 1, upstream.receivedCount(),
+                        "原上游仍应收到查询，说明无效配置未被装配");
+            } finally {
+                app.close();
+            }
+        }
+    }
+
+    private DnsGatewayApplication buildApp(Path configFile) {
+        return DnsGatewayApplication.builder()
+                .configFiles(List.of(configFile))
+                .ruleFilePath(tempDir.resolve("user-rules.tsv"))
+                .gracePeriodMs(0)
+                .build();
+    }
+
+    private Path writeUpstreamConfig(int udpPort, List<String> addresses, String strategy)
+            throws IOException {
+        StringBuilder upstreams = new StringBuilder();
+        for (String address : addresses) {
+            upstreams.append("  - address: ").append(address).append('\n')
+                    .append("    protocol: UDP\n");
+        }
+        Path configFile = tempDir.resolve("upstream-config.yaml");
+        Files.writeString(configFile, """
+                server:
+                  bindAddress: 127.0.0.1
+                  udpPort: %d
+                  tcpPort: 0
+                upstreams:
+                %s
+                upstream:
+                  strategy: %s
+                  resetStateOnUpdate: false
+                cache:
+                  enabled: false
+                logging:
+                  queryLogEnabled: false
+                web:
+                  enabled: false
+                """.formatted(udpPort, upstreams.toString().stripTrailing(), strategy),
+                StandardCharsets.UTF_8);
+        return configFile;
     }
 }

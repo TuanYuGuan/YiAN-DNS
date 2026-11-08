@@ -10,7 +10,10 @@ package com.example.dns.upstream;
  *   <li>{@link #RANDOM}：每次随机打乱顺序后逐个尝试；</li>
  *   <li>{@link #PARALLEL}：同时向所有健康上游发起查询，采用最先返回的成功应答；</li>
  *   <li>{@link #PRIORITY}：按 priority 分组，组内轮询，当前组不可用时降级到下一组；</li>
- *   <li>{@link #FAILOVER}：按 priority 升序固定顺序尝试，健康候选在前、熔断候选垫底。</li>
+ *   <li>{@link #FAILOVER}：按 priority 升序固定顺序尝试，健康候选在前、熔断候选垫底；</li>
+ *   <li>{@link #TREND_PREDICTION}：趋势预测，由
+ *       {@code com.example.dns.upstream.scheduler} 的代价能量 + Softmax 动态权重
+ *       驱动 SWRR 选路；未注入调度器时退化为 {@link #ROUND_ROBIN} 语义。</li>
  * </ul>
  */
 public enum LoadBalanceStrategy {
@@ -19,13 +22,21 @@ public enum LoadBalanceStrategy {
     RANDOM,
     PARALLEL,
     PRIORITY,
-    FAILOVER;
+    FAILOVER,
+    TREND_PREDICTION;
 
-    /** 配置字符串 → 枚举：仅识别 PARALLEL（并行请求），其余一律按负载均衡处理。 */
+    /** 配置字符串 → 枚举：识别 PARALLEL 与 TREND_PREDICTION，其余一律按负载均衡处理。 */
     public static LoadBalanceStrategy fromConfig(String value) {
         if (value == null || value.isBlank()) {
             return ROUND_ROBIN;
         }
-        return "PARALLEL".equalsIgnoreCase(value.trim()) ? PARALLEL : ROUND_ROBIN;
+        String normalized = value.trim();
+        if ("PARALLEL".equalsIgnoreCase(normalized)) {
+            return PARALLEL;
+        }
+        if ("TREND_PREDICTION".equalsIgnoreCase(normalized)) {
+            return TREND_PREDICTION;
+        }
+        return ROUND_ROBIN;
     }
 }

@@ -160,7 +160,12 @@
           <div class="upstream-block">
             <div class="upstream-toolbar">
               <span class="form-tip">支持 UDP / TCP / DOT / DOH；保存后立即生效，无需重启</span>
-              <el-button type="primary" plain size="small" @click="addUpstream">+ 添加</el-button>
+              <div class="upstream-actions">
+                <el-button size="small" :loading="resettingUpstreams" @click="resetUpstreams">
+                  重置上游状态
+                </el-button>
+                <el-button type="primary" plain size="small" @click="addUpstream">+ 添加</el-button>
+              </div>
             </div>
             <el-table :data="service.upstreams" size="small" border class="upstream-edit-table">
               <el-table-column label="地址" min-width="200">
@@ -175,12 +180,7 @@
                   </el-select>
                 </template>
               </el-table-column>
-              <el-table-column label="权重" width="160">
-                <template #default="{ row }">
-                  <el-input-number v-model="row.weight" :min="1" :max="100"
-                                   controls-position="right" size="small" class="weight-input" />
-                </template>
-              </el-table-column>
+
               <el-table-column label="操作" width="80" align="center">
                 <template #default="{ $index }">
                   <el-button link type="danger" @click="removeUpstream($index)">删除</el-button>
@@ -193,8 +193,14 @@
         <el-form-item label="上游查询方式">
           <el-select v-model="service.strategy" class="time-select">
             <el-option label="负载均衡" value="ROUND_ROBIN" />
+            <el-option label="趋势预测" value="TREND_PREDICTION" />
             <el-option label="并行请求" value="PARALLEL" />
           </el-select>
+        </el-form-item>
+
+        <el-form-item label="保存时重置状态">
+          <el-switch v-model="service.resetStateOnUpdate" />
+          <span class="form-tip">开启后每次保存都会清空熔断计数与 RTT 积分；关闭则尽量复用（上游节点增删会自动重置）</span>
         </el-form-item>
       </section>
 
@@ -458,6 +464,7 @@ import {
   clearStats as apiClearStats,
   fetchConfig,
   fetchSystemInfo,
+  resetUpstreamState as apiResetUpstreamState,
   restartService,
   saveConfig,
   shutdownService
@@ -543,6 +550,8 @@ const javaVersionLines = computed(() => {
 })
 
 let systemInfoTimer = null
+
+const resettingUpstreams = ref(false)
 
 const SYSTEM_INFO_INTERVAL = 3000
 
@@ -636,6 +645,7 @@ function stopSystemInfoPolling() {
 const service = reactive({
   upstreams: [],
   strategy: 'ROUND_ROBIN',
+  resetStateOnUpdate: false,
   cache: {
     enabled: true,
     maxEntries: 100000,
@@ -708,7 +718,7 @@ function formatRetention(hours) {
 }
 
 function addUpstream() {
-  service.upstreams.push({ address: '', protocol: 'UDP', weight: 1 })
+  service.upstreams.push({ address: '', protocol: 'UDP' })
 }
 
 function removeUpstream(index) {
@@ -739,11 +749,13 @@ async function loadAll() {
 
     service.upstreams = (cfg.upstreams || []).map(u => ({
       address: u.address ?? '',
-      protocol: String(u.protocol ?? 'UDP').toUpperCase(),
-      weight: Number(u.weight ?? 1)
+      protocol: String(u.protocol ?? 'UDP').toUpperCase()
     }))
     const strategy = String(cfg.upstream?.strategy ?? 'ROUND_ROBIN').toUpperCase()
-    service.strategy = strategy === 'PARALLEL' ? 'PARALLEL' : 'ROUND_ROBIN'
+    service.strategy = ['PARALLEL', 'TREND_PREDICTION'].includes(strategy)
+      ? strategy
+      : 'ROUND_ROBIN'
+    service.resetStateOnUpdate = cfg.upstream?.resetStateOnUpdate === true
     const cache = cfg.cache || {}
     service.cache.enabled = cache.enabled !== false
     service.cache.maxEntries = Number(cache.maxEntries ?? 100000)
@@ -874,13 +886,34 @@ async function confirmShutdown() {
   }
 }
 
+async function resetUpstreams() {
+  try {
+    await ElMessageBox.confirm(
+      '将清空全部上游的熔断状态与趋势预测 RTT 积分，上游配置本身不变。是否继续？',
+      '重置上游状态',
+      { type: 'warning', confirmButtonText: '重置', cancelButtonText: '取消' }
+    )
+  } catch (e) {
+    return
+  }
+  resettingUpstreams.value = true
+  try {
+    const res = await apiResetUpstreamState()
+    ElMessage.success(res?.message || '上游状态已重置')
+  } catch (e) {
+    console.error('[DNS控制台] 重置上游状态失败:', e)
+    ElMessage.error('重置失败：' + e.message)
+  } finally {
+    resettingUpstreams.value = false
+  }
+}
+
 async function saveService() {
   const upstreams = service.upstreams
     .filter(u => (u.address || '').trim().length > 0)
     .map(u => ({
       address: u.address.trim(),
-      protocol: String(u.protocol || 'UDP').toUpperCase(),
-      weight: Math.max(1, Number(u.weight) || 1)
+      protocol: String(u.protocol || 'UDP').toUpperCase()
     }))
   if (upstreams.length === 0) {
     ElMessage.warning('至少需要添加一个上游 DNS 服务器')
@@ -890,7 +923,10 @@ async function saveService() {
   try {
     await saveConfig({
       upstreams,
-      upstream: { strategy: service.strategy },
+      upstream: {
+        strategy: service.strategy,
+        resetStateOnUpdate: service.resetStateOnUpdate
+      },
       cache: {
         enabled: service.cache.enabled,
         maxEntries: Number(service.cache.maxEntries) || 100000,
@@ -1474,13 +1510,16 @@ onBeforeUnmount(stopSystemInfoPolling)
   gap: 12px;
   margin-bottom: 8px;
 }
+.upstream-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .upstream-edit-table {
   width: 100%;
   min-width: 680px;
 }
-.weight-input {
-  width: 130px;
-}
+
 .rules-form {
   max-width: 980px;
 }
