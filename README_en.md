@@ -10,7 +10,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure 
 
 ## Release Codename
 
-- Releases from **v1.0.0** through **v1.5.0** share the release codename **"Marhaba"**; the current version is `v1.0.3-RC1 "Marhaba"`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.3-RC1` (spaces and quotes are not permitted in semantic versions).
+- Releases from **v1.0.0** through **v1.2.20** share the release codename **"Marhaba"**; the current version is `v1.0.3-RC1 "Marhaba"`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.3-RC1` (spaces and quotes are not permitted in semantic versions).
 
 ---
 

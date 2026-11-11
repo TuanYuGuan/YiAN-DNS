@@ -1278,7 +1278,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return codename == null ? version : version + " \"" + codename + "\"";
     }
 
-    /** 版本号落在发行版代号覆盖区间（1.0.0 → 1.5.0）时返回代号，否则返回 null。 */
+    /** 版本号落在发行版代号覆盖区间（1.0.0 → 1.2.20）时返回代号，否则返回 null。 */
     static String releaseCodename(String version) {
         if (version == null || version.isBlank()) {
             return null;
@@ -1293,7 +1293,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             int major = Integer.parseInt(parts[0].trim());
             int minor = Integer.parseInt(parts[1].trim());
             int patch = Integer.parseInt(parts[2].trim());
-            boolean inRange = major == 1 && (minor < 5 || (minor == 5 && patch == 0));
+            boolean inRange = major == 1 && (minor < 2 || (minor == 2 && patch <= 20));
             return inRange ? RELEASE_CODENAME : null;
         } catch (NumberFormatException e) {
             return null;
