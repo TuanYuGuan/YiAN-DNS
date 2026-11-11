@@ -43,6 +43,15 @@ upstream:                   # 上游查询方式（设置 → DNS 服务 → 上
   strategy: ROUND_ROBIN     # ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求
   resetStateOnUpdate: false # 保存配置时是否重置熔断与 RTT 状态（默认 false=尽量保留）
 
+domainRouting:              # 域名分流（Split DNS）：命中的域名绕过智能调度、直连指定上游（可热更新）
+  - domainPattern: www.a.com      # 精确域名
+    upstreamAddress: 223.5.5.5:53 # [udp|tcp|dot|doh://]host[:port]，缺省 udp:53
+    timeoutMs: 2000               # 专属上游独立超时（0=默认 2000ms），超时直接返回 SERVFAIL
+  - domainPattern: "*.b.com"      # 通配符：命中 b.com 任意层级子域（不含 b.com 自身）
+    upstreamAddress: udp://119.29.29.29:5353
+    timeoutMs: 0
+  # 环路防护：upstreamAddress 不得指向本网关自身的 DNS 监听地址（保存时校验，直接拒绝）
+
 filter:                     # 过滤规则（AdGuard Home 风格分层名单）
   blocklists:               # 全局黑名单
     - data/filters/ad-hosts.txt

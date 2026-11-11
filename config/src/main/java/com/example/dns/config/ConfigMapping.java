@@ -119,6 +119,8 @@ final class ConfigMapping {
                 yianLink.getInt("port", defaults.yianlink().port()),
                 yianLink.getString("psk", defaults.yianlink().psk()));
 
+        List<DnsConfig.DomainRoutingEntry> domainRouting = mapDomainRouting(tree);
+
         Object plugins = tree.topLevel("plugins");
         Map<String, Object> pluginSection;
         if (plugins instanceof Map<?, ?> map) {
@@ -130,7 +132,48 @@ final class ConfigMapping {
         }
 
         return new DnsConfig(serverConfig, storageConfig, upstreams, upstreamPolicy, filterConfig,
-                cacheConfig, loggingConfig, webConfig, yianLinkConfig, pluginSection);
+                cacheConfig, loggingConfig, webConfig, yianLinkConfig, pluginSection, domainRouting);
+    }
+
+    /**
+     * domainRouting 段映射：列表整体替换语义（缺失或空列表 = 无分流规则）。
+     * 条目须为 { domainPattern, upstreamAddress[, timeoutMs] } 映射，非法条目跳过。
+     */
+    private static List<DnsConfig.DomainRoutingEntry> mapDomainRouting(ConfigNode tree) {
+        List<DnsConfig.DomainRoutingEntry> routing = new ArrayList<>();
+        if (!tree.has("domainRouting")) {
+            return routing;
+        }
+        for (Object item : tree.getList("domainRouting")) {
+            if (!(item instanceof Map<?, ?> map)) {
+                continue;
+            }
+            Object pattern = map.get("domainPattern");
+            Object address = map.get("upstreamAddress");
+            if (pattern == null || address == null) {
+                continue;
+            }
+            routing.add(new DnsConfig.DomainRoutingEntry(
+                    String.valueOf(pattern),
+                    String.valueOf(address),
+                    readTimeoutMs(map.get("timeoutMs"))));
+        }
+        return routing;
+    }
+
+    /** 宽容解析 timeoutMs：数字直接取值，字符串数字转换，非法/缺失回退 0（默认超时）。 */
+    private static long readTimeoutMs(Object raw) {
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        if (raw != null) {
+            try {
+                return Long.parseLong(String.valueOf(raw).trim());
+            } catch (NumberFormatException ignored) {
+                // 非法值回退默认超时，由校验器之外的执行层兜底
+            }
+        }
+        return 0;
     }
 
     /**

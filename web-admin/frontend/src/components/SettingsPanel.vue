@@ -302,6 +302,55 @@
             </div>
           </template>
 
+          <template v-else-if="def.kind === 'routing'">
+            <div class="rule-head">
+              <span class="rule-label">
+                命中的域名绕过智能调度、直连指定上游；支持精确域名与通配符，如 www.a.com / *.b.com
+              </span>
+              <div class="rule-head-actions">
+                <el-button type="primary" plain size="small"
+                           @click="addRoutingRow()">+ 添加规则</el-button>
+              </div>
+            </div>
+
+            <el-table :data="pageRows('routing')" size="small" border
+                      class="rule-table" empty-text="暂无分流规则">
+              <el-table-column label="域名规则" min-width="240">
+                <template #default="{ row }">
+                  <div class="rule-row-inline">
+                    <el-input v-model="row.domain" placeholder="www.a.com 或 *.b.com" />
+                    <el-button link type="danger" @click="removeRow('routing', row)">删除</el-button>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="指定上游" min-width="300">
+                <template #default="{ row }">
+                  <el-input v-model="row.address"
+                            placeholder="8.8.8.8:53 / udp://1.2.3.4:5353 / dot://dns.google" />
+                </template>
+              </el-table-column>
+              <el-table-column label="超时(ms)" width="160">
+                <template #default="{ row }">
+                  <el-input-number v-model="row.timeout" :min="0" :max="60000"
+                                   controls-position="right" class="timeout-input" />
+                </template>
+              </el-table-column>
+            </el-table>
+
+            <el-pagination v-model:current-page="rules.routing.page" :page-size="10"
+                           :total="rules.routing.rows.length"
+                           layout="total, prev, pager, next" small
+                           class="rule-pagination" />
+
+            <div class="rule-footer">
+              <div class="rule-actions">
+                <el-button type="primary" :loading="rules.routing.saving"
+                           @click="saveRuleList('routing')">保存</el-button>
+              </div>
+              <span class="rule-status">{{ ruleStatus('routing') }}</span>
+            </div>
+          </template>
+
           <template v-else-if="def.kind === 'rewrite'">
             <div class="rule-head">
               <span class="rule-label">一对一映射：选择类型后填写源域名与解析结果，禁止通配符源域名</span>
@@ -367,6 +416,7 @@
       </el-tabs>
       <div class="form-tip rules-note">
         保存后立即生效，无需重启。黑/白名单以上游列表为单位管理，每 10 条分页；
+        域名分流命中后绕过智能调度直连指定上游（专属超时默认 2000ms，专属上游熔断期间自动降级回默认调度）；
         重写列表按类型、域名、解析结果维护；自定义列表支持黑名单、白名单（@@）与重写混合语法。
       </div>
     </el-form>
@@ -480,6 +530,7 @@ const UPSTREAM_PROTOCOLS = ['UDP', 'TCP', 'DOT', 'DOH']
 const RULE_LIST_DEFS = [
   { key: 'blocklist', label: '黑名单列表', kind: 'sources' },
   { key: 'allowlist', label: '白名单列表', kind: 'sources' },
+  { key: 'routing', label: '域名分流', kind: 'routing' },
   { key: 'rewrite', label: '重写列表', kind: 'rewrite' },
   { key: 'custom', label: '自定义列表', kind: 'custom',
     placeholder: '混合规则：||ads.example.com^\n@@||safe.example.com^\nsource.example.com 1.2.3.4' }
@@ -690,6 +741,7 @@ const rules = reactive({
   active: 'blocklist',
   blocklist: ruleTemplate(),
   allowlist: ruleTemplate(),
+  routing: ruleTemplate(),
   rewrite: ruleTemplate(),
   custom: ruleTemplate()
 })
@@ -1137,6 +1189,23 @@ async function loadRuleList(group, force = false) {
   const list = rules[group]
   if (!list) return
   if (list.loaded && !force) return
+  if (group === 'routing') {
+    // 域名分流规则保存在主配置 domainRouting 段，从配置接口加载
+    try {
+      const cfg = await fetchConfig()
+      list.rows = (cfg.domainRouting || []).map(rule => ({
+        domain: String(rule.domainPattern || ''),
+        address: String(rule.upstreamAddress || ''),
+        timeout: Number(rule.timeoutMs || 0)
+      }))
+      list.loaded = true
+      clampRulePage(group)
+    } catch (e) {
+      console.error('[DNS控制台] 加载域名分流规则失败:', e)
+      ElMessage.error('域名分流规则加载失败：' + e.message)
+    }
+    return
+  }
   try {
     const data = await fetchRuleList(group)
     applyRuleData(group, data)
@@ -1175,6 +1244,11 @@ function addSourceRow(group) {
 function addRewriteRow() {
   rules.rewrite.rows.push({ type: 'A', domain: '', result: '' })
   rules.rewrite.page = Math.max(1, Math.ceil(rules.rewrite.rows.length / RULE_PAGE_SIZE))
+}
+
+function addRoutingRow() {
+  rules.routing.rows.push({ domain: '', address: '', timeout: 0 })
+  rules.routing.page = Math.max(1, Math.ceil(rules.routing.rows.length / RULE_PAGE_SIZE))
 }
 
 function removeRow(group, row) {
@@ -1218,6 +1292,9 @@ function ruleStatus(group) {
   if (kind === 'rewrite') {
     return list.rows.length + ' 条重写规则'
   }
+  if (kind === 'routing') {
+    return list.rows.length + ' 条分流规则'
+  }
   return '本地 ' + list.count + ' 条'
 }
 
@@ -1252,6 +1329,43 @@ function validateRewriteRows(rows) {
   return true
 }
 
+const DOMAIN_PATTERN_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?$/
+
+function validateRoutingRows(rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    const domain = String(row.domain || '').trim().toLowerCase().replace(/\.$/, '')
+    const address = String(row.address || '').trim()
+    if (!domain || !address) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：域名规则和指定上游不能为空')
+      return false
+    }
+    if (!DOMAIN_PATTERN_RE.test(domain)) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：域名规则必须是合法域名（支持 *.example.com 通配符）')
+      return false
+    }
+    if (/\s/.test(address)) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：指定上游不能包含空格')
+      return false
+    }
+    const timeout = Number(row.timeout || 0)
+    if (!Number.isFinite(timeout) || timeout < 0) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：超时必须为非负整数（0 表示使用默认 2000ms）')
+      return false
+    }
+  }
+  const seen = new Set()
+  for (const row of rows) {
+    const key = String(row.domain || '').trim().toLowerCase().replace(/\.$/, '')
+    if (seen.has(key)) {
+      ElMessage.error('域名规则重复定义：' + key)
+      return false
+    }
+    seen.add(key)
+  }
+  return true
+}
+
 async function saveRuleList(group) {
   const list = rules[group]
   if (!list) return
@@ -1269,6 +1383,18 @@ async function saveRuleList(group) {
       ElMessage.success(sources.length === 0
         ? '上游列表已清空'
         : '上游列表已保存并立即生效')
+      return
+    }
+    if (kind === 'routing') {
+      if (!validateRoutingRows(list.rows)) return
+      const routing = list.rows.map(row => ({
+        domainPattern: String(row.domain || '').trim().toLowerCase().replace(/\.$/, ''),
+        upstreamAddress: String(row.address || '').trim(),
+        timeoutMs: Number(row.timeout || 0)
+      }))
+      await saveConfig({ domainRouting: routing })
+      await loadRuleList('routing', true)
+      ElMessage.success('域名分流规则已保存并立即生效（指向本网关的环路配置会被拒绝）')
       return
     }
     if (kind === 'rewrite') {
@@ -1539,6 +1665,9 @@ onBeforeUnmount(stopSystemInfoPolling)
 }
 .rewrite-type-select {
   width: 110px;
+}
+.timeout-input {
+  width: 120px;
 }
 .rule-pagination {
   display: flex;

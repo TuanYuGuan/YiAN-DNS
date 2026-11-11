@@ -5,6 +5,8 @@ import com.example.dns.api.DnsRequest;
 import com.example.dns.api.DnsResponse;
 import com.example.dns.metrics.MetricsRegistry;
 import com.example.dns.upstream.health.UpstreamHealth;
+import com.example.dns.upstream.routing.DomainMatcher;
+import com.example.dns.upstream.routing.DomainRoutingRule;
 import com.example.dns.upstream.selector.FailoverSelector;
 import com.example.dns.upstream.selector.PrioritySelector;
 import com.example.dns.upstream.selector.RandomSelector;
@@ -62,6 +64,21 @@ public final class UpstreamForwarder
     private final UpstreamStats stats = new UpstreamStats();
     private final MetricsRegistry metrics;
     private final RttRecorder rttRecorder;
+
+    /**
+     * 域名分流匹配树（热更新零锁）：查询路径无锁读 {@code AtomicReference}，
+     * 重建在后台单线程完成后经 {@code set} 原子替换，主查询链路严禁出现 synchronized。
+     */
+    private final AtomicReference<DomainMatcher> domainMatcherRef =
+            new AtomicReference<>(DomainMatcher.empty());
+    /** 当前生效的分流规则（含专属传输通道与熔断器）；替换成功后用于关闭旧通道。 */
+    private volatile List<DomainRoutingRule> routedRules = List.of();
+    /** 分流规则后台构建线程：单线程串行保证多次热更新按提交顺序生效。 */
+    private final ExecutorService routingBuilder = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "domain-routing-builder");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     /** RTT 打点回调：网络请求成功返回后调用；允许为 null（不启用动态调度）。 */
     @FunctionalInterface
@@ -175,6 +192,55 @@ public final class UpstreamForwarder
         return resolve(request);
     }
 
+    /**
+     * 热更新域名分流规则（零锁切换）：
+     * 新匹配树在后台构建线程完整构建，构建成功后经 {@code AtomicReference.set}
+     * 瞬间替换旧引用——构建期间查询继续使用旧树，切换对查询线程无锁无感知。
+     * 构建失败时保留旧树继续服务并告警。旧规则的传输通道在替换后由后台线程关闭。
+     */
+    public void setDomainRouting(List<DomainRoutingRule> rules) {
+        List<DomainRoutingRule> next = rules == null ? List.of() : List.copyOf(rules);
+        routingBuilder.execute(() -> {
+            DomainMatcher previous;
+            try {
+                DomainMatcher rebuilt = DomainMatcher.build(next);
+                previous = domainMatcherRef.getAndSet(rebuilt);
+                List<DomainRoutingRule> old = routedRules;
+                routedRules = next;
+                closeRulesQuietly(old);
+                System.out.println("[HOT] 域名分流规则已热更新，共 " + next.size() + " 条");
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 域名分流规则构建失败，保留旧规则: " + e.getMessage());
+            }
+        });
+    }
+
+    /** 当前生效的分流匹配树（测试/观测用）。 */
+    public DomainMatcher domainMatcher() {
+        return domainMatcherRef.get();
+    }
+
+    /** 管理端一键重置：清零全部分流专属上游的熔断计数与冷却窗口。 */
+    public void resetRoutingHealth() {
+        for (DomainRoutingRule rule : routedRules) {
+            try {
+                rule.candidate().health().reset();
+            } catch (RuntimeException ignored) {
+                // 单条重置失败不影响其余规则
+            }
+        }
+    }
+
+    private static void closeRulesQuietly(List<DomainRoutingRule> rules) {
+        for (DomainRoutingRule rule : rules) {
+            try {
+                rule.candidate().transport().close();
+            } catch (RuntimeException ignored) {
+                // 在途查询可能仍持有旧通道，关闭失败不影响新规则生效
+            }
+        }
+    }
+
     public CompletionStage<DnsResponse> resolve(DnsRequest request) {
         stats.total.increment();
         if (metrics != null) {
@@ -215,6 +281,15 @@ public final class UpstreamForwarder
         byte[] wire = request.rawQuery();
         if (wire == null || wire.length < 12) {
             return DnsResponse.error(request.id(), DnsErrorCode.INTERNAL_ERROR);
+        }
+        // 域名分流：无锁查倒序匹配树；命中则绕过 SWRR/默认调度直连专属上游。
+        // 专属上游已熔断时返回 null → 自动降级继续走默认调度引擎。
+        DomainRoutingRule routed = domainMatcherRef.get().match(request.normalizedQname());
+        if (routed != null) {
+            DnsResponse routedResponse = resolveRouted(request, routed);
+            if (routedResponse != null) {
+                return routedResponse;
+            }
         }
         List<UpstreamCandidate> ordered = selector.candidates(request);
         if (config.strategy() == LoadBalanceStrategy.PARALLEL) {
@@ -259,6 +334,41 @@ public final class UpstreamForwarder
             return deferrableResponse;
         }
         if (lastIo instanceof SocketTimeoutException) {
+            stats.timeouts.increment();
+            return DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_TIMEOUT);
+        }
+        return DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_FAILURE);
+    }
+
+    /**
+     * 分流直连专属上游：
+     * 1. 独立超时——规则 timeoutMs 写入专属端点（默认 2000ms），到期直接返回
+     *    UPSTREAM_TIMEOUT（管线映射为 SERVFAIL），绝不死等专属上游恢复；
+     * 2. 熔断降级——专属熔断器 open 时返回 null，由调用方降级回默认调度引擎
+     *    （SWRR/负载均衡/并行请求）分配节点；
+     * 3. 失败即终——分流查询不重试其他上游、不 failover 默认池（未熔断的瞬时失败
+     *    依旧如实返回错误，由连续失败计数推动熔断，熔断后自动降级）。
+     *
+     * @return 专属上游的应答；专属上游已熔断时返回 null（降级信号）
+     */
+    private DnsResponse resolveRouted(DnsRequest request, DomainRoutingRule rule) {
+        UpstreamCandidate candidate = rule.candidate();
+        if (!candidate.health().allows()) {
+            stats.routedDegraded.increment();
+            return null;
+        }
+        DnsEndpointOutcome outcome = tryCandidate(request, request.rawQuery(), candidate);
+        if (outcome.success()) {
+            stats.routedHits.increment();
+            stats.success.increment();
+            return outcome.response();
+        }
+        stats.failed.increment();
+        if (outcome.response() != null) {
+            // 专属上游返回的可重试 rcode（SERVFAIL/REFUSED 等）如实透传客户端
+            return outcome.response();
+        }
+        if (outcome.ioError() instanceof SocketTimeoutException) {
             stats.timeouts.increment();
             return DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_TIMEOUT);
         }
@@ -428,6 +538,10 @@ public final class UpstreamForwarder
 
     @Override
     public void close() {
+        routingBuilder.shutdownNow();
+        List<DomainRoutingRule> rules = routedRules;
+        routedRules = List.of();
+        closeRulesQuietly(rules);
         for (UpstreamCandidate candidate : candidates) {
             try {
                 candidate.transport().close();

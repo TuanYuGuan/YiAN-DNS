@@ -21,7 +21,8 @@ public record DnsConfig(
         LoggingConfig logging,
         WebConfig web,
         YiANLinkConfig yianlink,
-        Map<String, Object> plugins
+        Map<String, Object> plugins,
+        List<DomainRoutingEntry> domainRouting
 ) {
     public DnsConfig {
         Objects.requireNonNull(server, "server");
@@ -34,6 +35,16 @@ public record DnsConfig(
         web = web == null ? WebConfig.defaults() : web;
         yianlink = yianlink == null ? YiANLinkConfig.defaults() : yianlink;
         plugins = plugins == null ? Map.of() : Map.copyOf(plugins);
+        domainRouting = domainRouting == null ? List.of() : List.copyOf(domainRouting);
+    }
+
+    /** 旧 10 参构造器：domainRouting 默认为空列表。 */
+    public DnsConfig(ServerConfig server, StorageConfig storage, List<UpstreamEntry> upstreams,
+                     UpstreamPolicy upstream, FilterConfig filter, CacheConfig cache,
+                     LoggingConfig logging, WebConfig web, YiANLinkConfig yianlink,
+                     Map<String, Object> plugins) {
+        this(server, storage, upstreams, upstream, filter, cache, logging, web,
+                yianlink, plugins, List.of());
     }
 
     /** 旧 9 参构造器：YiAN-Link 默认关闭。 */
@@ -41,7 +52,7 @@ public record DnsConfig(
                      UpstreamPolicy upstream, FilterConfig filter, CacheConfig cache,
                      LoggingConfig logging, WebConfig web, Map<String, Object> plugins) {
         this(server, storage, upstreams, upstream, filter, cache, logging, web,
-                YiANLinkConfig.defaults(), plugins);
+                YiANLinkConfig.defaults(), plugins, List.of());
     }
 
     /** 旧 8 参构造器：上游查询方式回退默认轮询。 */
@@ -72,7 +83,7 @@ public record DnsConfig(
         return new DnsConfig(ServerConfig.defaults(), StorageConfig.defaults(),
                 List.of(UpstreamEntry.defaults()), UpstreamPolicy.defaults(),
                 FilterConfig.defaults(), CacheConfig.defaults(), LoggingConfig.defaults(),
-                WebConfig.defaults(), YiANLinkConfig.defaults(), Map.of());
+                WebConfig.defaults(), YiANLinkConfig.defaults(), Map.of(), List.of());
     }
 
     public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
@@ -399,6 +410,36 @@ public record DnsConfig(
         }
     }
 
+    /**
+     * 域名分流（Split DNS）条目：命中的域名按 domainPattern 路由到指定的上游服务器。
+     * domainPattern 支持精确（www.a.com）与通配符（*.b.com，匹配任意层级子域，不含父域自身）；
+     * upstreamAddress 支持 udp/tcp/dot/doh 协议前缀（缺省 udp）与可选端口（缺省按协议默认 53/53/853/443）；
+     * timeoutMs 为该专属上游的独立超时（毫秒），0 表示使用默认 2000ms。
+     */
+    public record DomainRoutingEntry(String domainPattern, String upstreamAddress, long timeoutMs) {
+        public DomainRoutingEntry {
+            domainPattern = domainPattern == null ? "" : normalizePattern(domainPattern);
+            upstreamAddress = upstreamAddress == null ? "" : upstreamAddress.trim();
+            if (timeoutMs < 0) {
+                timeoutMs = 0;
+            }
+        }
+
+        /** 兼容旧签名：独立超时使用默认值（0 = 2000ms）。 */
+        public DomainRoutingEntry(String domainPattern, String upstreamAddress) {
+            this(domainPattern, upstreamAddress, 0);
+        }
+
+        /** 规范化：小写、去首尾空白与尾点。 */
+        private static String normalizePattern(String raw) {
+            String value = raw.trim().toLowerCase(Locale.ROOT);
+            while (value.endsWith(".")) {
+                value = value.substring(0, value.length() - 1);
+            }
+            return value;
+        }
+    }
+
     public List<ConfigError> validate() {
         List<ConfigError> errors = new ArrayList<>();
         ConfigValidator.validate(this, errors);
@@ -490,6 +531,15 @@ public record DnsConfig(
         yianLinkNode.put("port", yianlink.port());
         yianLinkNode.put("psk", yianlink.psk());
         tree.put("yianlink", yianLinkNode);
+        List<Map<String, Object>> routingNodes = new ArrayList<>();
+        for (DomainRoutingEntry entry : domainRouting) {
+            Map<String, Object> routingNode = new LinkedHashMap<>();
+            routingNode.put("domainPattern", entry.domainPattern());
+            routingNode.put("upstreamAddress", entry.upstreamAddress());
+            routingNode.put("timeoutMs", entry.timeoutMs());
+            routingNodes.add(routingNode);
+        }
+        tree.put("domainRouting", routingNodes);
         tree.put("plugins", new LinkedHashMap<>(plugins));
         return tree;
     }

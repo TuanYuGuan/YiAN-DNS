@@ -1,5 +1,6 @@
 package com.example.dns.config;
 
+import java.net.InetAddress;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -25,6 +26,7 @@ public final class ConfigValidator {
         validateYiANLink(config, errors);
         validateUpstreams(config.upstreams(), errors);
         validateUpstreamPolicy(config.upstream(), errors);
+        validateDomainRouting(config, errors);
         validateFilter(config.filter(), errors);
         validateCache(config.cache(), errors);
         validateLogging(config.logging(), errors);
@@ -143,6 +145,276 @@ public final class ConfigValidator {
                     "不支持的上游查询方式: " + policy.strategy()
                             + "（仅支持 ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求）"));
         }
+    }
+
+    /**
+     * 域名分流（Split DNS）校验：
+     * 1. domainPattern 必须是合法域名（可带 "*." 通配符前缀，通配符仅允许出现在最前且父域须合法）；
+     * 2. upstreamAddress 支持 udp/tcp/dot/doh 协议前缀与可选端口，host 须为合法 IP 或主机名；
+     * 3. 环路防护（防自杀）：指定上游不得指向本网关自身的 DNS 监听地址——
+     *    host 为本机地址（回环 / 0.0.0.0 / :: / bindAddress / 本机网卡 IP / localhost / 对外域名）
+     *    且端口命中任一 DNS 监听端口（UDP/TCP/DoT/DoH/DoQ/YiAN-Link）即判定为环路，整体拒绝保存；
+     * 4. 相同 domainPattern 重复出现视为配置歧义，直接报错。
+     */
+    private static void validateDomainRouting(DnsConfig config, List<ConfigError> errors) {
+        List<DnsConfig.DomainRoutingEntry> rules = config.domainRouting();
+        if (rules.isEmpty()) {
+            return;
+        }
+        Set<Integer> listenPorts = dnsListenPorts(config);
+        Set<InetAddress> selfAddresses = collectSelfAddresses(config.server().bindAddress());
+        Set<String> seenPatterns = new java.util.HashSet<>();
+        for (int i = 0; i < rules.size(); i++) {
+            DnsConfig.DomainRoutingEntry entry = rules.get(i);
+            String base = "domainRouting[" + i + "]";
+            String pattern = entry.domainPattern();
+            if (pattern.isEmpty()) {
+                errors.add(new ConfigError(base + ".domainPattern", "域名规则不能为空"));
+                continue;
+            }
+            boolean wildcard = pattern.startsWith("*.");
+            String parentDomain = wildcard ? pattern.substring(2) : pattern;
+            if (parentDomain.isEmpty() || !isValidHostname(parentDomain)) {
+                errors.add(new ConfigError(base + ".domainPattern",
+                        "非法的域名规则: " + entry.domainPattern()
+                                + "（支持精确域名如 www.a.com，或通配符如 *.b.com）"));
+                continue;
+            }
+            if (wildcard && !parentDomain.contains(".")) {
+                errors.add(new ConfigError(base + ".domainPattern",
+                        "通配符规则必须包含合法父域（如 *.b.com），不允许 *. 单独使用"));
+                continue;
+            }
+            if (!seenPatterns.add(pattern)) {
+                errors.add(new ConfigError(base + ".domainPattern",
+                        "域名规则重复定义: " + pattern));
+                continue;
+            }
+            AddressTarget target = parseAddressTarget(entry.upstreamAddress());
+            if (target == null) {
+                errors.add(new ConfigError(base + ".upstreamAddress",
+                        "非法的指定上游地址: " + entry.upstreamAddress()
+                                + "（支持 udp/tcp/dot/doh 协议前缀，缺省 udp；可选端口，缺省 53/53/853/443）"));
+                continue;
+            }
+            if (listenPorts.contains(target.port) && isSelfAddress(target.host(),
+                    selfAddresses, config.server().bindAddress(), config.server().hostname())) {
+                errors.add(new ConfigError(base + ".upstreamAddress",
+                        "指定上游不得指向本网关自身的 DNS 监听地址（" + entry.upstreamAddress()
+                                + "），否则查询会被无限转发回本网关形成死循环"));
+            }
+        }
+    }
+
+    /** 当前配置下全部 DNS 监听端口（明文 UDP/TCP、DoT/DoH/DoQ、YiAN-Link）。 */
+    private static Set<Integer> dnsListenPorts(DnsConfig config) {
+        DnsConfig.ServerConfig server = config.server();
+        Set<Integer> ports = new java.util.HashSet<>();
+        if (server.udpEnabled()) {
+            ports.add(server.udpPort());
+        }
+        if (server.tcpPort() > 0) {
+            ports.add(server.tcpPort());
+        }
+        if (server.dot().enabled()) {
+            ports.add(server.dot().port());
+        }
+        if (server.doh().enabled()) {
+            ports.add(server.doh().port());
+        }
+        if (server.doq().enabled()) {
+            ports.add(server.doq().port());
+        }
+        if (config.yianlink().enabled()) {
+            ports.add(config.yianlink().port());
+        }
+        return ports;
+    }
+
+    /**
+     * 本机地址集合：bindAddress 解析结果 + 全部网卡地址 + 本机回环地址。
+     * 仅在配置校验时调用一次，不进入查询热路径。
+     */
+    private static Set<InetAddress> collectSelfAddresses(String bindAddress) {
+        Set<InetAddress> addresses = new java.util.HashSet<>();
+        try {
+            InetAddress bound = InetAddress.getByName(bindAddress);
+            addresses.add(bound);
+            if (bound.isAnyLocalAddress()) {
+                addresses.add(InetAddress.getByName("127.0.0.1"));
+                addresses.add(InetAddress.getByName("::1"));
+            }
+        } catch (Exception ignored) {
+            // bindAddress 非法由 validateServer 单独报告
+        }
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> nifs =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (nifs != null && nifs.hasMoreElements()) {
+                java.util.Enumeration<InetAddress> addrs = nifs.nextElement().getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    addresses.add(addrs.nextElement());
+                }
+            }
+        } catch (Exception ignored) {
+            // 网卡枚举失败时退化为 bindAddress + 回环判断
+        }
+        try {
+            addresses.add(InetAddress.getLocalHost());
+        } catch (Exception ignored) {
+            // 保留已收集地址
+        }
+        return addresses;
+    }
+
+    /**
+     * 环路判定：host 是否解析为本机地址。
+     * 仅对 IP 字面量与 localhost 做本地判定（不做 DNS 网络解析，避免校验路径阻塞）；
+     * 域名 host 额外与 bindAddress / server.hostname 文本比对。
+     */
+    private static boolean isSelfAddress(String host, Set<InetAddress> selfAddresses,
+                                         String bindAddress, String hostname) {
+        if ("localhost".equalsIgnoreCase(host)) {
+            return true;
+        }
+        if (host.equalsIgnoreCase(bindAddress)) {
+            return true;
+        }
+        if (hostname != null && !hostname.isEmpty() && host.equalsIgnoreCase(hostname)) {
+            return true;
+        }
+        InetAddress literal = parseLiteralAddress(host);
+        if (literal == null) {
+            return false;
+        }
+        if (literal.isAnyLocalAddress() || literal.isLoopbackAddress()) {
+            return true;
+        }
+        for (InetAddress self : selfAddresses) {
+            if (self.equals(literal)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 仅解析 IP 字面量（点分 IPv4 / 含冒号 IPv6），域名返回 null（避免校验路径触发 DNS 查询）。 */
+    private static InetAddress parseLiteralAddress(String host) {
+        String value = host;
+        if (value.startsWith("[") && value.endsWith("]") && value.contains(":")) {
+            value = value.substring(1, value.length() - 1);
+        }
+        boolean looksLikeIpv6 = value.indexOf(':') >= 0;
+        boolean looksLikeIpv4 = looksLikeIpv4(value);
+        if (!looksLikeIpv6 && !looksLikeIpv4) {
+            return null;
+        }
+        try {
+            InetAddress address = InetAddress.getByName(value);
+            // getByName 对字面量不发起网络解析；若传入的是可解析域名会被上面的前缀判断拦截
+            return address;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 点分 IPv4 字面量判断：恰好 4 段且每段为 1-3 位纯数字。 */
+    private static boolean looksLikeIpv4(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4) {
+            return false;
+        }
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < part.length(); i++) {
+                char c = part.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** 解析分流上游地址：协议前缀（缺省 udp）+ host + 可选端口（缺省按协议默认）。 */
+    private static AddressTarget parseAddressTarget(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String value = raw.trim();
+        int schemeEnd = value.indexOf("://");
+        int port = -1;
+        if (schemeEnd > 0) {
+            String scheme = value.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
+            int defaultPort = switch (scheme) {
+                case "udp", "tcp" -> 53;
+                case "dot" -> 853;
+                case "doh" -> 443;
+                default -> -1;
+            };
+            if (defaultPort < 0) {
+                return null;
+            }
+            port = defaultPort;
+            value = value.substring(schemeEnd + 3);
+        }
+        if (value.isEmpty()) {
+            return null;
+        }
+        String host;
+        int bracketEnd = value.indexOf(']');
+        if (value.charAt(0) == '[' && bracketEnd > 0) {
+            // IPv6 括号形式 [::1]:53
+            host = value.substring(1, bracketEnd);
+            String rest = value.substring(bracketEnd + 1);
+            if (rest.startsWith(":") && isAllDigits(rest.substring(1))) {
+                port = Integer.parseInt(rest.substring(1));
+            } else if (!rest.isEmpty()) {
+                return null;
+            }
+        } else {
+            host = value;
+            int lastColon = value.lastIndexOf(':');
+            if (lastColon >= 0 && value.indexOf(':') == lastColon) {
+                String suffix = value.substring(lastColon + 1);
+                if (!suffix.isEmpty() && isAllDigits(suffix)) {
+                    port = Integer.parseInt(suffix);
+                    host = value.substring(0, lastColon);
+                }
+            }
+        }
+        if (host.isEmpty()) {
+            return null;
+        }
+        boolean literal = host.indexOf(':') >= 0 || looksLikeIpv4(host);
+        if (literal) {
+            String stripped = host.startsWith("[") && host.endsWith("]")
+                    ? host.substring(1, host.length() - 1) : host;
+            if (parseLiteralAddress(stripped) == null) {
+                return null;
+            }
+        } else if (!isValidHostname(host) && !"localhost".equalsIgnoreCase(host)) {
+            return null;
+        }
+        if (port < 1 || port > 65535) {
+            return null;
+        }
+        return new AddressTarget(host, port);
+    }
+
+    private static boolean isAllDigits(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private record AddressTarget(String host, int port) {
     }
 
     private static void validateFilter(DnsConfig.FilterConfig filter, List<ConfigError> errors) {

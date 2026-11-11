@@ -44,6 +44,7 @@ import com.example.dns.upstream.UpstreamEndpoint;
 import com.example.dns.upstream.UpstreamForwarder;
 import com.example.dns.upstream.UpstreamProtocol;
 import com.example.dns.upstream.selector.SequentialSelector;
+import com.example.dns.upstream.routing.DomainRoutingRule;
 import com.example.dns.upstream.selector.UpstreamSelector;
 import com.example.dns.upstream.scheduler.WeightedUpstreamScheduling;
 import com.example.dns.upstream.state.UpstreamStateRegistry;
@@ -222,6 +223,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 weightedScheduling.start();
             }
 
+            // 8.1 域名分流（Split DNS）：按配置构建倒序后缀匹配树；
+            //     后台构建完成后 AtomicReference 原子切换，查询路径无锁
+            applyDomainRouting(config);
+
             // 9. 查询流水线 + 编解码 + 消息处理器
             pipeline = new DnsHandlerPipeline(filterEngine, cache, forwarder,
                     PluginLoader.ofType(plugins, DnsRequestFilter.class),
@@ -262,6 +267,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             appliedConfig = config;
             configManager.addListener("upstreams", (section, cfg) -> applyUpstreams(cfg));
             configManager.addListener("upstream", (section, cfg) -> applyUpstreams(cfg));
+            configManager.addListener("domainRouting", (section, cfg) -> applyDomainRouting(cfg));
             configManager.addListener("cache", (section, cfg) -> applyCache(cfg));
             configManager.addListener("server", (section, cfg) -> applyServer(cfg));
             configManager.addListener("filter", (section, cfg) -> {
@@ -524,6 +530,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return queryGuard;
     }
 
+    /** 上游转发器（含域名分流匹配树），供观测与集成测试读取运行状态。 */
+    public UpstreamForwarder forwarder() {
+        return forwarder;
+    }
+
     /**
      * 查询日志装配：路径以 storage.dataDir 为基准（相对 jar 目录，绝对路径直接用），
      * 保留时长统一按小时传递；文件存储不可用时降级为内存模式。
@@ -631,9 +642,35 @@ public final class DnsGatewayApplication implements AutoCloseable {
         upstreamStateRegistry.retain(rebuilt.upstreamConfig().endpoints(),
                 rebuilt.upstreamConfig().failureThreshold(),
                 rebuilt.upstreamConfig().cooldownMs());
+        // 新转发器的分流匹配树是空的：转发器整体重建后必须重新应用分流规则，
+        // 否则一次上游保存会把域名分流静默清空。
+        applyDomainRouting(config);
         System.out.println("[HOT] 上游配置已热更新，共 " + config.upstreams().size()
                 + " 个上游，查询方式: " + config.upstream().strategy()
                 + (resetState ? "，已重置熔断/RTT 状态" : ""));
+    }
+
+    /**
+     * 域名分流（Split DNS）装配：解析配置中的 domainRouting 条目为分流规则，
+     * 交给转发器在后台构建倒序匹配树并原子切换（无效条目告警跳过，不阻断其余规则）。
+     * 校验层（ConfigValidator.validateDomainRouting）已在保存前拦截环路配置；
+     * 此处对漏网条目仅做防御性跳过。
+     */
+    private void applyDomainRouting(DnsConfig config) {
+        if (forwarder == null) {
+            return;
+        }
+        List<DomainRoutingRule> rules = new ArrayList<>();
+        for (DnsConfig.DomainRoutingEntry entry : config.domainRouting()) {
+            try {
+                rules.add(DomainRoutingRule.of(entry.domainPattern(),
+                        entry.upstreamAddress(), entry.timeoutMs()));
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 域名分流规则无效已跳过: " + entry.domainPattern()
+                        + " -> " + entry.upstreamAddress() + " - " + e.getMessage());
+            }
+        }
+        forwarder.setDomainRouting(rules);
     }
 
     /**
@@ -644,6 +681,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
      */
     public synchronized String resetUpstreamState() {
         upstreamStateRegistry.reset();
+        if (forwarder != null) {
+            // 分流专属上游的熔断器独立于默认池，一并清零保证“重置状态”语义完整
+            forwarder.resetRoutingHealth();
+        }
         if (weightedScheduling != null) {
             weightedScheduling.refreshWeights();
         }
@@ -1184,6 +1225,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 + "，插件数量: " + plugins.size()
                 + "，缓存: " + (config.cache().enabled()
                 ? "启用(" + config.cache().maxEntries() + " 条)" : "禁用"));
+        System.out.println("  域名分流 : " + config.domainRouting().size()
+                + " 条规则（精确/通配符 → 指定上游）");
         System.out.println("  查询日志 : " + (queryLog == null ? "禁用" : config.logging().storageType()
                 + " @" + AppPaths.resolveQueryLogDir(
                 AppPaths.resolveDataDir(config.storage().dataDir()), config.logging().queryLogPath())
