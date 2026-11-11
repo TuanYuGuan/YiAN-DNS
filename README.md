@@ -1,3 +1,6 @@
+简体中文 | [English](README_en.md)
+
+
 # DNS Gateway（v1.0.3-RC1 "Marhaba"）
 
 企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
