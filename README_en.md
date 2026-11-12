@@ -1,4 +1,4 @@
-English | [简体中文](README.md)
+English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki)
 
 # DNS Gateway (v1.0.3-RC1 "Marhaba")
 

@@ -84,6 +84,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
     /** 发行版代号：仅用于横幅等对外展示，pom 版本、jar 文件名与 manifest 保持纯版本号。 */
     static final String RELEASE_CODENAME = "Marhaba";
 
+    /** 发行版代号配套标语：随代号一起更换，仅用于启动横幅展示。 */
+    static final String RELEASE_CODENAME_TAGLINE = "Your name lit up my world.";
+
     /** 全局预测性闸门建议参数。 */
     private static final int PREDICTIVE_MAX_VIRTUAL_THREADS = 5_000;
     private static final int PREDICTIVE_MIN_SAFETY_THRESHOLD = 1_000;
@@ -1203,7 +1206,12 @@ public final class DnsGatewayApplication implements AutoCloseable {
     }
 
     private void printBanner(DnsConfig config) {
-            System.out.println("DNS 服务启动完成 (v" + buildVersion() + ")");
+        System.out.println("DNS服务启动完成");
+        System.out.println("当前版本：v" + buildVersion());
+        String codenameTagline = releaseTagline(DnsGatewayApplication.class.getPackage().getImplementationVersion());
+        if (codenameTagline != null) {
+            System.out.println("----" + codenameTagline + "----");
+        }
         System.out.println("  DNS UDP  : " + (udpServer == null ? "已禁用" : udpServer.localAddress()));
         System.out.println("  DNS TCP  : " + (tcpServer == null ? "已禁用" : tcpServer.localAddress().toString()));
         System.out.println("  DoT      : " + (dotServer == null ? "已禁用"
@@ -1298,6 +1306,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    /** 版本号落在发行版代号覆盖区间时返回该代号配套的标语，否则返回 null。 */
+    static String releaseTagline(String version) {
+        return releaseCodename(version) == null ? null : RELEASE_CODENAME_TAGLINE;
     }
 
     public static void main(String[] args) {
