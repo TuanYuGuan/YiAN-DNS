@@ -64,10 +64,22 @@
                 class="upstream-table"
                 :default-sort="{ prop: 'queries', order: 'descending' }"
               >
-                <el-table-column prop="server" label="上游服务器" min-width="150" show-overflow-tooltip />
-                <el-table-column prop="queries" label="查询次数" width="110" align="right" sortable />
-                <el-table-column prop="avgLatencyMs" label="响应时间" width="120" align="right" sortable>
-                  <template #default="{ row }">{{ formatLatency(row.avgLatencyMs) }}</template>
+                <el-table-column prop="server" label="上游服务器" min-width="140" show-overflow-tooltip />
+                <el-table-column prop="queries" label="尝试次数" width="100" align="right" sortable />
+                <el-table-column prop="failures" label="失败次数" width="100" align="right" sortable>
+                  <template #default="{ row }">
+                    <span :class="{ 'upstream-failures': Number(row.failures) > 0 }">
+                      {{ row.failures }}
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="avgLatencyMs" label="响应时间" width="110" align="right" sortable>
+                  <template #default="{ row }">
+                    <span
+                      :class="{ 'upstream-no-sample': Number(row.avgLatencyMs) < 0 }"
+                      :title="Number(row.avgLatencyMs) < 0 ? '该上游暂无成功响应，全部尝试均已失败' : ''"
+                    >{{ formatLatency(row.avgLatencyMs) }}</span>
+                  </template>
                 </el-table-column>
               </el-table>
             </div>
@@ -206,7 +218,8 @@ const finiteNumber = (...candidates) =>
 
 function formatLatency(value) {
   const n = Number(value)
-  if (!Number.isFinite(n) || n <= 0) return '-'
+  // -1 = 后端明确表示“没有任何成功响应样本”，与真实的 0.0ms 区分开
+  if (!Number.isFinite(n) || n < 0) return '—'
   return `${n.toFixed(1)} ms`
 }
 
@@ -250,7 +263,9 @@ function applyMetrics(data) {
     metrics.upstreams = data.upstreams.map(u => ({
       server: u.server || u.address || '-',
       queries: Number(u.queries ?? 0),
-      avgLatencyMs: Number(u.avgLatencyMs ?? 0)
+      failures: Number(u.failures ?? 0),
+      // 后端无成功样本时返回 -1；兼容旧后端缺字段的情况，同样显示为“无样本”
+      avgLatencyMs: u.avgLatencyMs == null ? -1 : Number(u.avgLatencyMs)
     }))
   }
 
@@ -518,5 +533,12 @@ onBeforeUnmount(() => {
 }
 .upstream-table :deep(.el-table__header-wrapper) {
   flex-shrink: 0;
+}
+.upstream-failures {
+  color: #f56c6c;
+  font-weight: 600;
+}
+.upstream-no-sample {
+  color: #909399;
 }
 </style>

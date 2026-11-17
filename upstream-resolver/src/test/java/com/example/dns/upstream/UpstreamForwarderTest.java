@@ -4,6 +4,7 @@ import com.example.dns.api.DnsErrorCode;
 import com.example.dns.api.DnsRequest;
 import com.example.dns.api.DnsResponse;
 import com.example.dns.api.RecordType;
+import com.example.dns.metrics.InMemoryMetricsRegistry;
 import org.xbill.DNS.Rcode;
 import org.junit.jupiter.api.Test;
 
@@ -387,5 +388,35 @@ class UpstreamForwarderTest {
                 LoadBalanceStrategy.fromConfig(" TREND_PREDICTION "));
         assertEquals(LoadBalanceStrategy.PARALLEL, LoadBalanceStrategy.fromConfig("parallel"));
         assertEquals(LoadBalanceStrategy.ROUND_ROBIN, LoadBalanceStrategy.fromConfig("something_else"));
+    }
+
+    /** 回归“有查询次数、无响应时间”：失败尝试必须有独立计数，且不得写入延迟样本。 */
+    @Test
+    void 失败尝试计入失败计数且不产生延迟样本() throws Exception {
+        InMemoryMetricsRegistry metrics = new InMemoryMetricsRegistry();
+        try (MockDnsUpstream silent = MockDnsUpstream.udp(Rcode.NOERROR, null, 0, true)) {
+            UpstreamConfig config = UpstreamConfig.builder()
+                    .endpoint(UpstreamEndpoint.udp("127.0.0.1", silent.port()).withTimeout(200))
+                    .endpointTimeout(200)
+                    .totalTimeout(2_000)
+                    .failureThreshold(10)
+                    .build();
+            try (UpstreamForwarder forwarder = new UpstreamForwarder(config, metrics)) {
+                DnsResponse response = forwarder.resolve(MockDnsUpstream.dnsRequest(
+                                "fail-count.test", MockDnsUpstream.buildQuery("fail-count.test")))
+                        .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+                assertEquals(DnsErrorCode.UPSTREAM_TIMEOUT, response.rcode());
+                String server = "127.0.0.1:" + silent.port();
+                assertTrue(metrics.getCounterValue("dns.upstream.queries{" + server + "}") >= 1,
+                        "每次尝试都应计入尝试次数");
+                assertTrue(metrics.getCounterValue("dns.upstream.failures{" + server + "}") >= 1,
+                        "超时尝试必须计入失败次数，否则面板只剩“有次数无延迟”");
+                assertEquals(0L, metrics.latencySampleCount("dns.upstream.latency{" + server + "}"),
+                        "失败尝试不得写入延迟样本");
+                assertEquals(0.0,
+                        metrics.averageLatency("dns.upstream.latency{" + server + "}"), 0.0001);
+            }
+        }
     }
 }

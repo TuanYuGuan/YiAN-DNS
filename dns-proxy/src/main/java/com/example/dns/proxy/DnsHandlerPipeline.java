@@ -6,6 +6,7 @@ import com.example.dns.api.DnsResponse;
 import com.example.dns.api.RecordType;
 import com.example.dns.api.ResolvedRecord;
 import com.example.dns.cache.DnsCache;
+import com.example.dns.core.codec.DnsQueryBuilder;
 import com.example.dns.core.exchange.DnsExchange;
 import com.example.dns.core.response.ResponseFactory;
 import com.example.dns.filter.FilterAction;
@@ -21,6 +22,7 @@ import com.example.dns.plugin.DnsResponseFilter;
 import com.example.dns.plugin.RequestFilterDecision;
 import com.example.dns.plugin.ResponseFilterDecision;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -35,6 +37,8 @@ public final class DnsHandlerPipeline {
 
     static final String ATTR_MATCHED_RULE = "querylog.matchedRule";
     static final String ATTR_BLOCKED = "querylog.blocked";
+    /** 标记本轮已跟随过 CNAME 重写目标，防止目标再次命中重写规则造成递归。 */
+    static final String ATTR_CNAME_FOLLOWED = "querylog.cnameFollowed";
 
     private final FilterEngine filterEngine;
     private volatile DnsCache cache;
@@ -92,7 +96,6 @@ public final class DnsHandlerPipeline {
         if (filterEngine != null) {
             FilterResult filterResult = filterEngine.evaluate(current);
             if (filterResult instanceof FilterResult.Blocked blocked) {
-                DnsResponse filterResponse = buildFilterResponse(current, blocked);
                 if (blocked.matchedRule() != null) {
                     exchange.attribute(ATTR_MATCHED_RULE, blocked.matchedRule());
                 }
@@ -103,6 +106,10 @@ public final class DnsHandlerPipeline {
                 if (blocked.action().type() != FilterActionType.BLOCK_NXDOMAIN) {
                     metrics.incrementCounter("dns.query.rewritten");
                 }
+                if (blocked.action().type() == FilterActionType.CUSTOM_CNAME) {
+                    return completeCname(exchange, current, blocked, start);
+                }
+                DnsResponse filterResponse = buildFilterResponse(current, blocked);
                 return CompletableFuture.completedFuture(
                         finish(exchange, current, filterResponse, start));
             }
@@ -131,6 +138,55 @@ public final class DnsHandlerPipeline {
                 })
                 .exceptionally(ex -> finish(exchange, current,
                         DnsResponse.error(current.id(), DnsErrorCode.UPSTREAM_FAILURE), start));
+    }
+
+    /**
+     * CNAME 重写补全：A/AAAA 查询命中 CNAME 重写时，除回出 CNAME 外，
+     * 再向上游查询一次目标域名并把其地址记录一并返回，客户端无需二次解析
+     * （Windows nslookup 对只含 CNAME 的响应不会显示地址，表现为"无法访问"）。
+     */
+    private CompletionStage<DnsResponse> completeCname(DnsExchange exchange, DnsRequest request,
+                                                       FilterResult.Blocked blocked, long start) {
+        FilterAction action = blocked.action();
+        ResolvedRecord cnameRecord = ResponseFactory.cname(
+                request.normalizedQname(), action.ttl(), action.value());
+        boolean addressQuery = request.qtype() == RecordType.A
+                || request.qtype() == RecordType.AAAA;
+        // 非地址查询或本轮已跟随过一次：只回 CNAME，避免对目标域名的递归重写
+        if (!addressQuery || resolver == null
+                || Boolean.TRUE.equals(exchange.attribute(ATTR_CNAME_FOLLOWED))) {
+            return CompletableFuture.completedFuture(finish(exchange, request,
+                    ResponseFactory.noerror(request.id(), cnameRecord), start));
+        }
+        exchange.attribute(ATTR_CNAME_FOLLOWED, Boolean.TRUE);
+        DnsRequest followRequest = new DnsRequest(
+                request.id(),
+                request.clientAddress(),
+                action.value() + ".",
+                request.qtype(),
+                true,
+                System.currentTimeMillis(),
+                DnsQueryBuilder.build(action.value(), request.qtype()));
+        return resolver.apply(followRequest).handle((followed, error) -> {
+            List<ResolvedRecord> answers = new ArrayList<>();
+            answers.add(cnameRecord);
+            String upstreamAddress = action.value();
+            if (error == null && followed != null
+                    && followed.rcode() == DnsErrorCode.NOERROR) {
+                for (ResolvedRecord record : followed.answers()) {
+                    // 只保留 CNAME 链与同类型地址，避免把无关类型塞进应答
+                    if (record.type() == request.qtype()
+                            || record.type() == RecordType.CNAME) {
+                        answers.add(record);
+                    }
+                }
+                if (followed.upstreamAddress() != null) {
+                    upstreamAddress = followed.upstreamAddress();
+                }
+            }
+            return finish(exchange, request, new DnsResponse(request.id(), DnsErrorCode.NOERROR,
+                    answers, false, upstreamAddress, 0), start);
+        });
     }
 
     private DnsResponse buildFilterResponse(DnsRequest request, FilterResult.Blocked blocked) {

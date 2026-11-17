@@ -231,6 +231,7 @@ class WebAdminServerTest {
         metrics.incrementCounter("dns.upstream.queries", "223.5.5.5:53");
         metrics.incrementCounter("dns.upstream.queries", "223.5.5.5:53");
         metrics.incrementCounter("dns.upstream.queries", "8.8.8.8:53");
+        metrics.incrementCounter("dns.upstream.failures", "223.5.5.5:53");
         metrics.recordLatency("dns.upstream.latency", 10, "223.5.5.5:53");
         metrics.recordLatency("dns.upstream.latency", 30, "223.5.5.5:53");
         metrics.recordLatency("dns.upstream.latency", 50, "8.8.8.8:53");
@@ -241,10 +242,33 @@ class WebAdminServerTest {
         Map<?, ?> primary = (Map<?, ?>) upstreams.get(0);
         assertEquals("223.5.5.5:53", primary.get("server"));
         assertEquals(2, ((Number) primary.get("queries")).intValue());
+        assertEquals(1, ((Number) primary.get("failures")).intValue());
         assertEquals(20.0, ((Number) primary.get("avgLatencyMs")).doubleValue(), 0.001);
         Map<?, ?> secondary = (Map<?, ?>) upstreams.get(1);
         assertEquals("8.8.8.8:53", secondary.get("server"));
         assertEquals(1, ((Number) secondary.get("queries")).intValue());
+        assertEquals(0, ((Number) secondary.get("failures")).intValue());
+        assertEquals(50.0, ((Number) secondary.get("avgLatencyMs")).doubleValue(), 0.001);
+    }
+
+    /** 没有成功样本的上游必须返回 -1，前端据此显示为空而不是误导性的 0ms。 */
+    @Test
+    void metricsMarksUpstreamWithoutLatencySamples() throws Exception {
+        metrics.incrementCounter("dns.upstream.queries", "223.6.6.6:53");
+        metrics.incrementCounter("dns.upstream.queries", "223.6.6.6:53");
+        metrics.incrementCounter("dns.upstream.failures", "223.6.6.6:53");
+        metrics.incrementCounter("dns.upstream.failures", "223.6.6.6:53");
+
+        Map<?, ?> body = json(get("/api/metrics"));
+        List<?> upstreams = (List<?>) body.get("upstreams");
+        assertEquals(1, upstreams.size());
+        Map<?, ?> only = (Map<?, ?>) upstreams.get(0);
+        assertEquals("223.6.6.6:53", only.get("server"));
+        assertEquals(2, ((Number) only.get("queries")).intValue());
+        assertEquals(2, ((Number) only.get("failures")).intValue());
+        assertEquals(-1.0, ((Number) only.get("avgLatencyMs")).doubleValue(), 0.001,
+                "无成功样本时必须返回 -1，前端据此显示为空而不是 0ms");
+        assertEquals(2L, metrics.getCounterValue("dns.upstream.failures{223.6.6.6:53}"));
     }
 
     @Test

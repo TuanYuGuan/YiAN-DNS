@@ -23,7 +23,7 @@ public final class MetricsController {
             "dns.query.total", "dns.query.blocked", "dns.query.rewritten",
             "dns.query.cache.hit", "dns.query.dropped", "dns.query.filter.allow",
             "dns.query.filter.respond", "dns.response.dropped",
-            "dns.upstream.queries");
+            "dns.upstream.queries", "dns.upstream.failures");
 
     private static final List<ProtocolCounter> PROTOCOLS = List.of(
             new ProtocolCounter("UDP", "UDP"),
@@ -66,10 +66,13 @@ public final class MetricsController {
                     .filter(name -> name.startsWith(prefix) && name.endsWith("}"))
                     .map(name -> {
                         String server = name.substring(prefix.length(), name.length() - 1);
+                        String latencyKey = "dns.upstream.latency{" + server + "}";
+                        long samples = inMemory.latencySampleCount(latencyKey);
                         return new MetricsDto.UpstreamStatDto(
                                 server,
                                 metrics.getCounterValue(name),
-                                inMemory.averageLatency("dns.upstream.latency{" + server + "}"));
+                                metrics.getCounterValue("dns.upstream.failures{" + server + "}"),
+                                samples == 0 ? -1.0 : inMemory.averageLatency(latencyKey));
                     })
                     .sorted(Comparator.comparingLong(MetricsDto.UpstreamStatDto::queries).reversed()
                             .thenComparing(MetricsDto.UpstreamStatDto::server))

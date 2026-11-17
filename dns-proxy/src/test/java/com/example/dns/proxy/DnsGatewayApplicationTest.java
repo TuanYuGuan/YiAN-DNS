@@ -759,4 +759,18 @@ public class DnsGatewayApplicationTest {
                 StandardCharsets.UTF_8);
         return configFile;
     }
+
+    /** 温度缓存（频率感知动态 TTL）默认开启；caffeine 仅作为显式回滚开关。 */
+    @Test
+    void 默认缓存引擎为频率感知() {
+        assertTrue(DnsGatewayApplication.isFrequencyEngineSelected(null), "未配置时默认频率感知");
+        assertTrue(DnsGatewayApplication.isFrequencyEngineSelected(""), "空值默认频率感知");
+        assertTrue(DnsGatewayApplication.isFrequencyEngineSelected("frequency"));
+        assertTrue(DnsGatewayApplication.isFrequencyEngineSelected(" FREQUENCY "));
+        assertTrue(DnsGatewayApplication.isFrequencyEngineSelected("unknown-engine"),
+                "未知值告警后仍按默认频率感知");
+        assertFalse(DnsGatewayApplication.isFrequencyEngineSelected("caffeine"),
+                "显式 caffeine 才回退标准引擎");
+        assertFalse(DnsGatewayApplication.isFrequencyEngineSelected(" Caffeine "));
+    }
 }

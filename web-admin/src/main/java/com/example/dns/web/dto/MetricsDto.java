@@ -28,7 +28,11 @@ public record MetricsDto(
     public record ProtocolCountDto(String name, long value) {
     }
 
-    /** 单个上游服务器统计：server 形如 host:port，queries 为实际发起次数，avgLatencyMs 为成功应答平均耗时。 */
-    public record UpstreamStatDto(String server, long queries, double avgLatencyMs) {
+    /**
+     * 单个上游服务器统计：server 形如 host:port；
+     * queries 为实际尝试次数（含失败与重试），failures 为未取得可用应答的尝试次数，
+     * avgLatencyMs 为成功应答的平均耗时——从未成功过时返回 -1（区别于“平均 0ms”）。
+     */
+    public record UpstreamStatDto(String server, long queries, long failures, double avgLatencyMs) {
     }
 }

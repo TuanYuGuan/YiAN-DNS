@@ -74,6 +74,12 @@ public final class InMemoryMetricsRegistry implements MetricsRegistry {
         return (double) sum.sum() / count.sum();
     }
 
+    /** 某延迟指标的样本数；0 表示从未记录过成功耗时（区别于“平均 0ms”）。 */
+    public long latencySampleCount(String name) {
+        LongAdder count = latencyCount.get(name);
+        return count == null ? 0L : count.sum();
+    }
+
     /** 最近 60 秒滑动窗口 QPS：总查询数 / 窗口内活跃秒数（窗口未填满时不放大）。 */
     public double currentQps() {
         long second = System.currentTimeMillis() / 1000L;

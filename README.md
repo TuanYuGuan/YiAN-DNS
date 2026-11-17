@@ -1,17 +1,17 @@
 简体中文 | [English](README_en.md) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki)
 
 
-# DNS Gateway（v1.0.3-RC1 "Marhaba"）
+# DNS Gateway（v1.0.3 "Marhaba"）
 
 企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：v1.0.3-RC1 "Marhaba"
+- **版本**：v1.0.3 "Marhaba"
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
 ## 发行版代号
 
-- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **"Marhaba"**；当前版本 `v1.0.3-RC1 "Marhaba"`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.3-RC1`（语义版本规范不允许空格与引号）。
+- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **"Marhaba"**；当前版本 `v1.0.3 "Marhaba"`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.3`（语义版本规范不允许空格与引号）。
 
 ---
 
@@ -22,7 +22,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.3-RC1.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.3.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -31,7 +31,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.0.3-RC1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.3.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -60,7 +60,7 @@ nslookup baidu.com 127.0.0.1
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.0.3-RC1.jar [配置文件路径]
+java -jar dns-proxy-1.0.3.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -105,8 +105,10 @@ server:              # DNS 监听
     enabled: false
     port: 853
 upstreams:           # 上游 DNS（至少一条；节点权重无需配置，由趋势预测自动计算）
-  - address: 223.5.5.5        # 支持 host 或 host:port
-    protocol: UDP            # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
+  - address: https://doh.pub/dns-query   # 支持 host / host:port / 完整 URL（DoH 可带路径）
+    protocol: DOH            # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
+  - address: tls://dot.pub  # DoT 也可写 tls://dot.pub（等价 dot.pub:853）
+    protocol: DOT            # 地址前缀须与 protocol 一致，否则告警跳过该条目
 upstream:            # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
   strategy: ROUND_ROBIN      # ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求
 filter:              # AdGuard 风格规则（文件不存在则告警跳过）
@@ -118,7 +120,7 @@ filter:              # AdGuard 风格规则（文件不存在则告警跳过）
       blocklists: [data/filters/kid-block.txt]
 cache:
   enabled: true
-  maxEntries: 100000                # Caffeine W-TinyLFU 容量
+  maxEntries: 100000                # 缓存容量（默认引擎「频率感知」，caffeine 可回退）
   defaultTtlSeconds: 300
   negativeTtlSeconds: 60            # NXDOMAIN 负缓存
 logging:
@@ -210,7 +212,7 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.3-RC1
+Implementation-Version: 1.0.3
 ```
 ---
 
@@ -228,7 +230,7 @@ Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖�
 | metrics | 内存指标注册表（计数器/延迟/仪表） |
 | filter-engine | AdGuard 风格规则解析、黑名单/白名单/重写匹配、按客户端分组的过滤引擎 |
 | upstream-resolver | UDP/TCP/DoT/DoH 上游传输、负载均衡/趋势预测（RTT 代价能量 + SWRR）/并行请求、熔断健康检查 |
-| cache | Caffeine W-TinyLFU 缓存（per-entry TTL、负缓存、统计） |
+| cache | 频率感知动态 TTL 缓存（访问频次浮动 TTL、负缓存、统计；`-Ddns.cache.engine=caffeine` 回退 Caffeine W-TinyLFU） |
 | dns-proxy | UDP/TCP/DoT/DoH/DoQ 代理服务器、查询流水线（过滤→缓存→上游）、整体启动入口 |
 | web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话） |
 
@@ -303,7 +305,7 @@ W_i = exp(logit_i) / Σ_k exp(logit_k)
 
 ### 缓存：频率感知动态 TTL（FrequencyAwareCache）
 
-默认缓存引擎为 Caffeine（W-TinyLFU）；通过 JVM 参数 `-Ddns.cache.engine=frequency` 切换到本引擎（回滚 = 删参数重启），既有配置字段与 REST 契约不变。
+默认缓存引擎即为本引擎（温度缓存）；显式设置 JVM 参数 `-Ddns.cache.engine=caffeine` 可回退到 Caffeine（W-TinyLFU），既有配置字段与 REST 契约不变。动态浮动仍受 `minTtlSeconds/maxTtlSeconds` 约束（min=0 或 ≥30、max=0 或 ≤86400，默认 0/0 即全开）。
 
 #### 1. 访问频率 f（指数衰减频次）
 

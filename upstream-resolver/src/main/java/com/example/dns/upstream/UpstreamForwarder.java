@@ -475,23 +475,38 @@ public final class UpstreamForwarder
                         responseWire, request.id(), candidate.authority(), elapsed);
                 if (isDeferrableRcode(response.rcode())) {
                     candidate.health().recordFailure();
+                    recordAttemptFailure(metrics, endpointKey);
                     return DnsEndpointOutcome.failure(response, null);
                 }
                 candidate.health().recordSuccess();
                 return DnsEndpointOutcome.success(response);
             } catch (SocketTimeoutException e) {
                 candidate.health().recordFailure();
+                recordAttemptFailure(metrics, endpointKey);
                 lastError = e;
             } catch (IOException e) {
                 candidate.health().recordFailure();
+                recordAttemptFailure(metrics, endpointKey);
                 lastError = e;
             } catch (RuntimeException e) {
                 candidate.health().recordFailure();
+                recordAttemptFailure(metrics, endpointKey);
                 lastError = new IOException("上游处理异常: " + candidate.authority(), e);
                 break;
             }
         }
         return DnsEndpointOutcome.failure(null, lastError);
+    }
+
+    /**
+     * 失败尝试计数：{@code dns.upstream.queries} 在每次尝试前自增（含失败与重试），
+     * 而 {@code dns.upstream.latency} 只在成功应答后记录。没有本计数时，
+     * 一个持续超时的上游会表现为「有查询次数、响应时间为空」，无法从面板判断其实是在失败。
+     */
+    private static void recordAttemptFailure(MetricsRegistry metrics, String endpointKey) {
+        if (metrics != null) {
+            metrics.incrementCounter("dns.upstream.failures", endpointKey);
+        }
     }
 
     /**

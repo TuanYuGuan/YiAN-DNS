@@ -1,16 +1,16 @@
 English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki)
 
-# DNS Gateway (v1.0.3-RC1 "Marhaba")
+# DNS Gateway (v1.0.3 "Marhaba")
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure transport, ad/tracker filtering, per-client group policies, W-TinyLFU caching, multi-upstream load balancing with circuit breaking and fail-safe degradation, query logging, metrics collection, a Web admin REST API, and ServiceLoader plugin extensions.
 
-- **Version**: v1.0.3-RC1 "Marhaba"
+- **Version**: v1.0.3 "Marhaba"
 - **Runtime**: JDK 21+ (built with `--release 21`)
 - **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
 
 ## Release Codename
 
-- Releases from **v1.0.0** through **v1.2.20** share the release codename **"Marhaba"**; the current version is `v1.0.3-RC1 "Marhaba"`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.3-RC1` (spaces and quotes are not permitted in semantic versions).
+- Releases from **v1.0.0** through **v1.2.20** share the release codename **"Marhaba"**; the current version is `v1.0.3 "Marhaba"`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.3` (spaces and quotes are not permitted in semantic versions).
 
 ---
 
@@ -21,7 +21,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure 
 
 ### 1. Get the Release
 
-- If a Release is published: grab the prebuilt `dns-proxy-1.0.3-RC1.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If a Release is published: grab the prebuilt `dns-proxy-1.0.3.jar` from the **Releases** page on the project host (Gitee) — no local build required.
 - If no Release is out yet, or you need a custom build: follow "Building from Source" below.
 
 > `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.
@@ -30,7 +30,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure 
 
 ```powershell
 # Start with the sample config (DNS on 0.0.0.0:53, Web admin on 127.0.0.1:8080)
-java -jar "dns-proxy\target\dns-proxy-1.0.3-RC1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.3.jar" "config\config.example.yaml"
 
 # With no arguments, the launcher auto-detects config.yaml / config.yml / config.json
 # in the working directory; if none exist, it falls back to built-in defaults.
@@ -59,7 +59,7 @@ Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → D
 ## CLI & Exit Codes
 
 ```
-java -jar dns-proxy-1.0.3-RC1.jar [path/to/config]
+java -jar dns-proxy-1.0.3.jar [path/to/config]
 ```
 
 | Exit code | Constant | Meaning |
@@ -107,8 +107,10 @@ server:              # DNS listeners
     enabled: false
     port: 853
 upstreams:           # Upstream DNS (at least one; node weights are computed automatically by Trend Prediction)
-  - address: 223.5.5.5        # host or host:port
-    protocol: UDP            # UDP / TCP / DOT / DOH (default ports 53/53/853/443)
+  - address: https://doh.pub/dns-query   # host / host:port / full URL (DoH may carry a path)
+    protocol: DOH            # UDP / TCP / DOT / DOH (default ports 53/53/853/443)
+  - address: tls://dot.pub  # DoT may use tls://dot.pub (same as dot.pub:853)
+    protocol: DOT            # the address scheme must match protocol, otherwise the entry is skipped with a warning
 upstream:            # Upstream query strategy (Settings → DNS Service → Upstream strategy; hot-reloadable)
   strategy: ROUND_ROBIN      # ROUND_ROBIN load balancing / TREND_PREDICTION trend prediction / PARALLEL parallel requests
 filter:              # AdGuard-style rules (missing files are skipped with a warning)
@@ -120,7 +122,7 @@ filter:              # AdGuard-style rules (missing files are skipped with a war
       blocklists: [data/filters/kid-block.txt]
 cache:
   enabled: true
-  maxEntries: 100000                # Caffeine W-TinyLFU capacity
+  maxEntries: 100000                # cache capacity (default engine: frequency-aware; caffeine fallback)
   defaultTtlSeconds: 300
   negativeTtlSeconds: 60            # NXDOMAIN negative cache
 logging:
@@ -212,7 +214,7 @@ The `package` phase uses maven-shade-plugin in the `dns-proxy` module to produce
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.3-RC1
+Implementation-Version: 1.0.3
 ```
 
 ---
@@ -231,7 +233,7 @@ Implementation-Version: 1.0.3-RC1
 | metrics | In-memory metrics registry (counters/latency/gauges) |
 | filter-engine | AdGuard-style rule parsing, blocklist/allowlist/rewrite matching, per-client-group filtering engine |
 | upstream-resolver | UDP/TCP/DoT/DoH upstream transports, load balancing / Trend Prediction (RTT cost-energy + SWRR) / parallel requests, circuit-breaker health checks |
-| cache | Caffeine W-TinyLFU cache (per-entry TTL, negative caching, stats) |
+| cache | Frequency-aware dynamic TTL cache (access-frequency TTL scaling, negative caching, stats; `-Ddns.cache.engine=caffeine` falls back to Caffeine W-TinyLFU) |
 | dns-proxy | UDP/TCP/DoT/DoH/DoQ proxy servers, query pipeline (filter → cache → upstream), main entry point |
 | web-admin | Web admin REST API (JDK HttpServer + virtual threads, PBKDF2 passwords, Bearer sessions) |
 
@@ -306,7 +308,7 @@ Deduct:     current[i*] -= Σ weight
 
 ### Cache: Frequency-Aware Dynamic TTL (FrequencyAwareCache)
 
-The default cache engine is Caffeine (W-TinyLFU); switch to this temperature-aware engine with the JVM flag `-Ddns.cache.engine=frequency` (rollback = remove the flag and restart). Existing config fields and REST contracts stay untouched.
+This temperature-aware engine is the default; set the JVM flag `-Ddns.cache.engine=caffeine` to fall back to Caffeine (W-TinyLFU). Existing config fields and REST contracts stay untouched. Dynamic scaling still respects `minTtlSeconds/maxTtlSeconds` (min=0 or >=30, max=0 or <=86400; defaults 0/0 keep it fully enabled).
 
 #### 1. Access Frequency f (Exponentially Decayed)
 

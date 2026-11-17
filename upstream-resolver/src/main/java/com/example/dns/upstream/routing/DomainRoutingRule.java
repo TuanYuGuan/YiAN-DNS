@@ -1,5 +1,6 @@
 package com.example.dns.upstream.routing;
 
+import com.example.dns.upstream.UpstreamAddressParser;
 import com.example.dns.upstream.UpstreamCandidate;
 import com.example.dns.upstream.UpstreamEndpoint;
 import com.example.dns.upstream.UpstreamProtocol;
@@ -16,8 +17,9 @@ import java.util.Objects;
  * <p>每条规则持有独立的传输通道与独立的 {@link UpstreamHealth} 熔断器，
  * 与默认上游池完全不共享状态；专属上游超时/失败不会污染默认池的熔断计数。</p>
  *
- * <p>upstreamAddress 语法：{@code [scheme://]host[:port]}，scheme ∈ udp/tcp/dot/doh
- * （缺省 udp），端口缺省按协议默认（udp/tcp=53、dot=853、doh=443）。</p>
+ * <p>upstreamAddress 语法：{@code [scheme://]host[:port][/path]}，scheme ∈ udp/tcp/tls/dot/https/doh
+ * （缺省 udp），端口缺省按协议默认（udp/tcp=53、dot=853、doh=443）；
+ * DoH 支持 {@code https://doh.pub/dns-query} 这类完整 URL 形式。</p>
  */
 public record DomainRoutingRule(
         String domainPattern,
@@ -65,80 +67,13 @@ public record DomainRoutingRule(
     }
 
     /**
-     * 解析 {@code [scheme://]host[:port]} 为上游端点。
-     * IPv6 主机支持 {@code [::1]:53} 括号形式。
+     * 解析 {@code [scheme://]host[:port][/path]} 为上游端点。
+     * 复用 {@link UpstreamAddressParser}：支持 URL 形式、IPv6 方括号与 DoH 路径。
      */
     static UpstreamEndpoint parseEndpoint(String raw) {
-        if (raw == null || raw.isBlank()) {
-            throw new IllegalArgumentException("上游地址不能为空");
-        }
-        String value = raw.trim();
-        UpstreamProtocol protocol = UpstreamProtocol.UDP;
-        int port = 53;
-        int schemeEnd = value.indexOf("://");
-        if (schemeEnd > 0) {
-            String scheme = value.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
-            protocol = switch (scheme) {
-                case "udp" -> UpstreamProtocol.UDP;
-                case "tcp" -> UpstreamProtocol.TCP;
-                case "dot" -> UpstreamProtocol.DOT;
-                case "doh" -> UpstreamProtocol.DOH;
-                default -> throw new IllegalArgumentException(
-                        "不支持的协议前缀: " + scheme + "（允许 udp/tcp/dot/doh）");
-            };
-            port = switch (protocol) {
-                case UDP, TCP -> 53;
-                case DOT -> 853;
-                case DOH -> 443;
-            };
-            value = value.substring(schemeEnd + 3);
-        }
-        if (value.isEmpty()) {
-            throw new IllegalArgumentException("上游地址缺少主机部分: " + raw);
-        }
-        String host = value;
-        int bracketEnd = value.indexOf(']');
-        if (value.charAt(0) == '[' && bracketEnd > 0) {
-            host = value.substring(1, bracketEnd);
-            String rest = value.substring(bracketEnd + 1);
-            if (rest.startsWith(":")) {
-                port = parsePort(rest.substring(1), raw);
-            }
-        } else {
-            int lastColon = value.lastIndexOf(':');
-            if (lastColon > 0 && value.indexOf(':') == lastColon) {
-                String suffix = value.substring(lastColon + 1);
-                if (!suffix.isEmpty() && isAllDigits(suffix)) {
-                    port = parsePort(suffix, raw);
-                    host = value.substring(0, lastColon);
-                }
-            }
-        }
-        if (host.isEmpty()) {
-            throw new IllegalArgumentException("上游地址缺少主机部分: " + raw);
-        }
-        return new UpstreamEndpoint(host, port, protocol, 0, 0, null, null);
-    }
-
-    private static int parsePort(String value, String raw) {
-        try {
-            int port = Integer.parseInt(value);
-            if (port < 1 || port > 65535) {
-                throw new NumberFormatException();
-            }
-            return port;
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("非法端口: " + value + "（地址: " + raw + "）");
-        }
-    }
-
-    private static boolean isAllDigits(String value) {
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < '0' || c > '9') {
-                return false;
-            }
-        }
-        return true;
+        UpstreamAddressParser.Parsed parsed = UpstreamAddressParser.parse(raw);
+        String tlsServerName = parsed.protocol() == UpstreamProtocol.DOT ? parsed.host() : null;
+        return new UpstreamEndpoint(parsed.host(), parsed.port(), parsed.protocol(), 0, 0,
+                parsed.dohPath(), tlsServerName);
     }
 }

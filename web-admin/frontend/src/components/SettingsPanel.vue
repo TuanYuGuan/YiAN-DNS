@@ -170,7 +170,8 @@
             <el-table :data="service.upstreams" size="small" border class="upstream-edit-table">
               <el-table-column label="地址" min-width="200">
                 <template #default="{ row }">
-                  <el-input v-model="row.address" placeholder="223.5.5.5 或 host:port" />
+                  <el-input v-model="row.address"
+                            placeholder="223.5.5.5 / host:port / https://doh.pub/dns-query" />
                 </template>
               </el-table-column>
               <el-table-column label="协议" width="130">
@@ -527,6 +528,28 @@ import {
 } from '../api/rules.js'
 
 const UPSTREAM_PROTOCOLS = ['UDP', 'TCP', 'DOT', 'DOH']
+
+// 地址前缀与协议允许的映射：DoH 用 https/doh，DoT 用 tls/dot，与后端 UpstreamAddressParser 保持一致
+const UPSTREAM_SCHEMES = {
+  UDP: ['udp'],
+  TCP: ['tcp'],
+  DOT: ['dot', 'tls'],
+  DOH: ['doh', 'https']
+}
+
+// 只校验「前缀与协议是否匹配」，端口/IPv6/路径解析仍以后端为准，避免两端口径漂移
+function upstreamAddressProblem(address, protocol) {
+  const raw = String(address || '').trim()
+  const sep = raw.indexOf('://')
+  if (sep <= 0) return ''
+  const scheme = raw.slice(0, sep).toLowerCase()
+  const allowed = UPSTREAM_SCHEMES[protocol] || []
+  if (!allowed.includes(scheme)) {
+    return '地址前缀 ' + scheme + ':// 与协议 ' + protocol
+      + ' 不匹配（可用 ' + allowed.join('/') + '，或直接填 host:port）'
+  }
+  return ''
+}
 const RULE_LIST_DEFS = [
   { key: 'blocklist', label: '黑名单列表', kind: 'sources' },
   { key: 'allowlist', label: '白名单列表', kind: 'sources' },
@@ -971,6 +994,13 @@ async function saveService() {
     ElMessage.warning('至少需要添加一个上游 DNS 服务器')
     return
   }
+  for (const upstream of upstreams) {
+    const problem = upstreamAddressProblem(upstream.address, upstream.protocol)
+    if (problem) {
+      ElMessage.warning(problem)
+      return
+    }
+  }
   saving.service = true
   try {
     await saveConfig({
@@ -1146,24 +1176,36 @@ function rewriteTypeOf(result) {
   return 'CNAME'
 }
 
+// 单行重写文本 -> 行对象数组。一行只允许「域名 目标」两个 token，
+// 若出现多 token 说明是历史脏数据（多行曾被拼成一行），按两列一组还原，避免继续坍缩。
+function splitRewriteLine(line) {
+  const parts = line.split(/\s+/).filter(Boolean)
+  if (parts.length < 2) return []
+  if (parts.length === 2) {
+    return [{ type: rewriteTypeOf(parts[1]), domain: parts[0], result: parts[1] }]
+  }
+  const rows = []
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    rows.push({ type: rewriteTypeOf(parts[i + 1]), domain: parts[i], result: parts[i + 1] })
+  }
+  return rows
+}
+
 function rewriteRowsFromContent(content) {
   return String(content || '')
-    .split(/\R/)
+    // 注意：必须用显式换行字符类。JS 正则没有 \R（那会被解析成字面字母 R），
+    // 用 /\R/ 会把整段文本当成一行，进而导致多行规则被空格拼接到一起。
+    .split(/\r\n|\r|\n/)
     .map(line => line.trim())
     .filter(line => line.length > 0 && !line.startsWith('#') && !line.startsWith('!'))
-    .map(line => {
-      const parts = line.split(/\s+/)
-      if (parts.length < 2) return null
-      const result = parts.slice(1).join(' ')
-      return { type: rewriteTypeOf(result), domain: parts[0], result }
-    })
-    .filter(Boolean)
+    .flatMap(line => splitRewriteLine(line))
 }
 
 function rewriteContentFromRows(rows) {
   return rows
     .map(row => `${String(row.domain || '').trim()} ${String(row.result || '').trim()}`)
-    .filter(line => line !== ' ')
+    .map(line => line.trim())
+    .filter(line => line.length > 0)
     .join('\n')
 }
 
@@ -1226,12 +1268,25 @@ function clampRulePage(group) {
   list.page = Math.min(Math.max(1, Number(list.page) || 1), maxPage)
 }
 
+// 分页视图缓存：输入框编辑只会改元素属性，不会改变 rows 引用/长度/页码，
+// 命中缓存即可让 el-table 的 data 引用保持稳定，避免整表重建导致输入框失焦。
+const pageViewCache = new WeakMap()
+
 function pageRows(group) {
   const list = rules[group]
   if (!list) return []
   clampRulePage(group)
   const start = (list.page - 1) * RULE_PAGE_SIZE
-  return list.rows.slice(start, start + RULE_PAGE_SIZE)
+  const cached = pageViewCache.get(list)
+  if (cached
+    && cached.rows === list.rows
+    && cached.length === list.rows.length
+    && cached.start === start) {
+    return cached.view
+  }
+  const view = list.rows.slice(start, start + RULE_PAGE_SIZE)
+  pageViewCache.set(list, { rows: list.rows, length: list.rows.length, start, view })
+  return view
 }
 
 function addSourceRow(group) {
@@ -1305,6 +1360,14 @@ function validateRewriteRows(rows) {
     const result = String(row.result || '').trim()
     if (!domain || !result) {
       ElMessage.error('第 ' + (i + 1) + ' 行：域名和解析结果不能为空')
+      return false
+    }
+    if (/\s/.test(domain)) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：域名不能包含空白字符（一行只能有一条规则）')
+      return false
+    }
+    if (/\s/.test(result)) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：解析结果不能包含空白字符（一行只能有一条规则）')
       return false
     }
     if (domain.includes('*')) {

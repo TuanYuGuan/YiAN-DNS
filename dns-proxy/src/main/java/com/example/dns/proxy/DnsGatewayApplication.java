@@ -38,6 +38,7 @@ import com.example.dns.proxy.secure.TlsSecurityPolicy;
 import com.example.dns.proxy.yianlink.YiANLinkCrypto;
 import com.example.dns.proxy.yianlink.YiANLinkServer;
 import com.example.dns.upstream.LoadBalanceStrategy;
+import com.example.dns.upstream.UpstreamAddressParser;
 import com.example.dns.upstream.UpstreamCandidate;
 import com.example.dns.upstream.UpstreamConfig;
 import com.example.dns.upstream.UpstreamEndpoint;
@@ -704,7 +705,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             pipeline.updateCache(rebuilt);
         }
         System.out.println("[HOT] 缓存配置已热更新: " + (rebuilt == null
-                ? "已关闭" : "启用(" + config.cache().maxEntries() + " 条)"));
+                ? "已关闭" : "启用[" + cacheEngineLabel() + "](" + config.cache().maxEntries() + " 条)"));
     }
 
     /** 协议变更：热启停 UDP/TCP/DoT/DoH/DoQ 监听；失败时回滚到上一套已应用配置。 */
@@ -851,10 +852,30 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 cacheConfig.minTtlSeconds(), cacheConfig.maxTtlSeconds()).engine();
     }
 
-    /** 缓存引擎选择：默认 caffeine；设置 -Ddns.cache.engine=frequency 启用频率感知引擎。 */
+    /** 缓存引擎选择：默认「频率感知」；显式设置 -Ddns.cache.engine=caffeine 可回退标准引擎。 */
     private static boolean isFrequencyEngineSelected() {
-        String engine = System.getProperty("dns.cache.engine", "caffeine");
-        return "frequency".equalsIgnoreCase(engine.trim());
+        return isFrequencyEngineSelected(System.getProperty("dns.cache.engine"));
+    }
+
+    /**
+     * 纯函数便于单测：未配置或 frequency → 频率感知（默认）；
+     * caffeine → 标准 Caffeine 引擎（回滚开关）；其他值告警后仍按默认处理。
+     */
+    static boolean isFrequencyEngineSelected(String engine) {
+        String value = engine == null ? "" : engine.trim();
+        if (value.isEmpty() || "frequency".equalsIgnoreCase(value)) {
+            return true;
+        }
+        if ("caffeine".equalsIgnoreCase(value)) {
+            return false;
+        }
+        System.err.println("[WARN] 未知缓存引擎: " + value + "，已按默认 frequency 处理");
+        return true;
+    }
+
+    /** 启动横幅/热更新日志展示用的引擎名。 */
+    private static String cacheEngineLabel() {
+        return isFrequencyEngineSelected() ? "频率感知" : "标准";
     }
 
     private ForwarderBundle buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
@@ -1028,23 +1049,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
     static UpstreamEndpoint toEndpoint(DnsConfig.UpstreamEntry entry) {
         UpstreamProtocol protocol = UpstreamProtocol.valueOf(
                 entry.protocol().trim().toUpperCase(Locale.ROOT));
-        int defaultPort = switch (protocol) {
-            case UDP, TCP -> 53;
-            case DOT -> 853;
-            case DOH -> 443;
-        };
-        String host = entry.address();
-        int port = defaultPort;
-        int lastColon = host.lastIndexOf(':');
-        if (lastColon > 0 && host.indexOf(':') == lastColon) {
-            String suffix = host.substring(lastColon + 1);
-            if (!suffix.isEmpty() && suffix.chars().allMatch(Character::isDigit)) {
-                port = Integer.parseInt(suffix);
-                host = host.substring(0, lastColon);
-            }
-        }
+        // 地址允许 URL 形式：DoH 用 https://doh.pub/dns-query、DoT 用 tls://dot.pub；
+        // 协议以配置项为准，scheme 仅用于推导默认端口与 DoH 路径（不再把整段 URL 当主机名）
+        UpstreamAddressParser.Parsed parsed = UpstreamAddressParser.parse(entry.address(), protocol);
+        String tlsServerName = protocol == UpstreamProtocol.DOT ? parsed.host() : null;
         // 节点权重统一由「趋势预测」后台调度器计算，priority 固定 0
-        return new UpstreamEndpoint(host, port, protocol, 0, 0, null, null);
+        return new UpstreamEndpoint(parsed.host(), parsed.port(), protocol, 0, 0,
+                parsed.dohPath(), tlsServerName);
     }
 
     private FilterEngine buildFilterEngine(DnsConfig config, RuleService dynamicRules) {
@@ -1232,7 +1243,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 + "（查询方式: " + config.upstream().strategy() + "）"
                 + "，插件数量: " + plugins.size()
                 + "，缓存: " + (config.cache().enabled()
-                ? "启用(" + config.cache().maxEntries() + " 条)" : "禁用"));
+                ? "启用[" + cacheEngineLabel() + "](" + config.cache().maxEntries() + " 条)" : "禁用"));
         System.out.println("  域名分流 : " + config.domainRouting().size()
                 + " 条规则（精确/通配符 → 指定上游）");
         System.out.println("  查询日志 : " + (queryLog == null ? "禁用" : config.logging().storageType()
