@@ -1,6 +1,6 @@
 English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki)
 
-# DNS Gateway (v1.0.3 "Marhaba")
+# 易安云网联DNS网关系统(YiANDNS) (v1.0.3 "Marhaba")
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure transport, ad/tracker filtering, per-client group policies, W-TinyLFU caching, multi-upstream load balancing with circuit breaking and fail-safe degradation, query logging, metrics collection, a Web admin REST API, and ServiceLoader plugin extensions.
 

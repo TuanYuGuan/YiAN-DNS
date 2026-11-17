@@ -8,7 +8,7 @@
     <artifactId>dns-parent</artifactId>
     <version>1.0.3</version>
     <packaging>pom</packaging>
-    <name>DNS Gateway Parent</name>
+    <name>易安云网联DNS网关系统(YiANDNS) Parent</name>
     <description>类 AdGuard Home 的企业级 DNS 服务系统 - 多模块父工程</description>
 
     <modules>

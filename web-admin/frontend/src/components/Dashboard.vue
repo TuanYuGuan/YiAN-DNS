@@ -1,7 +1,7 @@
 <template>
   <div class="app">
     <header class="header">
-      <div class="logo">易安云网联<span>DNS网关控制台</span></div>
+      <div class="logo">易安云网联<span>DNS网关系统(YiANDNS)控制台</span></div>
       <div class="header-right">
         <el-menu
           mode="horizontal"
