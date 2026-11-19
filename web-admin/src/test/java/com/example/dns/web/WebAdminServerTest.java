@@ -18,6 +18,8 @@ import com.example.dns.logging.QueryLogEntry;
 import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
+import com.example.dns.metrics.performance.FailureKind;
+import com.example.dns.metrics.performance.PerformanceMetrics;
 import com.example.dns.web.http.JsonSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -50,6 +52,7 @@ class WebAdminServerTest {
     private WebAdminServer server;
     private QueryLogService queryLog;
     private InMemoryMetricsRegistry metrics;
+    private PerformanceMetrics performanceMetrics;
     private ConnectionsTracker connections;
     private HttpClient client;
     private String baseUrl;
@@ -63,10 +66,12 @@ class WebAdminServerTest {
         configManager.load();
         queryLog = QueryLogService.inMemory(1000);
         metrics = new InMemoryMetricsRegistry();
+        performanceMetrics = new PerformanceMetrics();
         connections = new ConnectionsTracker();
         server = WebAdminServer.builder(new InetSocketAddress("127.0.0.1", 0))
                 .configManager(configManager)
                 .metrics(metrics)
+                .performanceMetrics(performanceMetrics)
                 .queryLog(queryLog)
                 .plugins(List.of())
                 .ruleService(new RuleService(tempDir.resolve("user-rules.tsv")))
@@ -318,6 +323,89 @@ class WebAdminServerTest {
     }
 
     @Test
+    void performanceEndpointReturnsSlidingWindowSnapshot() throws Exception {
+        for (int i = 0; i < 100; i++) {
+            performanceMetrics.recordQuery();
+        }
+        performanceMetrics.recordFailure(FailureKind.UPSTREAM);
+        performanceMetrics.recordFailure(FailureKind.REFUSED);
+        performanceMetrics.recordLatency(5_000_000L, false, "1.1.1.1:53");
+
+        HttpResponse<String> response = get("/api/metrics/performance");
+
+        assertEquals(200, response.statusCode());
+        Map<?, ?> body = json(response);
+        assertEquals(60, ((Number) body.get("latencyWindowSeconds")).intValue());
+        assertEquals(3600, ((Number) body.get("peakQpsWindowSeconds")).intValue());
+        Map<?, ?> peakQps = (Map<?, ?>) body.get("peakQps");
+        assertEquals(100.0 / 60.0, ((Number) peakQps.get("value")).doubleValue(), 0.0001);
+        assertEquals(100.0 / 60.0, ((Number) peakQps.get("lifetime")).doubleValue(), 0.0001,
+                "peakQps.lifetime = 启动至今峰值（卡片主值），单调不减");
+        Map<?, ?> latency = (Map<?, ?>) body.get("latency");
+        Map<?, ?> overall = (Map<?, ?>) latency.get("overall");
+        assertEquals(1, ((Number) overall.get("samples")).intValue());
+        double p50 = ((Number) overall.get("p50Ms")).doubleValue();
+        assertTrue(p50 >= 5.0 && p50 <= 10.0,
+                "5ms 样本落在 5-10ms 分桶，分位数按桶上界估计应在 [5,10] 内");
+        Map<?, ?> failures = (Map<?, ?>) body.get("failures");
+        assertEquals(2, ((Number) failures.get("total")).intValue());
+        assertEquals(2, ((Number) failures.get("lifetime")).intValue(),
+                "failures.lifetime = 启动至今累计（卡片主值），与 dns.query.total 同为单调累加");
+        assertEquals(2, ((Number) failures.get("currentHour")).intValue(),
+                "当前小时累加值保留（折线小时口径不变）");
+        assertEquals(1, ((Number) failures.get("upstreamTimeoutOrServfail")).intValue());
+        assertEquals(1, ((Number) failures.get("refused")).intValue());
+        assertEquals(0, ((Number) failures.get("nxdomain")).intValue());
+        assertEquals(0.02, ((Number) failures.get("rate")).doubleValue(), 0.000001);
+        Map<?, ?> series = (Map<?, ?>) body.get("series");
+        assertEquals(5, ((Number) series.get("intervalSeconds")).intValue(),
+                "实时折线粒度 5 秒");
+        List<?> points = (List<?>) series.get("points");
+        assertEquals(60, points.size(), "实时折线共 5 分钟 = 60 个点");
+        Map<?, ?> lastPoint = (Map<?, ?>) points.get(points.size() - 1);
+        assertNotNull(lastPoint.get("qps"), "当前秒有查询，QPS 采样点必须有值");
+        assertNotNull(lastPoint.get("p50Ms"), "有延迟样本时分位数必须有值");
+    }
+
+    @Test
+    void historyEndpointReturnsTwelveHourSeries() throws Exception {
+        for (int i = 0; i < 100; i++) {
+            performanceMetrics.recordQuery();
+        }
+
+        HttpResponse<String> response = get("/api/metrics/history");
+
+        assertEquals(200, response.statusCode());
+        Map<?, ?> body = json(response);
+        assertEquals(12, ((Number) body.get("windowHours")).intValue());
+        assertEquals(30_000, ((Number) body.get("refreshIntervalMs")).intValue());
+        Map<?, ?> qps = (Map<?, ?>) body.get("qps");
+        List<?> qpsValues = (List<?>) qps.get("values");
+        assertEquals(43_200, qpsValues.size(), "QPS 曲线必须是最近 12 小时的秒级序列");
+        long qpsSum = qpsValues.stream().mapToLong(v -> ((Number) v).longValue()).sum();
+        assertEquals(100, qpsSum);
+        Map<?, ?> queries = (Map<?, ?>) body.get("queries");
+        assertEquals(3_600, ((Number) queries.get("intervalSeconds")).intValue(),
+                "查询量为小时级序列");
+        assertEquals(12, ((List<?>) queries.get("points")).size(),
+                "查询量折线 12 个小时点");
+        Map<?, ?> blocked = (Map<?, ?>) body.get("blocked");
+        assertEquals(12, ((List<?>) blocked.get("points")).size(),
+                "拦截量折线 12 个小时点");
+        Map<?, ?> cache = (Map<?, ?>) body.get("cacheHitRate");
+        assertEquals(3_600, ((Number) cache.get("intervalSeconds")).intValue(),
+                "缓存命中率与其余非实时指标一致按小时聚合");
+        assertEquals(12, ((List<?>) cache.get("points")).size(),
+                "缓存命中率按小时聚合，12 小时应为 12 个点");
+        Map<?, ?> failures = (Map<?, ?>) body.get("failures");
+        assertEquals(12, ((List<?>) failures.get("points")).size(),
+                "解析失败折线 12 个小时点（单小时指标，非累计和）");
+        Map<?, ?> peakQps = (Map<?, ?>) body.get("peakQps");
+        assertEquals(12, ((List<?>) peakQps.get("points")).size(),
+                "峰值 QPS 折线 12 个小时点");
+    }
+
+    @Test
     void connectionsEndpointReturnsEmptySnapshotWithoutTracker() throws Exception {
         HttpResponse<String> response = get("/api/connections");
         assertEquals(200, response.statusCode());
@@ -332,6 +420,11 @@ class WebAdminServerTest {
         queryLog.append(new QueryLogEntry(1_700_000_000_010L, "10.0.0.9", "clear.example.", "A",
                 "NOERROR", false, false, "", 1, "", "UDP", ""));
         metrics.incrementCounter("dns.query.total");
+        performanceMetrics.recordQuery();
+        performanceMetrics.recordFailure(FailureKind.UPSTREAM);
+        performanceMetrics.recordLatency(5_000_000L, false, "1.1.1.1:53");
+        performanceMetrics.recordBlocked();
+        performanceMetrics.recordCacheAccess(false, true);
 
         assertEquals(200, send("POST", "/api/maintenance/clear-query-log", "").statusCode());
         assertTrue(queryLog.recentEntries(10).isEmpty());
@@ -339,6 +432,21 @@ class WebAdminServerTest {
         assertEquals(200, send("POST", "/api/maintenance/clear-stats", "").statusCode());
         assertEquals(0, queryLog.statistics(10).allTimeTotal());
         assertEquals(0, metrics.getCounterValue("dns.query.total"));
+
+        var perf = performanceMetrics.snapshot();
+        assertEquals(0, perf.totalQueriesInWindow(), "清除统计数据必须清零首页 60 秒查询窗口");
+        assertEquals(0.0, perf.peakQps(), 0.0001, "清除统计数据必须清零窗口峰值 QPS");
+        assertEquals(0.0, perf.lifetimePeakQps(), 0.0001, "清除统计数据必须清零启动至今峰值");
+        assertEquals(0, perf.failures().total(), "清除统计数据必须清零失败窗口");
+        assertEquals(0, perf.lifetimeFailures(), "清除统计数据必须清零失败累计");
+        assertEquals(0, perf.latency().overall().samples(), "清除统计数据必须清零延迟直方图");
+
+        var history = performanceMetrics.snapshotHistory();
+        assertEquals(0, history.queries().get(11).count(), "清除统计数据必须清零小时查询折线");
+        assertEquals(0, history.blocked().get(11).count(), "清除统计数据必须清零小时拦截折线");
+        assertEquals(0, history.failures().get(11).count(), "清除统计数据必须清零小时失败折线");
+        assertEquals(0, history.cacheHitRate().points().get(11).hits(), "清除统计数据必须清零缓存命中");
+        assertEquals(0, history.cacheHitRate().points().get(11).misses(), "清除统计数据必须清零缓存未命中");
     }
 
     @Test
@@ -475,12 +583,22 @@ class WebAdminServerTest {
         HttpResponse<String> restart = send("POST", "/api/system/restart", null);
         assertEquals(202, restart.statusCode());
         assertTrue(restart.body().contains("重启"));
+        // 202 先返回、handler 紧随其后执行，客户端立即断言存在竞态，轮询等待
+        awaitCount(restartCalls);
         assertEquals(1, restartCalls.get());
 
         HttpResponse<String> shutdown = send("POST", "/api/system/shutdown", null);
         assertEquals(202, shutdown.statusCode());
         assertTrue(shutdown.body().contains("关闭"));
+        awaitCount(shutdownCalls);
         assertEquals(1, shutdownCalls.get());
+    }
+
+    /** SystemController 先响应 202 再执行 handler，轮询等待计数到达，避免时序竞态。 */
+    private static void awaitCount(AtomicInteger counter) throws InterruptedException {
+        for (int i = 0; i < 100 && counter.get() == 0; i++) {
+            Thread.sleep(10);
+        }
     }
 
     @Test

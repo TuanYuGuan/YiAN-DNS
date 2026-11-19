@@ -14,7 +14,9 @@ package com.example.dns.web.dto;
 
 /**
  * 系统运行状态：供设置页“系统状态”板块 3 秒局部轮询使用。
- * <p>负载、内存等“不可用”场景统一返回 -1，由前端展示为 N/A。</p>
+ * <p>负载、内存等“不可用”场景统一返回 -1，由前端展示为 N/A；
+ * version / codename 为网关当前版本号与发行版代号（fat jar 内取 manifest，
+ * classes 下无 manifest 时为空串，前端展示“未知”）。</p>
  */
 public record SystemInfoDto(
         long uptimeMillis,
@@ -36,6 +38,8 @@ public record SystemInfoDto(
         String osName,
         String osVersion,
         String osArch,
-        String javaVersion
+        String javaVersion,
+        String version,
+        String codename
 ) {
 }

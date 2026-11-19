@@ -1,16 +1,16 @@
 English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki)
 
-# 易安云网联DNS网关系统(YiANDNS) (v1.0.3 "Marhaba")
+# 易安云网联DNS网关系统(YiANDNS) (v1.0.4-Beta1 Marhaba)
 
-A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure transport, ad/tracker filtering, per-client group policies, W-TinyLFU caching, multi-upstream load balancing with circuit breaking and fail-safe degradation, query logging, metrics collection, a Web admin REST API, and ServiceLoader plugin extensions.
+A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus YiAN-Link encrypted transport, ad/tracker filtering, per-client group policies with Split DNS, frequency-aware dynamic-TTL caching, multi-upstream load balancing / trend prediction / parallel requests with circuit breaking and fail-safe degradation, query logging and home-page performance monitoring, a Web admin REST API, and ServiceLoader plugin extensions.
 
-- **Version**: v1.0.3 "Marhaba"
+- **Version**: v1.0.4-Beta1 Marhaba
 - **Runtime**: JDK 21+ (built with `--release 21`)
 - **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
 
 ## Release Codename
 
-- Releases from **v1.0.0** through **v1.2.20** share the release codename **"Marhaba"**; the current version is `v1.0.3 "Marhaba"`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.3` (spaces and quotes are not permitted in semantic versions).
+- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.0.4-Beta1 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.4-Beta1` (spaces and quotes are not permitted in semantic versions).
 
 ---
 
@@ -21,7 +21,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure 
 
 ### 1. Get the Release
 
-- If a Release is published: grab the prebuilt `dns-proxy-1.0.3.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If a Release is published: grab the prebuilt `dns-proxy-1.0.4-Beta1.jar` from the **Releases** page on the project host (Gitee) — no local build required.
 - If no Release is out yet, or you need a custom build: follow "Building from Source" below.
 
 > `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.
@@ -30,7 +30,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ secure 
 
 ```powershell
 # Start with the sample config (DNS on 0.0.0.0:53, Web admin on 127.0.0.1:8080)
-java -jar "dns-proxy\target\dns-proxy-1.0.3.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta1.jar" "config\config.example.yaml"
 
 # With no arguments, the launcher auto-detects config.yaml / config.yml / config.json
 # in the working directory; if none exist, it falls back to built-in defaults.
@@ -46,7 +46,7 @@ nslookup baidu.com 127.0.0.1
 | Entry point | Address | Notes |
 |------|------|------|
 | DNS data plane | `0.0.0.0:53` (UDP + TCP) | Sample-config default; change to any free port |
-| Secure transport | DoT `853` / DoH `443` / DoQ `853` | Opt-in (see config `server.dot/doh/doq`); drop certs into `TLS/` under the working directory. DoT is pinned to plain TLS 1.2 with ALPN fully disabled; DoH defaults to TLS 1.2/1.3 with modern ECDHE/AEAD suites. JDK security properties are untouched by default — only the explicit `server.tls.legacyRsaCompat` switch temporarily re-enables TLS_RSA_* (SSLv3/TLSv1/TLSv1.1 stay blocked forever). With `server.hostname` set, startup validates that the certificate covers that domain and prints client connection hints in the banner |
+| Secure transport | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | Opt-in (see config `server.dot/doh/doq`, `yianlink`); drop certs into `TLS/` under the working directory. DoT is pinned to plain TLS 1.2 with ALPN fully disabled; DoH defaults to TLS 1.2/1.3 with modern ECDHE/AEAD suites. JDK security properties are untouched by default — only the explicit `server.tls.legacyRsaCompat` switch temporarily re-enables TLS_RSA_* (SSLv3/TLSv1/TLSv1.1 stay blocked forever). With `server.hostname` set, startup validates that the certificate covers that domain and prints client connection hints in the banner. YiAN-Link is a private encrypted transport (AES-256-GCM + PSK) counted under the `YIANLINK` protocol key |
 | Web admin | http://127.0.0.1:8080 | Default `admin` / `admin`, login page at `/index.html` |
 | Query logs | `data/querylog/` | JSONL, daily rotation |
 
@@ -59,7 +59,7 @@ Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → D
 ## CLI & Exit Codes
 
 ```
-java -jar dns-proxy-1.0.3.jar [path/to/config]
+java -jar dns-proxy-1.0.4-Beta1.jar [path/to/config]
 ```
 
 | Exit code | Constant | Meaning |
@@ -106,6 +106,10 @@ server:              # DNS listeners
   doq:               # DNS over QUIC (RFC 9250, ALPN doq), disabled by default; can coexist with DoT on one port
     enabled: false
     port: 853
+yianlink:            # YiAN-Link private encrypted transport (moves DNS payloads only; no parsing/cache/filtering)
+  enabled: false
+  port: 6833          # must not collide with plain TCP / DoT / DoH ports
+  psk: ""             # 256-bit Base64 pre-shared key (32 bytes after decoding); required when enabled
 upstreams:           # Upstream DNS (at least one; node weights are computed automatically by Trend Prediction)
   - address: https://doh.pub/dns-query   # host / host:port / full URL (DoH may carry a path)
     protocol: DOH            # UDP / TCP / DOT / DOH (default ports 53/53/853/443)
@@ -113,6 +117,15 @@ upstreams:           # Upstream DNS (at least one; node weights are computed aut
     protocol: DOT            # the address scheme must match protocol, otherwise the entry is skipped with a warning
 upstream:            # Upstream query strategy (Settings → DNS Service → Upstream strategy; hot-reloadable)
   strategy: ROUND_ROBIN      # ROUND_ROBIN load balancing / TREND_PREDICTION trend prediction / PARALLEL parallel requests
+  resetStateOnUpdate: false  # reset circuit-breaker and RTT state when saving config (false = keep as much as possible)
+domainRouting:       # Split DNS: matched domains bypass smart scheduling and go straight to the given upstream (hot-reloadable)
+  - domainPattern: www.a.com        # exact domain
+    upstreamAddress: 223.5.5.5:53   # [udp|tcp|dot|doh://]host[:port], default udp:53
+    timeoutMs: 2000                 # dedicated upstream timeout (0 = default 2000ms); SERVFAIL on timeout
+  - domainPattern: "*.b.com"        # wildcard: matches any sub-domain of b.com (not b.com itself)
+    upstreamAddress: udp://119.29.29.29:5353
+    timeoutMs: 0
+  # Loop protection: upstreamAddress must not point back to this gateway's own DNS listener (rejected on save)
 filter:              # AdGuard-style rules (missing files are skipped with a warning)
   blocklists: [data/filters/ad-hosts.txt]   # Global blocklist (||domain^, hosts IP lines, etc.)
   allowlists: [data/filters/allow.txt]      # Global allowlist (@@ exceptions beat blocklists)
@@ -125,9 +138,16 @@ cache:
   maxEntries: 100000                # cache capacity (default engine: frequency-aware; caffeine fallback)
   defaultTtlSeconds: 300
   negativeTtlSeconds: 60            # NXDOMAIN negative cache
+  minTtlSeconds: 0                  # minimum cache TTL (0 = unlimited; frequency-aware needs min=0 or >=30 to float)
+  maxTtlSeconds: 0                  # maximum cache TTL (0 = unlimited; frequency-aware needs max=0 or <=86400)
+storage:                            # data root (query logs etc.; relative paths resolve against the jar directory)
+  dataDir: data
 logging:
   queryLogEnabled: true
-  queryLogPath: data/querylog
+  queryLogPath: querylog            # sub-directory under storage.dataDir (absolute paths used as-is)
+  retentionHours: 168               # query-log retention: 24=1d / 168=7d / 720=30d (or any hour count)
+  statsRetentionHours: 24           # statistics window (hours)
+  maxEntries: 100000                # in-memory ring buffer capacity
   storageType: JSONL                # JSONL / MEMORY
 web:                                # Web admin plane (isolated from the DNS data plane; never on the query path)
   enabled: true
@@ -154,7 +174,8 @@ Everything except login and static pages requires the header `Authorization: Bea
 | POST | /api/auth/logout | Invalidate the current session |
 | GET | /api/auth/me | Current session info |
 | GET | /api/status | DNS/Web ports and runtime status |
-| GET | /api/queries?limit=N | Most recent query logs |
+| GET | /api/queries?q=&status=&reason=&limit=N | Most recent query logs (fuzzy search by domain/client + status/reason filters) |
+| GET | /api/queries/detail?id=<epochMillis> | Single query detail |
 | GET | /api/stats?topN=N | Query statistics and top domains |
 | GET | /api/rules?group= | Read a list's local rule text, counts, and upstream source status (group=blocklist/allowlist/rewrite/custom) |
 | POST | /api/rules | Append rule text (body: content + group=blocklist/allowlist/rewrite/custom); persists to `data/filters/user-rules.tsv` and hot-rebuilds the filter engine asynchronously |
@@ -169,8 +190,23 @@ Everything except login and static pages requires the header `Authorization: Bea
 | PUT | /api/config | Incremental patch update (deep merge, atomic whole-tree validation); on success written back to the startup config file (YAML/JSON), survives restarts |
 | POST | /api/system/restart | Async restart of DNS/Web services (Settings → General → System): re-reads config and rebinds ports |
 | POST | /api/system/shutdown | Async shutdown and process exit (Settings → General → System) |
-| GET | /api/metrics | Metric counters and average latency |
+| GET | /api/system/info | System status: uptime, thread count, load, memory/GC, OS and Java versions |
+| POST | /api/upstream/reset | Reset circuit-breaker counters and Trend-Prediction RTT integrals for all upstreams (config unchanged) |
+| POST | /api/maintenance/clear-query-log | Clear the in-memory query-log buffer and delete persisted JSONL (statistics untouched) |
+| POST | /api/maintenance/clear-stats | Clear statistics: metric counters, 24h log stats & rankings, and all home-page performance metrics (lifetime totals and 12h history included) |
+| GET | /api/connections | Active connections per protocol (TCP / DoT / DoH / YiANLink / total) |
+| GET | /api/metrics | Metric counters, average latency, live QPS, cache hit rate, protocol share, upstream stats |
+| GET | /api/metrics/performance | Home-page performance (refresh every ~5s): Peak QPS card = highest 60-second window average since startup (`peakQps.lifetime`, monotonically non-decreasing; `peakQps.value` is the last-1h window peak for diagnostics only), 60-second P50/P95/P99/P999, parse failures in three scopes (60s `total/rate`, current-hour `currentHour`, since-startup `lifetime` = card value) and a 5s × 60-point realtime series |
+| GET | /api/metrics/history | Home-page last-12h series (refresh every ~30s): per-second QPS (43200 points) + hourly queries/blocked/failures/peak QPS/cache hit rate (12 points each, single-hour metrics) |
 | GET | /index.html | Admin UI (anonymous) |
+
+### Home Monitoring Semantics
+
+- **Two chart granularities**: realtime = 5s × 60 points (live QPS and latency percentiles over the last 5 minutes; empty buckets render as `null`); hourly = 3600s × 12 points (queries/blocked/failures/peak QPS/cache hit rate — each point is a **single-hour metric**, not a cumulative sum).
+- **Cumulative cards**: the DNS query count, parse-failure count and peak-QPS card values are all **since-startup totals/maxima** (monotonically non-decreasing, never pulled down by a sliding window); their charts still show the historical distribution.
+- **Blocked semantics**: only **blocklist + custom blocks** (filter action `BLOCK_NXDOMAIN`) count as blocked; allowlist passes, rewrites (`REWRITE_A/AAAA`, `CUSTOM_CNAME`) and Split-DNS upstream routing are excluded.
+- **Failure semantics**: NXDOMAIN is a normal business response and never counts as a failure; only SERVFAIL / REFUSED / network-layer errors count, and active blocking never does.
+- **Clear statistics**: one click wipes metric counters, 24h log stats & rankings, and every home-page performance metric (QPS buffers, peak/failure lifetime, latency histograms, hourly history buckets, realtime series); counting restarts from zero. Field-level details: `docs/performance-metrics.md`.
 
 ---
 
@@ -214,7 +250,7 @@ The `package` phase uses maven-shade-plugin in the `dns-proxy` module to produce
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.3
+Implementation-Version: 1.0.4-Beta1
 ```
 
 ---
@@ -230,12 +266,12 @@ Implementation-Version: 1.0.3
 | plugin-api | Plugin extension points (DnsPlugin, request/response filters, upstream/cache/config/metrics Providers) |
 | config | Layered YAML config loading with field-level validation (ConfigError list) |
 | logging | Query logging (JSONL daily rotation / in-memory ring buffer, async flush) |
-| metrics | In-memory metrics registry (counters/latency/gauges) |
+| metrics | In-memory metrics registry (counters/latency/gauges) + home-page performance facade (QPS ring buffer, peak & lifetime, latency percentile histograms, failure classification, 12h hourly buckets) |
 | filter-engine | AdGuard-style rule parsing, blocklist/allowlist/rewrite matching, per-client-group filtering engine |
 | upstream-resolver | UDP/TCP/DoT/DoH upstream transports, load balancing / Trend Prediction (RTT cost-energy + SWRR) / parallel requests, circuit-breaker health checks |
 | cache | Frequency-aware dynamic TTL cache (access-frequency TTL scaling, negative caching, stats; `-Ddns.cache.engine=caffeine` falls back to Caffeine W-TinyLFU) |
-| dns-proxy | UDP/TCP/DoT/DoH/DoQ proxy servers, query pipeline (filter → cache → upstream), main entry point |
-| web-admin | Web admin REST API (JDK HttpServer + virtual threads, PBKDF2 passwords, Bearer sessions) |
+| dns-proxy | UDP/TCP/DoT/DoH/DoQ/YiAN-Link proxy servers, query pipeline (filter → cache → Split DNS → upstream), main entry point |
+| web-admin | Web admin REST API (JDK HttpServer + virtual threads, PBKDF2 passwords, Bearer sessions), including home monitoring, query logs, rule management, DNS protocol and system settings |
 
 Boot entry `com.example.dns.proxy.DnsGatewayApplication` wires 12 steps in order: config load → metrics → query log → plugin loading → dynamic rule service → filter engine → cache → upstream forwarder → query pipeline → UDP/TCP listeners → secure transport (DoT/DoH/DoQ) → Web admin.
 

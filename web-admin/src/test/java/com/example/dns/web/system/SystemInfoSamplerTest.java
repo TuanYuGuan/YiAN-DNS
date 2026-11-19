@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SystemInfoSamplerTest {
@@ -68,6 +69,30 @@ class SystemInfoSamplerTest {
         } else {
             assertFalse(first.load5() < 0, "负载可用时 Load5 不应为 N/A");
             assertFalse(first.load15() < 0, "负载可用时 Load15 不应为 N/A");
+        }
+    }
+
+    @Test
+    void releaseCodenameFollowsCoverageRange() {
+        assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.0.0"));
+        assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.0.4-Beta1"));
+        assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.2.20"));
+        assertEquals("", SystemInfoSampler.releaseCodename("1.2.21"), "超出 1.0.0→1.2.20 区间无代号");
+        assertEquals("", SystemInfoSampler.releaseCodename("2.0.0"));
+        assertEquals("", SystemInfoSampler.releaseCodename(""));
+        assertEquals("", SystemInfoSampler.releaseCodename("development"), "非语义版本无代号");
+    }
+
+    @Test
+    void snapshotReportsVersionAndCodename() {
+        SystemInfoDto info = new SystemInfoSampler().snapshot();
+        assertNotNull(info.version(), "version 字段必须存在");
+        assertNotNull(info.codename(), "codename 字段必须存在");
+        if (info.version().isBlank()) {
+            assertTrue(info.codename().isBlank(), "classes 运行（无 manifest）时两者应同时为空串");
+        } else {
+            assertFalse(info.codename().isBlank(),
+                    "1.0.x 处于代号覆盖区间，codename 必须与版本号同时给出: " + info.version());
         }
     }
 }

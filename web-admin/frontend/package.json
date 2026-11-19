@@ -1,7 +1,7 @@
 {
   "name": "dns-gateway-console",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4-Beta1",
   "type": "module",
   "scripts": {
     "dev": "vite",

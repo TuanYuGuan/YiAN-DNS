@@ -79,6 +79,7 @@ public final class SystemInfoSampler {
 
         updateLoad(osBean, nowNanos);
 
+        String releaseVersion = releaseVersion();
         return new SystemInfoDto(
                 Math.max(runtime.getUptime(), 0L),
                 threadCount,
@@ -99,7 +100,42 @@ public final class SystemInfoSampler {
                 systemProperty("os.name", ""),
                 systemProperty("os.version", ""),
                 systemProperty("os.arch", ""),
-                javaVersionInfo());
+                javaVersionInfo(),
+                releaseVersion,
+                releaseCodename(releaseVersion));
+    }
+
+    /** 当前网关版本号：取 manifest 的 Implementation-Version（与启动横幅同源）；classes 下为空串。 */
+    private static String releaseVersion() {
+        String version = SystemInfoSampler.class.getPackage().getImplementationVersion();
+        return version == null || version.isBlank() ? "" : version.trim();
+    }
+
+    static final String RELEASE_CODENAME = "Marhaba";
+
+    /**
+     * 版本号落在发行版代号覆盖区间（1.0.0 → 1.2.20）时返回代号，否则返回空串。
+     * <p>区间与代号必须与 dns-proxy 的 DnsGatewayApplication.releaseCodename 保持同源。</p>
+     */
+    static String releaseCodename(String version) {
+        if (version == null || version.isBlank()) {
+            return "";
+        }
+        int dash = version.indexOf('-');
+        String core = dash >= 0 ? version.substring(0, dash) : version;
+        String[] parts = core.split("\\.");
+        if (parts.length != 3) {
+            return "";
+        }
+        try {
+            int major = Integer.parseInt(parts[0].trim());
+            int minor = Integer.parseInt(parts[1].trim());
+            int patch = Integer.parseInt(parts[2].trim());
+            boolean inRange = major == 1 && (minor < 2 || (minor == 2 && patch <= 20));
+            return inRange ? RELEASE_CODENAME : "";
+        } catch (NumberFormatException e) {
+            return "";
+        }
     }
 
     /**

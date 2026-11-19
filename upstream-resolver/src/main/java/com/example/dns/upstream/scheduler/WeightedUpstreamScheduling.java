@@ -61,14 +61,14 @@ public final class WeightedUpstreamScheduling implements AutoCloseable {
         this.selector = selector;
     }
 
-    /** 使用默认积分加成倍率（1.2）装配。 */
+    /** 使用默认连续积分加成参数（bMin=1.0、bMax=1.2、threshold=0.9、k=15.0）装配。 */
     public static WeightedUpstreamScheduling create(List<UpstreamCandidate> candidates) {
         return create(candidates, DynamicWeightScheduler.DEFAULT_INTEGRAL_BONUS_FACTOR, null);
     }
 
     /**
      * @param candidates           上游候选，不能为空
-     * @param integralBonusFactor  连续健康加成倍率，必须 &gt;= 1.0
+     * @param integralBonusFactor  连续积分加成上限 bMax（下限固定 1.0），必须 &gt;= 1.0
      */
     public static WeightedUpstreamScheduling create(List<UpstreamCandidate> candidates,
                                                     double integralBonusFactor) {

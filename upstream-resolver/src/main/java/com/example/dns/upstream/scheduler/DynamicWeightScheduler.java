@@ -47,10 +47,19 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
  * （先减去最大 logit 再取指数），数学结果与原式完全相同，但可避免
  * {@code exp(-0.5J)} 在 J 很大时全部下溢为 0 导致 0/0。</p>
  *
- * <h2>积分控制</h2>
- * <p>{@link NodeMetrics#consecutivelyHealthy()} 为真（连续 N 个采样周期未熔断）时，
- * 在 logit 上叠加 {@code ln(integralBonusFactor)}，等价于对未归一化权重乘以
- * {@code integralBonusFactor}，再做 Softmax。只影响加成系数，不改变基底公式结构。</p>
+ * <h2>积分控制（连续 sigmoid）</h2>
+ * <p>积分窗口健康占比 {@code h_i = healthyCount / N ∈ [0, 1]}，连续加成</p>
+ * <pre>{@code
+ * b_i = bMin + (bMax - bMin) * sigmoid(k * (h_i - threshold))
+ * }</pre>
+ * <p>在 logit 上叠加 {@code ln(b_i)}，等价于对未归一化权重乘以 {@code b_i}，
+ * 再做 Softmax；归一化公式与结构完全不变。默认参数
+ * {@code bMin=1.0 / bMax=1.2 / threshold=0.9 / k=15.0} 使 {@code b_i} 严格落在
+ * [1.0, 1.2]，消除了旧布尔阶跃在边界处的权重跳变（详见 {@link IntegralHealthBonus}）。</p>
+ *
+ * <p>旧布尔阶跃 {@code b = consecutivelyHealthy() ? 1.2 : 1.0} 保留为
+ * {@link IntegralHealthBonus.BonusSample#legacyBonus()} 对比字段与 DEBUG 日志，
+ * 不参与 Softmax，便于压测时对比两者的权重差异。</p>
  *
  * <h2>并发分层（不合并层次）</h2>
  * <ol>
@@ -69,48 +78,84 @@ public final class DynamicWeightScheduler implements AutoCloseable {
     /** 默认采样周期：1 秒（用户硬性要求）。 */
     public static final long DEFAULT_PERIOD_MILLIS = 1000L;
 
-    /** 默认积分加成倍率：连续健康时权重 ×1.2。 */
-    public static final double DEFAULT_INTEGRAL_BONUS_FACTOR = 1.2;
+    /** 默认积分加成上限：连续健康满窗时 b_i 趋近 1.2（与旧布尔阶跃上限一致）。 */
+    public static final double DEFAULT_INTEGRAL_BONUS_FACTOR = IntegralHealthBonus.DEFAULT_BONUS_MAX;
 
     private static final System.Logger LOG = System.getLogger(DynamicWeightScheduler.class.getName());
 
     private final List<NodeMetrics> nodes;
     private final BackoffController backoffController;
-    private final double integralBonusFactor;
+    private final double bonusMin;
+    private final double bonusMax;
+    private final double healthThreshold;
+    private final double sigmoidGain;
     private final AtomicIntegerArray publishedWeights;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean computing = new AtomicBoolean();
     private final ScheduledExecutorService sampler;
 
     /**
-     * 使用默认积分加成倍率（1.2）创建调度器，尚未启动。
+     * 使用默认积分参数创建调度器，尚未启动：
+     * bMin=1.0、bMax=1.2、threshold=0.9、k=15.0。
      *
      * @param nodes            节点指标列表，顺序即发布权重数组的下标
      * @param backoffController 熔断状态视图，不能为空
      */
     public DynamicWeightScheduler(List<NodeMetrics> nodes, BackoffController backoffController) {
-        this(nodes, backoffController, DEFAULT_INTEGRAL_BONUS_FACTOR);
+        this(nodes, backoffController,
+                IntegralHealthBonus.DEFAULT_BONUS_MIN,
+                IntegralHealthBonus.DEFAULT_BONUS_MAX,
+                IntegralHealthBonus.DEFAULT_HEALTH_THRESHOLD,
+                IntegralHealthBonus.DEFAULT_SIGMOID_GAIN);
     }
 
     /**
+     * 兼容旧装配：{@code integralBonusFactor} 作为连续加成的上限 bMax，
+     * 下限固定 1.0，threshold / k 取默认值（0.9 / 15.0）。
+     * 旧语义“连续健康时 ×factor，否则 ×1.0”被平滑为 [1.0, factor] 的连续区间。
+     *
      * @param nodes               节点指标列表，不能为空、不能含重复 nodeId
      * @param backoffController   熔断状态视图，不能为空
-     * @param integralBonusFactor 连续健康加成倍率，必须 &gt;= 1.0
+     * @param integralBonusFactor 连续加成上限 bMax，必须 &gt;= 1.0
      */
     public DynamicWeightScheduler(List<NodeMetrics> nodes,
                                   BackoffController backoffController,
                                   double integralBonusFactor) {
+        this(nodes, backoffController,
+                IntegralHealthBonus.DEFAULT_BONUS_MIN,
+                integralBonusFactor,
+                IntegralHealthBonus.DEFAULT_HEALTH_THRESHOLD,
+                IntegralHealthBonus.DEFAULT_SIGMOID_GAIN);
+    }
+
+    /**
+     * 全参构造器：显式指定连续 sigmoid 积分加成的四个参数。
+     *
+     * @param nodes            节点指标列表，不能为空
+     * @param backoffController 熔断状态视图，不能为空
+     * @param bonusMin         最低加成 bMin，必须 &gt;= 1.0
+     * @param bonusMax         最高加成 bMax，必须 &gt;= bMin
+     * @param healthThreshold 健康占比阈值，必须 ∈ [0, 1]
+     * @param sigmoidGain      陡峭度 k，必须 &gt; 0
+     */
+    public DynamicWeightScheduler(List<NodeMetrics> nodes,
+                                  BackoffController backoffController,
+                                  double bonusMin,
+                                  double bonusMax,
+                                  double healthThreshold,
+                                  double sigmoidGain) {
         Objects.requireNonNull(nodes, "nodes");
         Objects.requireNonNull(backoffController, "backoffController");
         if (nodes.isEmpty()) {
             throw new IllegalArgumentException("nodes 不能为空");
         }
-        if (!(integralBonusFactor >= 1.0) || !Double.isFinite(integralBonusFactor)) {
-            throw new IllegalArgumentException("integralBonusFactor 必须 >= 1.0: " + integralBonusFactor);
-        }
+        IntegralHealthBonus.validateParameters(bonusMin, bonusMax, healthThreshold, sigmoidGain);
         this.nodes = List.copyOf(nodes);
         this.backoffController = backoffController;
-        this.integralBonusFactor = integralBonusFactor;
+        this.bonusMin = bonusMin;
+        this.bonusMax = bonusMax;
+        this.healthThreshold = healthThreshold;
+        this.sigmoidGain = sigmoidGain;
         this.publishedWeights = new AtomicIntegerArray(this.nodes.size());
         this.sampler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "dns-weight-scheduler");
@@ -167,7 +212,11 @@ public final class DynamicWeightScheduler implements AutoCloseable {
                     snapshot.firstDerivative(),
                     snapshot.secondDerivative(),
                     snapshot.sigma());
-            double bonus = metrics.consecutivelyHealthy() ? integralBonusFactor : 1.0;
+            // 连续 sigmoid 积分加成：b_i ∈ [bMin, bMax]，旧布尔阶跃仅作对比日志
+            double healthRatio = metrics.healthRatio();
+            double bonus = IntegralHealthBonus.bonus(
+                    healthRatio, bonusMin, bonusMax, healthThreshold, sigmoidGain);
+            logBonusComparison(metrics, healthRatio, bonus);
             double logit = -0.5 * energy + Math.log(bonus);
             logits[i] = logit;
             eligible[i] = true;
@@ -186,6 +235,29 @@ public final class DynamicWeightScheduler implements AutoCloseable {
         for (int i = 0; i < normalizedWeights.length; i++) {
             publishedWeights.set(i, quantize(normalizedWeights[i]));
         }
+    }
+
+    /**
+     * 输出“连续 sigmoid 加成 vs 旧布尔阶跃加成”的对比日志（DEBUG）。
+     *
+     * <p>仅当 DEBUG 开启时才取旧布尔判定并格式化，正常运行时零成本；
+     * 供压测时验证边界处是否还存在权重跳变。</p>
+     *
+     * @param metrics     节点指标
+     * @param healthRatio 当前积分窗口健康占比
+     * @param bonus       连续 sigmoid 加成（参与 Softmax）
+     */
+    private void logBonusComparison(NodeMetrics metrics, double healthRatio, double bonus) {
+        if (!LOG.isLoggable(System.Logger.Level.DEBUG)) {
+            return;
+        }
+        IntegralHealthBonus.BonusSample sample = IntegralHealthBonus.sample(
+                healthRatio, metrics.consecutivelyHealthy(),
+                bonusMin, bonusMax, healthThreshold, sigmoidGain);
+        LOG.log(System.Logger.Level.DEBUG,
+                "node={0} h={1} b_continuous={2} b_legacy={3} legacyHealthy={4}",
+                metrics.nodeId(), sample.healthRatio(), sample.continuousBonus(),
+                sample.legacyBonus(), sample.legacyHealthy());
     }
 
     private void safeTick() {
@@ -308,9 +380,29 @@ public final class DynamicWeightScheduler implements AutoCloseable {
         return nodes.size();
     }
 
-    /** 连续健康加成倍率。 */
+    /** 连续加成上限 bMax（兼容旧访问器名；旧布尔阶跃下即 integralBonusFactor）。 */
     public double integralBonusFactor() {
-        return integralBonusFactor;
+        return bonusMax;
+    }
+
+    /** 连续积分加成下限 bMin（默认 1.0）。 */
+    public double bonusMin() {
+        return bonusMin;
+    }
+
+    /** 连续积分加成上限 bMax（默认 1.2）。 */
+    public double bonusMax() {
+        return bonusMax;
+    }
+
+    /** 健康占比阈值（默认 0.9）。 */
+    public double healthThreshold() {
+        return healthThreshold;
+    }
+
+    /** sigmoid 陡峭度 k（默认 15.0）。 */
+    public double sigmoidGain() {
+        return sigmoidGain;
     }
 
     /** 调度器是否已启动。 */

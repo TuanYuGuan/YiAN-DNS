@@ -6,9 +6,16 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>1.0.3</version>
+        <version>1.0.4-Beta1</version>
     </parent>
     <artifactId>metrics</artifactId>
     <name>DNS Metrics</name>
     <description>运行指标：QPS、拦截计数、上游延迟（阶段 8 接入 Micrometer/Prometheus）</description>
+    <dependencies>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
 </project>

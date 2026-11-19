@@ -1,17 +1,17 @@
 简体中文 | [English](README_en.md) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki)
 
 
-# 易安云网联DNS网关系统(YiANDNS)（v1.0.3 "Marhaba"）
+# 易安云网联DNS网关系统(YiANDNS)（v1.0.4-Beta1 Marhaba）
 
-企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 安全传输服务端、广告/追踪域名过滤、客户端分组策略、W-TinyLFU 缓存、多上游负载均衡与熔断降级、查询日志与指标采集、Web 管理 REST API、ServiceLoader 插件扩展。
+企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 与 YiAN-Link 加密传输、广告/追踪域名过滤、客户端分组策略与域名分流（Split DNS）、频率感知动态 TTL 缓存、多上游负载均衡/趋势预测/并行请求与熔断降级、查询日志与首页性能监控、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：v1.0.3 "Marhaba"
+- **版本**：v1.0.4-Beta1 Marhaba
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
 ## 发行版代号
 
-- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **"Marhaba"**；当前版本 `v1.0.3 "Marhaba"`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.3`（语义版本规范不允许空格与引号）。
+- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **Marhaba**；当前版本 `v1.0.4-Beta1 Marhaba`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.4-Beta1`（语义版本规范不允许空格与引号）。
 
 ---
 
@@ -22,7 +22,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.3.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.4-Beta1.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -31,7 +31,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.0.3.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta1.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -47,7 +47,7 @@ nslookup baidu.com 127.0.0.1
 | 入口 | 地址 | 说明 |
 |------|------|------|
 | DNS 数据面 | `0.0.0.0:53`（UDP + TCP） | 示例配置默认端口，可改为任意未占用端口 |
-| 安全传输 | DoT `853` / DoH `443` / DoQ `853` | 按需启用（见配置 `server.dot/doh/doq`），证书放运行目录 `TLS/`；DoT 固定纯 TLS 1.2 且不协商 ALPN，DoH 默认仅 TLS 1.2/1.3 + 现代 ECDHE/AEAD 套件；默认不修改 JDK 安全属性，仅当显式开启 `server.tls.legacyRsaCompat` 时才临时放宽 TLS_RSA_*（SSLv3/TLSv1/TLSv1.1 始终封杀）；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示 |
+| 安全传输 | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | 按需启用（见配置 `server.dot/doh/doq`、`yianlink`），证书放运行目录 `TLS/`；DoT 固定纯 TLS 1.2 且不协商 ALPN，DoH 默认仅 TLS 1.2/1.3 + 现代 ECDHE/AEAD 套件；默认不修改 JDK 安全属性，仅当显式开启 `server.tls.legacyRsaCompat` 时才临时放宽 TLS_RSA_*（SSLv3/TLSv1/TLSv1.1 始终封杀）；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示；YiAN-Link 为私有加密传输（AES-256-GCM + PSK），按协议前缀 `YIANLINK` 计入监控面板 |
 | Web 管理 | http://127.0.0.1:8080 | 默认账号 `admin` / `admin`，登录页 `/index.html` |
 | 查询日志 | `data/querylog/` | JSONL 按天轮转文件 |
 
@@ -60,7 +60,7 @@ nslookup baidu.com 127.0.0.1
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.0.3.jar [配置文件路径]
+java -jar dns-proxy-1.0.4-Beta1.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -104,6 +104,10 @@ server:              # DNS 监听
   doq:               # DNS over QUIC（RFC 9250，ALPN doq），默认禁用，可与 DoT 同端口共存
     enabled: false
     port: 853
+yianlink:            # YiAN-Link 私有加密传输（仅搬运 DNS 报文，不做解析/缓存/过滤）
+  enabled: false
+  port: 6833          # 不得与明文 TCP / DoT / DoH 端口冲突
+  psk: ""             # 256 位 Base64 预共享密钥（解码后 32 字节），enabled=true 时必填
 upstreams:           # 上游 DNS（至少一条；节点权重无需配置，由趋势预测自动计算）
   - address: https://doh.pub/dns-query   # 支持 host / host:port / 完整 URL（DoH 可带路径）
     protocol: DOH            # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
@@ -111,6 +115,15 @@ upstreams:           # 上游 DNS（至少一条；节点权重无需配置，�
     protocol: DOT            # 地址前缀须与 protocol 一致，否则告警跳过该条目
 upstream:            # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
   strategy: ROUND_ROBIN      # ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求
+  resetStateOnUpdate: false  # 保存配置时是否重置熔断与 RTT 状态（false = 尽量保留）
+domainRouting:       # 域名分流（Split DNS）：命中域名绕过智能调度、直连指定上游（可热更新）
+  - domainPattern: www.a.com        # 精确域名
+    upstreamAddress: 223.5.5.5:53   # [udp|tcp|dot|doh://]host[:port]，缺省 udp:53
+    timeoutMs: 2000                 # 专属上游超时（0 = 默认 2000ms），超时返回 SERVFAIL
+  - domainPattern: "*.b.com"        # 通配符：命中 b.com 任意层级子域（不含 b.com 自身）
+    upstreamAddress: udp://119.29.29.29:5353
+    timeoutMs: 0
+  # 环路防护：upstreamAddress 不得指向本网关自身 DNS 监听地址（保存时直接拒绝）
 filter:              # AdGuard 风格规则（文件不存在则告警跳过）
   blocklists: [data/filters/ad-hosts.txt]   # 全局黑名单（||domain^、hosts IP 行等）
   allowlists: [data/filters/allow.txt]      # 全局白名单（@@ 例外优先于黑名单）
@@ -123,9 +136,16 @@ cache:
   maxEntries: 100000                # 缓存容量（默认引擎「频率感知」，caffeine 可回退）
   defaultTtlSeconds: 300
   negativeTtlSeconds: 60            # NXDOMAIN 负缓存
+  minTtlSeconds: 0                  # 最小缓存 TTL（0 = 不限制；频率感知引擎 min=0 或 ≥30 才启用浮动）
+  maxTtlSeconds: 0                  # 最大缓存 TTL（0 = 不限制；频率感知引擎 max=0 或 ≤86400）
+storage:                            # 数据存储根目录（查询日志等落盘基准；相对路径以 Jar 所在目录解析）
+  dataDir: data
 logging:
   queryLogEnabled: true
-  queryLogPath: data/querylog
+  queryLogPath: querylog            # 相对 storage.dataDir 的子目录（绝对路径则直接使用）
+  retentionHours: 168               # 查询日志保留：24=1天 / 168=7天 / 720=30天（或任意小时数）
+  statsRetentionHours: 24           # 统计数据窗口（小时）
+  maxEntries: 100000                # 内存环形缓冲最大条目
   storageType: JSONL                # JSONL / MEMORY
 web:                                # Web 管理面（与 DNS 数据面分离，不影响查询路径）
   enabled: true
@@ -152,7 +172,8 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | POST | /api/auth/logout | 注销当前会话 |
 | GET | /api/auth/me | 当前会话信息 |
 | GET | /api/status | DNS/Web 端口与运行状态 |
-| GET | /api/queries?limit=N | 最近查询日志 |
+| GET | /api/queries?q=&status=&reason=&limit=N | 最近查询日志（域名/客户端模糊搜索 + 状态/原因过滤） |
+| GET | /api/queries/detail?id=<时间戳毫秒> | 单条查询详情 |
 | GET | /api/stats?topN=N | 查询统计与 Top 域名 |
 | GET | /api/rules?group= | 读取某个列表的本地规则原文、计数与上游源状态（group=blocklist/allowlist/rewrite/custom） |
 | POST | /api/rules | 追加规则文本（body: content + group=blocklist/allowlist/rewrite/custom），持久化至 `data/filters/user-rules.tsv` 并异步热重建过滤引擎 |
@@ -167,8 +188,23 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | PUT | /api/config | 增量 patch 更新（深合并，整体原子校验），校验通过后写回启动时使用的配置文件（YAML/JSON），重启后保留 |
 | POST | /api/system/restart | 异步重启 DNS/Web 服务（设置-基本设置-系统设置），重读配置并重新绑定端口 |
 | POST | /api/system/shutdown | 异步关闭服务并退出进程（设置-基本设置-系统设置） |
-| GET | /api/metrics | 指标计数器与平均延迟 |
+| GET | /api/system/info | 系统状态：运行时间、线程数、Load、内存占用/GC、当前系统与 Java 版本 |
+| POST | /api/upstream/reset | 清零全部上游熔断计数与趋势预测 RTT 积分（上游配置本身不变） |
+| POST | /api/maintenance/clear-query-log | 清空查询日志内存缓冲并删除落盘 JSONL（不影响统计） |
+| POST | /api/maintenance/clear-stats | 清除统计数据：指标计数器、24h 日志统计与排行、首页全部性能指标（含 lifetime 累计与 12 小时历史曲线） |
+| GET | /api/connections | 各协议活跃连接数（TCP / DoT / DoH / YiANLink / 总数） |
+| GET | /api/metrics | 指标计数器、平均延迟、实时 QPS、缓存命中率、协议占比与上游统计 |
+| GET | /api/metrics/performance | 首页性能指标（建议 5 秒刷新）：峰值 QPS 卡片 = 启动至今最高 60 秒窗口平均（`peakQps.lifetime`，单调不减；`peakQps.value` 为最近 1 小时窗口峰值，仅诊断用）、最近 60 秒 P50/P95/P99/P999、解析失败三口径（60 秒 `total/rate`、当前小时 `currentHour`、启动至今累计 `lifetime` = 卡片主值）与 5 秒 × 60 点实时序列 |
+| GET | /api/metrics/history | 首页最近 12 小时曲线（建议 30 秒刷新）：秒级 QPS（43200 点）+ 小时级查询量/拦截量/解析失败/峰值 QPS/缓存命中率（各 12 点，单小时指标） |
 | GET | /index.html | 管理页（匿名） |
+
+### 首页监控口径
+
+- **两档折线**：实时档 = 5 秒 × 60 点（最近 5 分钟的当前 QPS 与 P 分位，空桶显示 `null`）；小时档 = 3600 秒 × 12 点（查询量/拦截量/解析失败/峰值 QPS/缓存命中率，每点均为**该自然小时内的单小时指标**，不是累计和）。
+- **累计类卡片**：DNS 查询次数、解析失败次数、峰值 QPS 的卡片主值均为**服务启动至今的累计/最高值**（单调不减，不随窗口滑动回落）；同名折线仍展示历史分布。
+- **拦截口径**：仅**黑名单 + 自定义拦截**（过滤动作 `BLOCK_NXDOMAIN`）计入拦截次数；白名单（放行）、重写（`REWRITE_A/AAAA`、`CUSTOM_CNAME`）与域名分流（指定上游）不计入。
+- **失败口径**：NXDOMAIN 属正常业务响应不计失败；仅 SERVFAIL / REFUSED / 网络层异常计入，且主动拦截不计失败。
+- **清除统计数据**：一次清空指标计数器、24h 日志统计与排行以及首页全部性能指标（QPS 缓冲、峰值/失败 lifetime、延迟直方图、小时历史桶、实时序列），清除后从零重新统计。详细字段语义见 `docs/performance-metrics.md`。
 
 ---
 
@@ -212,7 +248,7 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.3
+Implementation-Version: 1.0.4-Beta1
 ```
 ---
 
@@ -227,12 +263,12 @@ Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖�
 | plugin-api | 插件扩展点（DnsPlugin、请求/响应过滤器、上游/缓存/配置/指标 Provider） |
 | config | YAML 分层配置加载与字段级校验（ConfigError 列表） |
 | logging | 查询日志（JSONL 按天轮转 / 内存环形缓冲，异步刷盘） |
-| metrics | 内存指标注册表（计数器/延迟/仪表） |
+| metrics | 内存指标注册表（计数器/延迟/仪表）+ 首页性能指标门面（QPS 环形缓冲、峰值与 lifetime、延迟分位直方图、失败分类、12 小时小时桶） |
 | filter-engine | AdGuard 风格规则解析、黑名单/白名单/重写匹配、按客户端分组的过滤引擎 |
 | upstream-resolver | UDP/TCP/DoT/DoH 上游传输、负载均衡/趋势预测（RTT 代价能量 + SWRR）/并行请求、熔断健康检查 |
 | cache | 频率感知动态 TTL 缓存（访问频次浮动 TTL、负缓存、统计；`-Ddns.cache.engine=caffeine` 回退 Caffeine W-TinyLFU） |
-| dns-proxy | UDP/TCP/DoT/DoH/DoQ 代理服务器、查询流水线（过滤→缓存→上游）、整体启动入口 |
-| web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话） |
+| dns-proxy | UDP/TCP/DoT/DoH/DoQ/YiAN-Link 代理服务器、查询流水线（过滤 → 缓存 → 域名分流 → 上游）、整体启动入口 |
+| web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话），含首页监控、查询日志、管控规则、DNS 协议与系统设置 |
 
 启动入口 `com.example.dns.proxy.DnsGatewayApplication` 按 12 步装配：配置加载 → 指标 → 查询日志 → 插件装载 → 动态规则服务 → 过滤引擎 → 缓存 → 上游转发器 → 查询流水线 → UDP/TCP 监听 → 安全传输（DoT/DoH/DoQ） → Web 管理。
 

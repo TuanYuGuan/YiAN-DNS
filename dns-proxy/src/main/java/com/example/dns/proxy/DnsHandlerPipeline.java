@@ -49,6 +49,8 @@ public final class DnsHandlerPipeline {
 
     static final String ATTR_MATCHED_RULE = "querylog.matchedRule";
     static final String ATTR_BLOCKED = "querylog.blocked";
+    /** 过滤引擎命中（拦截或重写）：两者均不回源，缓存命中率统计须排除。 */
+    static final String ATTR_FILTER_BLOCKED = "querylog.filterBlocked";
     /** 标记本轮已跟随过 CNAME 重写目标，防止目标再次命中重写规则造成递归。 */
     static final String ATTR_CNAME_FOLLOWED = "querylog.cnameFollowed";
 
@@ -111,11 +113,16 @@ public final class DnsHandlerPipeline {
                 if (blocked.matchedRule() != null) {
                     exchange.attribute(ATTR_MATCHED_RULE, blocked.matchedRule());
                 }
-                exchange.attribute(ATTR_BLOCKED,
-                        blocked.action().type() == FilterActionType.BLOCK_NXDOMAIN);
-                metrics.incrementCounter(blocked.action().type() == FilterActionType.PASS
-                        ? "dns.query.filter.allow" : "dns.query.blocked");
-                if (blocked.action().type() != FilterActionType.BLOCK_NXDOMAIN) {
+                // 拦截口径：仅黑名单与自定义拦截（BLOCK_NXDOMAIN）计入 dns.query.blocked；
+                // 白名单不拦截、重写（REWRITE_A/AAAA、CUSTOM_CNAME）属改写而非拦截，均不计入。
+                boolean blockNxdomain = blocked.action().type() == FilterActionType.BLOCK_NXDOMAIN;
+                exchange.attribute(ATTR_BLOCKED, blockNxdomain);
+                // 过滤命中（拦截或重写）都不回源，统一排除在缓存命中率统计之外。
+                exchange.attribute(ATTR_FILTER_BLOCKED,
+                        blocked.action().type() != FilterActionType.PASS);
+                if (blockNxdomain) {
+                    metrics.incrementCounter("dns.query.blocked");
+                } else {
                     metrics.incrementCounter("dns.query.rewritten");
                 }
                 if (blocked.action().type() == FilterActionType.CUSTOM_CNAME) {

@@ -1,7 +1,7 @@
 <template>
   <div class="login-page">
     <div class="login-card">
-      <div class="login-logo">易安云网联<span>DNS网关系统(YiANDNS)控制台</span></div>
+      <div class="login-logo">易安云网联<span>DNS网关系统控制台</span></div>
       <div class="login-sub">管理员登录</div>
       <el-form @submit.prevent="onSubmit">
         <el-input

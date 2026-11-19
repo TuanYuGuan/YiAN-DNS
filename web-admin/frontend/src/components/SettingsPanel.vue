@@ -1,13 +1,11 @@
 <template>
   <div class="panel settings-panel">
     <div class="settings-head">
-      <div class="panel-title">设置</div>
-      <el-select v-model="section" class="section-select">
-        <el-option label="基本设置" value="basic" />
-        <el-option label="DNS服务" value="service" />
-        <el-option label="管控规则" value="rules" />
-        <el-option label="DNS协议" value="protocol" />
-      </el-select>
+      <div class="settings-heading">
+        <span class="settings-caption">设置</span>
+        <span class="settings-current">{{ sectionTitle }}</span>
+      </div>
+      <span class="settings-desc">{{ sectionDesc }}</span>
     </div>
 
     <el-form v-if="section === 'basic'" label-width="150px" class="settings-form" @submit.prevent>
@@ -19,6 +17,10 @@
               <div class="status-line">
                 <span class="status-label">当前系统</span>
                 <span class="status-value">{{ formatOs() }}</span>
+              </div>
+              <div class="status-line">
+                <span class="status-label">当前版本</span>
+                <span class="status-value">{{ formatVersion() }}</span>
               </div>
               <div class="status-line java-line">
                 <span class="status-label">Java 版本</span>
@@ -579,7 +581,24 @@ const STATS_RETENTION_OPTIONS = [
   { label: '30 天（720 小时）', value: 720 }
 ]
 
-const section = ref('basic')
+// 分区由左侧纵栏二级菜单驱动（v-model:section），面板内部不再提供下拉框
+const section = defineModel('section', { default: 'basic' })
+
+const SECTION_TITLES = {
+  basic: '基本设置',
+  service: 'DNS服务',
+  rules: '管控规则',
+  protocol: 'DNS协议'
+}
+const SECTION_DESCS = {
+  basic: '系统运行状态、数据存储位置与服务控制',
+  service: '上游 DNS 服务器、查询策略与缓存参数',
+  rules: '黑白名单、域名分流与重写规则',
+  protocol: '监听协议、端口与加密传输配置'
+}
+const sectionTitle = computed(() => SECTION_TITLES[section.value] || '设置')
+const sectionDesc = computed(() => SECTION_DESCS[section.value] || '')
+
 const basicTab = ref('system')
 const saving = reactive({ system: false, log: false, service: false, protocol: false })
 const clearing = ref(false)
@@ -615,13 +634,22 @@ const sysInfo = reactive({
   osName: '',
   osVersion: '',
   osArch: '',
-  javaVersion: ''
+  javaVersion: '',
+  version: '',
+  codename: ''
 })
 
 const javaVersionLines = computed(() => {
   const text = String(sysInfo.javaVersion || '').trim()
   return text ? text.split('\n') : ['N/A']
 })
+
+function formatVersion() {
+  const version = String(sysInfo.version || '').trim()
+  if (!version) return '未知'
+  const codename = String(sysInfo.codename || '').trim()
+  return 'v' + version + (codename ? ' ' + codename : '')
+}
 
 let systemInfoTimer = null
 
@@ -1529,10 +1557,42 @@ onBeforeUnmount(stopSystemInfoPolling)
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
   margin-bottom: 18px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #eef2f7;
 }
-.section-select {
-  width: 170px;
+.settings-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.settings-caption {
+  font-size: 14px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+.settings-current {
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+  white-space: nowrap;
+}
+.settings-desc {
+  color: #94a3b8;
+  font-size: 12px;
+  text-align: right;
+}
+@media (max-width: 900px) {
+  .settings-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .settings-desc {
+    text-align: left;
+  }
 }
 .settings-form {
   max-width: 920px;

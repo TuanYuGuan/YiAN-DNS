@@ -15,6 +15,7 @@ package com.example.dns.web.controller;
 import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.metrics.MetricsRegistry;
+import com.example.dns.metrics.performance.PerformanceMetrics;
 import com.example.dns.web.http.HttpRouter;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -24,16 +25,20 @@ import java.util.Map;
 /**
  * 维护控制器：
  * POST /api/maintenance/clear-query-log —— 清空查询日志内存缓冲并删除落盘 JSONL。
- * POST /api/maintenance/clear-stats —— 清零查询统计（小时桶/累计/排行）并重置指标计数器。
+ * POST /api/maintenance/clear-stats —— 清零查询统计（小时桶/累计/排行）、指标计数器
+ * 与首页性能指标（QPS/峰值/分位/失败/小时折线/实时序列/lifetime 累计）。
  */
 public final class MaintenanceController {
 
     private final QueryLogService queryLog;
     private final MetricsRegistry metrics;
+    private final PerformanceMetrics performanceMetrics;
 
-    public MaintenanceController(QueryLogService queryLog, MetricsRegistry metrics) {
+    public MaintenanceController(QueryLogService queryLog, MetricsRegistry metrics,
+                                 PerformanceMetrics performanceMetrics) {
         this.queryLog = queryLog;
         this.metrics = metrics;
+        this.performanceMetrics = performanceMetrics;
     }
 
     public void register(HttpRouter router) {
@@ -61,6 +66,9 @@ public final class MaintenanceController {
         }
         if (metrics instanceof InMemoryMetricsRegistry inMemory) {
             inMemory.clear();
+        }
+        if (performanceMetrics != null) {
+            performanceMetrics.clear();
         }
         HttpRouter.respondJson(exchange, 200, result("stats"));
     }

@@ -35,6 +35,7 @@ import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.metrics.MetricsRegistry;
+import com.example.dns.metrics.performance.PerformanceMetrics;
 import com.example.dns.plugin.DnsPlugin;
 import com.example.dns.plugin.DnsRequestFilter;
 import com.example.dns.plugin.DnsResponseFilter;
@@ -118,6 +119,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     private DnsConfigManager configManager;
     private MetricsRegistry metrics;
+    /** 首页性能与质量指标（峰值 QPS / P 分位 / 解析失败），只做采集与展示，不参与调度。 */
+    private PerformanceMetrics performanceMetrics;
     private ConnectionsTracker connections;
     private PredictiveVirtualThreadGuard queryGuard;
     private QueryLogService queryLog;
@@ -183,6 +186,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
             // 2. 指标采集 + 各传输协议活跃连接追踪
             metrics = new InMemoryMetricsRegistry();
+            performanceMetrics = new PerformanceMetrics();
             connections = new ConnectionsTracker();
 
             // 2.1 全局预测性虚拟线程闸门：UDP/DoT/DoH/DoQ 的“每查询一条虚拟线程”
@@ -248,7 +252,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     PluginLoader.ofType(plugins, DnsRequestFilter.class),
                     PluginLoader.ofType(plugins, DnsResponseFilter.class),
                     queryLog, metrics);
-            handler = new DnsServerHandler(new DnsjavaCodec(), pipeline);
+            handler = new DnsServerHandler(new DnsjavaCodec(), pipeline, performanceMetrics);
 
             // 10. UDP/TCP 监听：端口占用快速失败并给出指引
             DnsConfig.ServerConfig server = config.server();
@@ -491,6 +495,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     public MetricsRegistry metrics() {
         return metrics;
+    }
+
+    /** 首页性能指标采集器；启动后非 null。 */
+    public PerformanceMetrics performanceMetrics() {
+        return performanceMetrics;
     }
 
     public QueryLogService queryLog() {
@@ -1042,6 +1051,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                         new InetSocketAddress(webConfig.bindAddress(), webConfig.port()))
                 .configManager(configManager)
                 .metrics(metrics)
+                .performanceMetrics(performanceMetrics)
                 .queryLog(queryLog)
                 .plugins(plugins)
                 .ruleService(ruleService)
@@ -1306,7 +1316,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             return "development";
         }
         String codename = releaseCodename(version);
-        return codename == null ? version : version + " \"" + codename + "\"";
+        return codename == null ? version : version + " " + codename;
     }
 
     /** 版本号落在发行版代号覆盖区间（1.0.0 → 1.2.20）时返回代号，否则返回 null。 */

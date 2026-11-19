@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>1.0.3</version>
+        <version>1.0.4-Beta1</version>
     </parent>
     <artifactId>dns-core</artifactId>
     <name>DNS Core</name>

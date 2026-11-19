@@ -206,7 +206,9 @@ public final class ConfigValidator {
             if (target == null) {
                 errors.add(new ConfigError(base + ".upstreamAddress",
                         "非法的指定上游地址: " + entry.upstreamAddress()
-                                + "（支持 udp/tcp/dot/doh 协议前缀，缺省 udp；可选端口，缺省 53/53/853/443）"));
+                                + "（支持 udp/tcp/dot/tls/doh/https 协议前缀，缺省 udp；"
+                                + "可选端口，缺省 53/53/853/443；DoH 可带路径如 https://doh.pub/dns-query；"
+                                + "IPv6 可写裸地址 2a10:...:4663 或带端口 [2a10:...]:53）"));
                 continue;
             }
             if (listenPorts.contains(target.port) && isSelfAddress(target.host(),
@@ -350,30 +352,56 @@ public final class ConfigValidator {
         return true;
     }
 
-    /** 解析分流上游地址：协议前缀（缺省 udp）+ host + 可选端口（缺省按协议默认）。 */
+    /**
+     * 解析分流上游地址：{@code [scheme://][userinfo@]host[:port][/doh-path]}。
+     * scheme 白名单 udp/tcp/dot/tls/doh/https（缺省 udp）、端口缺省按协议默认（53/53/853/443）、
+     * 仅 DoH 允许携带路径——与运行期 UpstreamAddressParser 的契约保持一致，
+     * 避免“运行期可用的写法在保存时被 400 拦截”。
+     */
     private static AddressTarget parseAddressTarget(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
         String value = raw.trim();
+        boolean dohScheme = false;
         int schemeEnd = value.indexOf("://");
         int port = -1;
         if (schemeEnd > 0) {
             String scheme = value.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
             int defaultPort = switch (scheme) {
                 case "udp", "tcp" -> 53;
-                case "dot" -> 853;
-                case "doh" -> 443;
+                case "dot", "tls" -> 853;
+                case "doh", "https" -> 443;
                 default -> -1;
             };
             if (defaultPort < 0) {
                 return null;
             }
+            dohScheme = "doh".equals(scheme) || "https".equals(scheme);
             port = defaultPort;
             value = value.substring(schemeEnd + 3);
         }
         if (value.isEmpty()) {
             return null;
+        }
+        // 可选 userinfo（RFC 3986）：与运行期解析器一致，剥离后仅保留主机部分
+        int at = value.lastIndexOf('@');
+        if (at >= 0) {
+            value = value.substring(at + 1);
+            if (value.isEmpty()) {
+                return null;
+            }
+        }
+        // DoH 允许携带路径（含 query）；其余协议带路径视为非法，与运行期契约一致
+        int slash = value.indexOf('/');
+        if (slash >= 0) {
+            if (!dohScheme) {
+                return null;
+            }
+            value = value.substring(0, slash);
+            if (value.isEmpty()) {
+                return null;
+            }
         }
         String host;
         int bracketEnd = value.indexOf(']');
@@ -409,6 +437,12 @@ public final class ConfigValidator {
             }
         } else if (!isValidHostname(host) && !"localhost".equalsIgnoreCase(host)) {
             return null;
+        }
+        // 未写协议前缀且未写端口的裸地址（裸域名、裸 IPv6、无端口 [IPv6]）：缺省 udp/53。
+        // 裸 IPv6 含多个冒号不会进入上面的 host:port 拆分，port 停留在 -1，必须在此补缺省值，
+        // 与运行期 UpstreamAddressParser 的“未显式写端口按协议取默认端口”语义保持一致。
+        if (port < 0) {
+            port = 53;
         }
         if (port < 1 || port > 65535) {
             return null;

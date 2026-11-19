@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>1.0.3</version>
+        <version>1.0.4-Beta1</version>
     </parent>
     <artifactId>plugin-api</artifactId>
     <name>DNS Plugin API</name>

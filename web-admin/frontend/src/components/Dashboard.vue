@@ -1,117 +1,180 @@
 <template>
   <div class="app">
-    <header class="header">
-      <div class="logo">易安云网联<span>DNS网关系统(YiANDNS)控制台</span></div>
-      <div class="header-right">
-        <el-menu
-          mode="horizontal"
-          :default-active="activeNav"
-          :ellipsis="false"
-          class="nav-menu"
-          @select="onNavSelect"
-        >
-          <el-menu-item index="status">
-            状态
-            <span class="status-badge" :class="online ? 'online' : 'error'">
-              <span class="status-dot"></span>
-              {{ online ? '运行中' : '连接异常' }}
-            </span>
-          </el-menu-item>
-          <el-menu-item index="settings">设置</el-menu-item>
-          <el-menu-item index="logs">查询日志</el-menu-item>
-        </el-menu>
+    <aside class="sidebar">
+      <!-- 左上品牌文字：仅移除 Yi 图标，文字保留；品牌括注字样全站不出现 -->
+      <div class="sidebar-logo">
+        <div class="logo-text">
+          <div class="logo-name">易安云网联</div>
+          <div class="logo-sub">DNS网关系统</div>
+        </div>
+      </div>
+
+      <div class="sidebar-status" :class="online ? 'online' : 'error'">
+        <span class="status-dot"></span>
+        <span class="status-text">{{ online ? '运行中' : '连接异常' }}</span>
+      </div>
+
+      <!-- 左侧纵栏：设置改为二级菜单，点击标题整栏展开分区 -->
+      <el-menu
+        :default-active="activeNav"
+        :default-openeds="['settings']"
+        :ellipsis="false"
+        class="sidebar-menu"
+        @select="onNavSelect"
+      >
+        <el-menu-item index="status">
+          <el-icon><Histogram /></el-icon>
+          <span>状态</span>
+        </el-menu-item>
+        <el-sub-menu index="settings">
+          <template #title>
+            <el-icon><Setting /></el-icon>
+            <span>设置</span>
+          </template>
+          <el-menu-item index="settings:basic">基本设置</el-menu-item>
+          <el-menu-item index="settings:service">DNS服务</el-menu-item>
+          <el-menu-item index="settings:rules">管控规则</el-menu-item>
+          <el-menu-item index="settings:protocol">DNS协议</el-menu-item>
+        </el-sub-menu>
+        <el-menu-item index="logs">
+          <el-icon><Document /></el-icon>
+          <span>查询日志</span>
+        </el-menu-item>
+      </el-menu>
+
+      <div class="sidebar-footer">
         <el-button size="small" class="logout-btn" @click="handleLogout">
           退出登录
         </el-button>
       </div>
-    </header>
+    </aside>
 
     <main class="dashboard">
-      <template v-if="activeNav === 'status'">
-        <el-row :gutter="20" class="card-row">
-          <el-col :xs="24" :sm="12" :md="6" v-for="c in statCards" :key="c.title">
-            <StatCard :title="c.title" :value="c.value" :color="c.color" :trend="c.trend" />
-          </el-col>
-        </el-row>
+      <div class="dashboard-inner">
+        <template v-if="activeNav === 'status'">
+          <el-row :gutter="20" class="card-row">
+            <el-col :xs="24" :sm="12" :md="6" v-for="c in statCards" :key="c.title">
+              <StatCard
+                :title="c.title"
+                :value="c.value"
+                :color="c.color"
+                :trend="c.trend"
+                :trend-start-seconds="c.trendStartSeconds"
+                :trend-step-seconds="c.trendStepSeconds"
+                :trend-unit="c.trendUnit"
+                :trend-label="c.trendLabel"
+                :trend-smooth="c.trendSmooth"
+                :trend-min="c.trendMin"
+                :trend-max="c.trendMax"
+                :trend2="c.trend2"
+                :trend2-label="c.trend2Label"
+                :trend2-color="c.trend2Color"
+              />
+            </el-col>
+          </el-row>
 
-        <el-row :gutter="20" class="card-row">
-          <el-col :xs="24" :md="12">
-            <div class="panel">
-              <div class="panel-title">请求域名排行 Top5</div>
-              <ChartCard :option="topDomainsOption" height="300px" />
-            </div>
-          </el-col>
-          <el-col :xs="24" :md="12">
-            <div class="panel">
-              <div class="panel-title">拦截域名排行 Top5</div>
-              <ChartCard :option="topBlockedOption" height="300px" />
-            </div>
-          </el-col>
-          <el-col :xs="24" :md="12">
-            <div class="panel">
-              <div class="panel-title">不同协议占比</div>
-              <ChartCard :option="protocolsOption" height="300px" />
-            </div>
-          </el-col>
-          <el-col :xs="24" :md="12">
-            <div class="panel">
-              <div class="panel-title">上游查询次数和时延</div>
-              <el-table
-                :data="metrics.upstreams"
-                size="small"
-                height="240"
-                empty-text="暂无上游数据"
-                class="upstream-table"
-                :default-sort="{ prop: 'queries', order: 'descending' }"
-              >
-                <el-table-column prop="server" label="上游服务器" min-width="140" show-overflow-tooltip />
-                <el-table-column prop="queries" label="尝试次数" width="100" align="right" sortable />
-                <el-table-column prop="failures" label="失败次数" width="100" align="right" sortable>
-                  <template #default="{ row }">
-                    <span :class="{ 'upstream-failures': Number(row.failures) > 0 }">
-                      {{ row.failures }}
-                    </span>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="avgLatencyMs" label="响应时间" width="110" align="right" sortable>
-                  <template #default="{ row }">
-                    <span
-                      :class="{ 'upstream-no-sample': Number(row.avgLatencyMs) < 0 }"
-                      :title="Number(row.avgLatencyMs) < 0 ? '该上游暂无成功响应，全部尝试均已失败' : ''"
-                    >{{ formatLatency(row.avgLatencyMs) }}</span>
-                  </template>
-                </el-table-column>
-              </el-table>
-            </div>
-          </el-col>
-        </el-row>
+          <!-- 第二排：性能与质量指标（峰值 QPS / P 分位 / 解析失败），与第一排同卡片风格 -->
+          <el-row :gutter="20" class="card-row">
+            <el-col :xs="24" :sm="12" :md="6" v-for="c in performanceCards" :key="c.title">
+              <StatCard
+                :title="c.title"
+                :value="c.value"
+                :color="c.color"
+                :trend="c.trend"
+                :trend-start-seconds="c.trendStartSeconds"
+                :trend-step-seconds="c.trendStepSeconds"
+                :trend-unit="c.trendUnit"
+                :trend-label="c.trendLabel"
+                :trend-smooth="c.trendSmooth"
+                :trend-min="c.trendMin"
+                :trend-max="c.trendMax"
+                :trend2="c.trend2"
+                :trend2-label="c.trend2Label"
+                :trend2-color="c.trend2Color"
+              />
+            </el-col>
+          </el-row>
 
-        <el-row :gutter="20" class="card-row">
-          <el-col :xs="24">
-            <div class="panel panel-auto">
-              <div class="panel-title">连接状态</div>
-              <div class="conn-grid">
-                <div class="conn-item" v-for="c in connectionCards" :key="c.name">
-                  <span class="conn-name">{{ c.name }}</span>
-                  <span class="conn-count" :class="{ active: c.value > 0 }">{{ c.value }}</span>
+          <el-row :gutter="20" class="card-row">
+            <el-col :xs="24" :md="12">
+              <div class="panel">
+                <div class="panel-title">请求域名排行 Top5</div>
+                <ChartCard :option="topDomainsOption" height="300px" />
+              </div>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <div class="panel">
+                <div class="panel-title">拦截域名排行 Top5</div>
+                <ChartCard :option="topBlockedOption" height="300px" />
+              </div>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <div class="panel">
+                <div class="panel-title">不同协议占比</div>
+                <ChartCard :option="protocolsOption" height="300px" />
+              </div>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <div class="panel">
+                <div class="panel-title">上游查询次数和时延</div>
+                <el-table
+                  :data="metrics.upstreams"
+                  size="small"
+                  height="240"
+                  empty-text="暂无上游数据"
+                  class="upstream-table"
+                  :default-sort="{ prop: 'queries', order: 'descending' }"
+                >
+                  <el-table-column prop="server" label="上游服务器" min-width="140" show-overflow-tooltip />
+                  <el-table-column prop="queries" label="尝试次数" width="100" align="right" sortable />
+                  <el-table-column prop="failures" label="失败次数" width="100" align="right" sortable>
+                    <template #default="{ row }">
+                      <span :class="{ 'upstream-failures': Number(row.failures) > 0 }">
+                        {{ row.failures }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="avgLatencyMs" label="响应时间" width="110" align="right" sortable>
+                    <template #default="{ row }">
+                      <span
+                        :class="{ 'upstream-no-sample': Number(row.avgLatencyMs) < 0 }"
+                        :title="Number(row.avgLatencyMs) < 0 ? '该上游暂无成功响应，全部尝试均已失败' : ''"
+                      >{{ formatLatency(row.avgLatencyMs) }}</span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </div>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="20" class="card-row">
+            <el-col :xs="24">
+              <div class="panel panel-auto">
+                <div class="panel-title">连接状态</div>
+                <div class="conn-grid">
+                  <div class="conn-item" v-for="c in connectionCards" :key="c.name">
+                    <span class="conn-name">{{ c.name }}</span>
+                    <span class="conn-count" :class="{ active: c.value > 0 }">{{ c.value }}</span>
+                  </div>
                 </div>
               </div>
-            </div>
-          </el-col>
-        </el-row>
-      </template>
+            </el-col>
+          </el-row>
+        </template>
 
-      <SettingsPanel v-else-if="activeNav === 'settings'" />
+        <SettingsPanel v-else-if="activeNav.startsWith('settings:')" v-model:section="settingsSection" />
 
-      <QuerySettings v-else />
+        <QuerySettings v-else />
+      </div>
     </main>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, markRaw } from 'vue'
 import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
+import { Histogram, Setting, Document } from '@element-plus/icons-vue'
 import StatCard from './StatCard.vue'
 import ChartCard from './ChartCard.vue'
 import QuerySettings from './QuerySettings.vue'
@@ -120,13 +183,17 @@ import { request, clearToken } from '../api/http.js'
 
 const emit = defineEmits(['logout'])
 
+// 侧边栏菜单 index 约定：status / settings:<分区> / logs
 const activeNav = ref('status')
+// 设置分区（basic/service/rules/protocol），由左侧纵栏二级菜单驱动
+const settingsSection = ref('basic')
 const online = ref(false)
+// 仅保存卡片数值（value）；折线一律来自后端序列，不再维护本地 sparkline
 const metrics = reactive({
-  qps: { value: 0, trend: [] },
-  queries: { value: 0, trend: [] },
-  blocked: { value: 0, trend: [] },
-  hitRate: { value: 0, trend: [] },
+  qps: { value: 0 },
+  queries: { value: 0 },
+  blocked: { value: 0 },
+  hitRate: { value: 0 },
   topDomains: [],
   topBlocked: [],
   protocols: [],
@@ -134,15 +201,174 @@ const metrics = reactive({
 })
 const connections = reactive({ TCP: 0, DoT: 0, DoH: 0, YiANLink: 0, totalActive: 0 })
 
+// 历史曲线（/api/metrics/history，30 秒刷新）：
+// 查询/拦截/失败/峰值/缓存命中率均为小时级 12 点（单小时指标，intervalSeconds=3600）。
+// 当前 QPS 与 P 分位不走此接口——它们是 5 秒粒度实时序列，由 performance 接口提供。
+const history = reactive({
+  loaded: false,
+  queries: [],
+  queriesStart: 0,
+  queriesStep: 3600,
+  blocked: [],
+  blockedStart: 0,
+  blockedStep: 3600,
+  cache: [],
+  cacheStart: 0,
+  cacheStep: 3600,
+  failures: [],
+  failuresStart: 0,
+  failuresStep: 3600,
+  peakQps: [],
+  peakQpsStart: 0,
+  peakQpsStep: 3600
+})
+
+// 实时指标（/api/metrics/performance，5 秒刷新）：
+// series = 后端 5 秒粒度 60 点（最近 5 分钟）；空采样点保留 null（折线断点、悬停显示 null）。
+// 失败卡片值用 lifetime（启动至今累计，与 dns.query.total 同为单调累加），不用会归零的窗口 total。
+// 峰值卡片值用 peakQps.lifetime（启动至今最高 60 秒窗口平均 QPS，单调不减、永不下降）。
+const perf = reactive({
+  hasLatency: false,
+  peakQps: { lifetime: 0 },
+  p50: 0,
+  p95: 0,
+  p99: 0,
+  p999: 0,
+  failures: { total: 0, currentHour: 0, lifetime: 0, rate: 0 },
+  seriesLoaded: false,
+  seriesStart: 0,
+  seriesStep: 5,
+  qpsTrend: [],
+  p50Trend: [],
+  p95Trend: [],
+  p99Trend: [],
+  p999Trend: []
+})
+
 let timer = null
+let perfTimer = null
+let historyTimer = null
 
 const fmt = n => Number(n).toLocaleString('zh-CN')
 
+// 小时级序列选择器（查询/拦截/失败/峰值/缓存命中率）：
+// 优先后端 12 小时历史；未加载时返回空数组（首屏 fetchHistory 立即触发，空窗极短）。
+function hourlySeries(key, options) {
+  const loaded = history.loaded && Array.isArray(history[key]) && history[key].length > 0
+  return {
+    trend: loaded ? history[key] : [],
+    trendStartSeconds: loaded ? history[`${key}Start`] : 0,
+    trendStepSeconds: loaded ? history[`${key}Step`] : 0,
+    trendUnit: options.unit,
+    trendLabel: options.label,
+    trendSmooth: options.smooth !== false,
+    trendMin: options.min == null ? null : options.min,
+    trendMax: options.max == null ? null : options.max
+  }
+}
+
+// 5 秒粒度实时序列选择器（当前 QPS、P 分位）：来自 performance 接口的 60 点 / 5 分钟。
+function realtimeSeries(pointsKey, options) {
+  return {
+    trend: perf[pointsKey],
+    trendStartSeconds: perf.seriesLoaded ? perf.seriesStart : 0,
+    trendStepSeconds: perf.seriesLoaded ? perf.seriesStep : 0,
+    trendUnit: options.unit,
+    trendLabel: options.label,
+    trendSmooth: options.smooth === true,
+    trendMin: options.min == null ? null : options.min,
+    trendMax: options.max == null ? null : options.max
+  }
+}
+
 const statCards = computed(() => [
-  { title: '当前 QPS', value: fmt(metrics.qps.value), color: '#3b82f6', trend: metrics.qps.trend },
-  { title: 'DNS 查询次数', value: fmt(metrics.queries.value), color: '#8b5cf6', trend: metrics.queries.trend },
-  { title: '拦截的 DNS 查询次数', value: fmt(metrics.blocked.value), color: '#ef4444', trend: metrics.blocked.trend },
-  { title: '缓存命中率', value: Number(metrics.hitRate.value).toFixed(1) + '%', color: '#10b981', trend: metrics.hitRate.trend }
+  {
+    title: '当前 QPS',
+    value: fmt(metrics.qps.value),
+    color: '#3b82f6',
+    // 每 5 秒一个点、共 5 分钟（60 点）；空采样点为 null，悬停显示 null
+    ...realtimeSeries('qpsTrend', { unit: ' QPS', label: '每秒查询数' })
+  },
+  {
+    title: 'DNS 查询次数',
+    value: fmt(metrics.queries.value),
+    color: '#8b5cf6',
+    ...hourlySeries('queries', { unit: ' 次', label: '本小时查询量', smooth: false })
+  },
+  {
+    title: '拦截的 DNS 查询次数',
+    value: fmt(metrics.blocked.value),
+    color: '#ef4444',
+    ...hourlySeries('blocked', { unit: ' 次', label: '本小时拦截量', smooth: false })
+  },
+  {
+    title: '缓存命中率',
+    value: Number(metrics.hitRate.value).toFixed(1) + '%',
+    color: '#10b981',
+    ...hourlySeries('cache', { unit: '%', label: '单小时命中率', min: 0, max: 100 })
+  }
+])
+
+// 格式化毫秒：无样本（-1）显示 “—”，与真实的 0ms 区分。
+function formatMs(value) {
+  return perf.hasLatency && Number.isFinite(value) && value >= 0
+    ? `${Math.round(value)}ms`
+    : '—'
+}
+
+// 失败率显示：rate 为 0~1 小数；示例 18 / 3600000 → 0.0005%。
+function formatFailureRate(rate) {
+  const percent = Number(rate) * 100
+  if (!Number.isFinite(percent) || percent <= 0) return '0%'
+  const digits = percent < 0.0001 ? 6 : 4
+  const text = percent.toFixed(digits).replace(/0+$/, '').replace(/\.$/, '')
+  return `${text}%`
+}
+
+// P99 超 80ms 橙色；P999 超 150ms 或失败率超 0.1% 红色。
+function latencyToneColor() {
+  if (perf.p999 > 150) return '#ef4444'
+  if (perf.p99 > 80) return '#f59e0b'
+  return '#8b5cf6'
+}
+
+const performanceCards = computed(() => [
+  {
+    title: '峰值 QPS',
+    // 卡片值 = 启动至今峰值（单调不减、永不下降）；小时折线 = 近 12 小时每小时峰值
+    value: fmt(Math.round(perf.peakQps.lifetime)),
+    color: '#3b82f6',
+    // 小时折线：单小时峰值（60 秒窗口平均的最大值），12 点 / 12 小时
+    ...hourlySeries('peakQps', { unit: ' QPS', label: '单小时峰值 QPS', smooth: false })
+  },
+  {
+    title: 'P50 / P95 延迟',
+    value: `${formatMs(perf.p50)} / ${formatMs(perf.p95)}`,
+    color: '#10b981',
+    // 5 秒折线画两条：P50 与 P95 各一条，双值卡两条线都显示
+    ...realtimeSeries('p50Trend', { unit: 'ms', label: 'P50' }),
+    trend2: perf.p95Trend,
+    trend2Label: 'P95',
+    trend2Color: '#3b82f6'
+  },
+  {
+    title: 'P99 / P999 延迟',
+    value: `${formatMs(perf.p99)} / ${formatMs(perf.p999)}`,
+    color: latencyToneColor(),
+    ...realtimeSeries('p99Trend', { unit: 'ms', label: 'P99' }),
+    trend2: perf.p999Trend,
+    trend2Label: 'P999',
+    trend2Color: '#ef4444'
+  },
+  {
+    title: '解析失败次数',
+    // 卡片值 = 启动至今累计（与 DNS 查询次数同为单调累加、不重置）；副文本保留 60 秒失败率
+    value: `${fmt(perf.failures.lifetime)} (${formatFailureRate(perf.failures.rate)})`,
+    // 固定红色字体与折线，不再按失败率阈值变色
+    color: '#ef4444',
+    // 小时折线：每小时失败次数（单小时指标，非累计和），12 点 / 12 小时
+    ...hourlySeries('failures', { unit: ' 次', label: '单小时失败次数', smooth: false })
+  }
 ])
 
 const connectionCards = computed(() => [
@@ -223,12 +449,6 @@ function formatLatency(value) {
   return `${n.toFixed(1)} ms`
 }
 
-function pushTrend(key, value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return
-  const trend = metrics[key].trend
-  metrics[key].trend = [...trend.slice(1), value]
-}
-
 function applyMetrics(data) {
   if (!data || typeof data !== 'object') return
   const counters = data.counters || {}
@@ -237,26 +457,22 @@ function applyMetrics(data) {
   const qps = finiteNumber(data.qps, counters['dns.qps'], counters.qps)
   if (qps != null) {
     metrics.qps.value = Math.round(qps)
-    pushTrend('qps', metrics.qps.value)
   }
 
   const total = finiteNumber(data.totalQueries, counters['dns.query.total'], counters.queryTotal, stats.total, stats.total24h)
   if (total != null) {
     metrics.queries.value = Math.round(total)
-    pushTrend('queries', metrics.queries.value)
   }
 
   const blocked = finiteNumber(data.blockedQueries, counters['dns.query.blocked'], counters.blocked, stats.blocked, stats.blocked24h)
   if (blocked != null) {
     metrics.blocked.value = Math.round(blocked)
-    pushTrend('blocked', metrics.blocked.value)
   }
 
   let hitRate = finiteNumber(data.cacheHitRate, stats.cacheHitRate, stats.hitRate)
   if (hitRate != null) {
     if (hitRate <= 1) hitRate = +(hitRate * 100).toFixed(1)
     metrics.hitRate.value = hitRate
-    pushTrend('hitRate', hitRate)
   }
 
   if (Array.isArray(data.upstreams)) {
@@ -293,6 +509,102 @@ function applyStats(data) {
   const blockedList = data.blockedDomains ?? data.topBlockedDomains ?? data.topBlocked
   if (Array.isArray(blockedList)) {
     metrics.topBlocked = toTopRows(blockedList)
+  }
+}
+
+// 轻度指数平滑：首帧直接采用后端值，之后按 45% 权重逼近，避免窗口边界的个位数抖动。
+function smoothValue(previous, next) {
+  if (!Number.isFinite(next)) return previous
+  if (!Number.isFinite(previous) || previous <= 0) return next
+  return previous + (next - previous) * 0.45
+}
+
+function applyPerformance(data) {
+  if (!data || typeof data !== 'object') return
+  const peak = Number(data.peakQps?.lifetime)
+  if (Number.isFinite(peak)) {
+    // lifetime = 启动至今峰值，单调不减：直接取值不做平滑（平滑会让显示值回落）；
+    // Math.max 防乱序刷新回退，小时折线仍由 history 序列提供
+    perf.peakQps.lifetime = Math.max(perf.peakQps.lifetime, peak)
+  }
+
+  const overall = data.latency?.overall
+  const p50 = Number(overall?.p50Ms)
+  const p95 = Number(overall?.p95Ms)
+  const p99 = Number(overall?.p99Ms)
+  const p999 = Number(overall?.p999Ms)
+  const hasAll = [p50, p95, p99, p999]
+    .every(v => Number.isFinite(v) && v >= 0)
+  perf.hasLatency = hasAll
+  if (hasAll) {
+    perf.p50 = smoothValue(perf.p50, p50)
+    perf.p95 = smoothValue(perf.p95, p95)
+    perf.p99 = smoothValue(perf.p99, p99)
+    perf.p999 = smoothValue(perf.p999, p999)
+  }
+
+  const failures = data.failures
+  if (failures && typeof failures === 'object') {
+    // lifetime = 启动至今累计（卡片主值）；total/rate = 60 秒窗口（失败率与着色）
+    perf.failures.total = Number(failures.total || 0)
+    perf.failures.currentHour = Number(failures.currentHour ?? (failures.total || 0))
+    perf.failures.lifetime = Number(failures.lifetime || 0)
+    perf.failures.rate = Number(failures.rate || 0)
+  }
+
+  // 5 秒粒度实时序列（60 点 / 5 分钟）：null 原样保留——折线断点、悬停显示 null
+  const points = data.series?.points
+  if (Array.isArray(points) && points.length) {
+    perf.qpsTrend = markRaw(points.map(p => (p.qps == null ? null : Number(p.qps))))
+    perf.p50Trend = markRaw(points.map(p => (p.p50Ms == null ? null : Number(p.p50Ms))))
+    perf.p95Trend = markRaw(points.map(p => (p.p95Ms == null ? null : Number(p.p95Ms))))
+    perf.p99Trend = markRaw(points.map(p => (p.p99Ms == null ? null : Number(p.p99Ms))))
+    perf.p999Trend = markRaw(points.map(p => (p.p999Ms == null ? null : Number(p.p999Ms))))
+    perf.seriesStart = Number(points[0].epochSecond || 0)
+    perf.seriesStep = Number(data.series.intervalSeconds || 5)
+    perf.seriesLoaded = true
+  }
+}
+
+async function fetchPerformance() {
+  try {
+    const data = await request('/api/metrics/performance')
+    applyPerformance(data)
+  } catch (e) {
+    console.error('[DNS控制台] 性能指标刷新失败，保留最后一次成功数据:', e)
+  }
+}
+
+// 历史曲线（30 秒刷新）：小时级序列统一为 {intervalSeconds, points} 包装结构。
+// 每个点是该小时的单小时指标（非累计和）；空桶 count=0，缓存无样本 hitRate=null 归 0——
+// 悬停时显示对应历史小时 + 0。
+function applyHistory(data) {
+  if (!data || typeof data !== 'object') return
+
+  const applyHourly = (series, key, mapValue) => {
+    if (!Array.isArray(series?.points) || !series.points.length) return
+    history[key] = series.points.map(mapValue)
+    history[`${key}Start`] = Number(series.points[0].epochSecond || 0)
+    history[`${key}Step`] = Number(series.intervalSeconds || 3600)
+  }
+  const countOf = p => Number(p.count || 0)
+  applyHourly(data.queries, 'queries', countOf)
+  applyHourly(data.blocked, 'blocked', countOf)
+  applyHourly(data.failures, 'failures', countOf)
+  applyHourly(data.peakQps, 'peakQps', p => Number(p.value || 0))
+  // 缓存命中率：无样本小时（hitRate=null）归 0，与其余非实时指标的悬停语义一致
+  applyHourly(data.cacheHitRate, 'cache',
+    p => (p.hitRate == null ? 0 : +(Number(p.hitRate) * 100).toFixed(1)))
+
+  history.loaded = true
+}
+
+async function fetchHistory() {
+  try {
+    const data = await request('/api/metrics/history')
+    applyHistory(data)
+  } catch (e) {
+    console.error('[DNS控制台] 历史曲线刷新失败，保留最后一次成功数据:', e)
   }
 }
 
@@ -345,13 +657,21 @@ async function fetchPlugins() {
   return request('/api/plugins')
 }
 
+// 侧边栏选中：settings:<分区> 同步给设置面板，同时保持菜单高亮
 function onNavSelect(index) {
+  if (index.startsWith('settings:')) {
+    settingsSection.value = index.slice('settings:'.length)
+  }
   activeNav.value = index
 }
 
 onMounted(() => {
   fetchData()
+  fetchPerformance()
+  fetchHistory()
   timer = setInterval(fetchData, 3000)
+  perfTimer = setInterval(fetchPerformance, 5000)
+  historyTimer = setInterval(fetchHistory, 30000)
 })
 
 onBeforeUnmount(() => {
@@ -359,75 +679,83 @@ onBeforeUnmount(() => {
     clearInterval(timer)
     timer = null
   }
+  if (perfTimer) {
+    clearInterval(perfTimer)
+    perfTimer = null
+  }
+  if (historyTimer) {
+    clearInterval(historyTimer)
+    historyTimer = null
+  }
 })
 </script>
 
 
 <style scoped>
 .app {
-  min-height: 100vh;
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ===== 侧边栏 ===== */
+.sidebar {
+  width: 220px;
+  flex-shrink: 0;
+  background: #F5F5F5;
+  border-right: 1px solid #eef2f7;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* 左上品牌文字：无图标纯文字两行 */
+.sidebar-logo {
+  padding: 14px 20px 10px;
+}
+.sidebar-logo .logo-text {
   display: flex;
   flex-direction: column;
 }
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 24px;
-  background: #fff;
-  border-bottom: 1px solid #eef2f7;
-  height: 60px;
-  flex-shrink: 0;
-}
-.logo {
-  font-size: 17px;
+.sidebar-logo .logo-name {
+  font-size: 16px;
   font-weight: 700;
-  color: #0f172a;
+  color: #1f2937;
+  line-height: 1.3;
+  letter-spacing: 1px;
 }
-.logo span {
-  color: #3b82f6;
+.sidebar-logo .logo-sub {
+  font-size: 11px;
+  color: #9ca3af;
+  line-height: 1.4;
+  margin-top: 2px;
 }
-.header-right {
+
+.sidebar-status {
   display: flex;
   align-items: center;
-  gap: 16px;
-}
-.nav-menu {
-  border-bottom: none !important;
-}
-.logout-btn {
-  flex-shrink: 0;
-}
-.status-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: 10px;
-  padding: 2px 10px;
-  border-radius: 999px;
+  gap: 8px;
+  padding: 12px 20px;
   font-size: 12px;
   font-weight: 500;
-  line-height: 1.6;
 }
-.status-badge.online {
-  color: #16a34a;
-  background: #dcfce7;
-}
-.status-badge.error {
-  color: #dc2626;
-  background: #fee2e2;
-}
-.status-dot {
+.sidebar-status .status-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
 }
-.status-badge.online .status-dot {
+.sidebar-status.online {
+  color: #16a34a;
+}
+.sidebar-status.online .status-dot {
   background: #22c55e;
   animation: breathe 2s ease-in-out infinite;
 }
-.status-badge.error .status-dot {
+.sidebar-status.error {
+  color: #dc2626;
+}
+.sidebar-status.error .status-dot {
   background: #ef4444;
 }
 @keyframes breathe {
@@ -439,13 +767,118 @@ onBeforeUnmount(() => {
     box-shadow: 0 0 0 5px rgba(34, 197, 94, 0);
   }
 }
+
+.sidebar-menu {
+  flex: 1;
+  border-right: none !important;
+  background: transparent !important;
+  --el-menu-bg-color: transparent;
+  --el-menu-hover-bg-color: rgba(0, 0, 0, 0.03);
+  overflow: hidden;
+}
+.sidebar-menu .el-menu-item {
+  height: 44px;
+  line-height: 44px;
+  color: #475569;
+  font-size: 14px;
+  margin: 2px 8px;
+  border-radius: 6px;
+  transition: none;
+}
+.sidebar-menu .el-menu-item:hover {
+  background: rgba(0, 0, 0, 0.03);
+  color: #0f172a;
+}
+.sidebar-menu .el-menu-item.is-active {
+  color: #3b82f6;
+  background: rgba(59, 130, 246, 0.10);
+  font-weight: 600;
+}
+.sidebar-menu .el-menu-item.is-active .el-icon {
+  color: #3b82f6;
+}
+.sidebar-menu .el-menu-item .el-icon {
+  margin-right: 8px;
+  color: #94a3b8;
+  font-size: 16px;
+}
+
+/* 设置二级菜单（纵栏下拉） */
+.sidebar-menu :deep(.el-sub-menu__title) {
+  height: 44px;
+  line-height: 44px;
+  color: #475569;
+  font-size: 14px;
+  margin: 2px 8px;
+  border-radius: 6px;
+  padding-left: 20px;
+}
+.sidebar-menu :deep(.el-sub-menu__title:hover) {
+  background: rgba(0, 0, 0, 0.03);
+  color: #0f172a;
+}
+.sidebar-menu :deep(.el-sub-menu__title .el-icon) {
+  margin-right: 8px;
+  color: #94a3b8;
+  font-size: 16px;
+}
+.sidebar-menu :deep(.el-sub-menu.is-active > .el-sub-menu__title) {
+  color: #3b82f6;
+}
+.sidebar-menu :deep(.el-sub-menu.is-active > .el-sub-menu__title .el-icon) {
+  color: #3b82f6;
+}
+.sidebar-menu :deep(.el-menu--inline) {
+  background: transparent !important;
+}
+.sidebar-menu :deep(.el-menu--inline .el-menu-item) {
+  height: 38px;
+  line-height: 38px;
+  padding-left: 46px;
+  font-size: 13px;
+}
+.sidebar-menu :deep(.el-menu--inline .el-menu-item.is-active) {
+  background: rgba(59, 130, 246, 0.10);
+}
+
+.sidebar-footer {
+  padding: 12px 18px;
+  border-top: 1px solid #eef2f7;
+}
+.logout-btn {
+  width: 100%;
+}
+
+/* ===== 主内容区 ===== */
 .dashboard {
   flex: 1;
+  min-width: 0;
   width: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 24px;
+  background: #fff;
+  /* 滚动条收敛为右侧细条，避免出现在内容框中部 */
+  scrollbar-width: thin;
+  scrollbar-color: #cfd8e3 transparent;
+}
+.dashboard::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.dashboard::-webkit-scrollbar-track {
+  background: transparent;
+}
+.dashboard::-webkit-scrollbar-thumb {
+  background: #dbe2ea;
+  border-radius: 4px;
+}
+.dashboard::-webkit-scrollbar-thumb:hover {
+  background: #c3ccd8;
+}
+.dashboard-inner {
   max-width: 1400px;
   margin: 0 auto;
-  padding: 24px;
-  overflow-x: hidden;
 }
 .card-row {
   margin-bottom: 4px;

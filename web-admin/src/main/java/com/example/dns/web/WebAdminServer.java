@@ -17,6 +17,7 @@ import com.example.dns.config.DnsConfigManager;
 import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.metrics.MetricsRegistry;
+import com.example.dns.metrics.performance.PerformanceMetrics;
 import com.example.dns.plugin.DnsPlugin;
 import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.controller.AuthController;
@@ -24,6 +25,7 @@ import com.example.dns.web.controller.ConfigController;
 import com.example.dns.web.controller.ConnectionsController;
 import com.example.dns.web.controller.MaintenanceController;
 import com.example.dns.web.controller.MetricsController;
+import com.example.dns.web.controller.PerformanceMetricsController;
 import com.example.dns.web.controller.PluginController;
 import com.example.dns.web.controller.QueryLogController;
 import com.example.dns.web.controller.RuleController;
@@ -55,6 +57,7 @@ public final class WebAdminServer implements AdminServer {
     private final InetSocketAddress bindAddress;
     private final DnsConfigManager configManager;
     private final MetricsRegistry metrics;
+    private final PerformanceMetrics performanceMetrics;
     private final QueryLogService queryLog;
     private final List<DnsPlugin> plugins;
     private final AuthService auth;
@@ -72,6 +75,7 @@ public final class WebAdminServer implements AdminServer {
         this.bindAddress = builder.bindAddress;
         this.configManager = Objects.requireNonNull(builder.configManager, "configManager");
         this.metrics = Objects.requireNonNull(builder.metrics, "metrics");
+        this.performanceMetrics = builder.performanceMetrics;
         this.queryLog = builder.queryLog;
         this.plugins = builder.plugins == null ? List.of() : List.copyOf(builder.plugins);
         this.auth = builder.auth;
@@ -103,8 +107,9 @@ public final class WebAdminServer implements AdminServer {
         new PluginController(plugins).register(router);
         new ConfigController(configManager).register(router);
         new MetricsController(metrics, queryLog).register(router);
+        new PerformanceMetricsController(performanceMetrics).register(router);
         new ConnectionsController(connectionTracker).register(router);
-        new MaintenanceController(queryLog, metrics).register(router);
+        new MaintenanceController(queryLog, metrics, performanceMetrics).register(router);
         new SystemController(restartHandler, shutdownHandler).register(router);
         new SystemInfoController().register(router);
         new UpstreamController(upstreamStateResetter).register(router);
@@ -181,6 +186,7 @@ public final class WebAdminServer implements AdminServer {
         private final InetSocketAddress bindAddress;
         private DnsConfigManager configManager;
         private MetricsRegistry metrics;
+        private PerformanceMetrics performanceMetrics;
         private QueryLogService queryLog;
         private List<DnsPlugin> plugins;
         private AuthService auth;
@@ -204,6 +210,12 @@ public final class WebAdminServer implements AdminServer {
 
         public Builder metrics(MetricsRegistry metrics) {
             this.metrics = metrics;
+            return this;
+        }
+
+        /** 首页性能与质量指标（峰值 QPS / P 分位 / 解析失败）；为空时接口返回空快照。 */
+        public Builder performanceMetrics(PerformanceMetrics performanceMetrics) {
+            this.performanceMetrics = performanceMetrics;
             return this;
         }
 

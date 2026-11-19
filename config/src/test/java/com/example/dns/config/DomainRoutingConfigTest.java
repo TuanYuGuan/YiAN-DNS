@@ -184,6 +184,82 @@ class DomainRoutingConfigTest {
     }
 
     @Test
+    void 裸IPv6地址缺省端口53放行() {
+        List<ConfigError> errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "2a10:50c0:c000::2a67:4663", 0))));
+        assertFalse(hasError(errors, "domainRouting[0].upstreamAddress", "非法"),
+                "裸 IPv6（多冒号、:: 压缩）缺省端口 53 必须放行: " + errors);
+    }
+
+    @Test
+    void 裸IPv4地址与全部协议前缀均放行() {
+        List<ConfigError> errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "45.90.28.75", 0),
+                new DnsConfig.DomainRoutingEntry("www.b.com", "udp://45.90.29.75", 0),
+                new DnsConfig.DomainRoutingEntry("www.c.com", "tcp://45.90.30.75", 0),
+                new DnsConfig.DomainRoutingEntry("www.d.com", "dot://45.90.31.75", 0),
+                new DnsConfig.DomainRoutingEntry("www.e.com", "doh://45.90.32.75", 0))));
+        for (int i = 0; i < 5; i++) {
+            assertFalse(hasError(errors, "domainRouting[" + i + "].upstreamAddress", "非法"),
+                    "裸 IPv4 与全部协议前缀（缺省端口）必须放行: " + errors);
+        }
+    }
+
+    @Test
+    void 括号IPv6带端口与无端口均放行() {
+        List<ConfigError> errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "[2a10:50c0:c000::2a67:4663]:853", 0),
+                new DnsConfig.DomainRoutingEntry("www.b.com", "[2001:db8::1]", 0))));
+        assertFalse(hasError(errors, "domainRouting[0].upstreamAddress", "非法"),
+                "括号 IPv6 带端口必须放行: " + errors);
+        assertFalse(hasError(errors, "domainRouting[1].upstreamAddress", "非法"),
+                "括号 IPv6 无端口（缺省 53）必须放行: " + errors);
+    }
+
+    @Test
+    void 协议前缀加IPv6括号放行() {
+        List<ConfigError> errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "udp://[2001:db8::1]:5353", 0))));
+        assertFalse(hasError(errors, "domainRouting[0].upstreamAddress", "非法"), errors.toString());
+    }
+
+    @Test
+    void tls与https前缀及DoH路径放行() {
+        List<ConfigError> errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "tls://dot.pub", 0),
+                new DnsConfig.DomainRoutingEntry("www.b.com", "tls://dot.pub:853", 0),
+                new DnsConfig.DomainRoutingEntry("www.c.com", "https://doh.pub/dns-query", 0),
+                new DnsConfig.DomainRoutingEntry("www.d.com", "doh://doh.pub/resolve?dns=abc", 0))));
+        for (int i = 0; i < 4; i++) {
+            assertFalse(hasError(errors, "domainRouting[" + i + "].upstreamAddress", "非法"),
+                    "tls/https 前缀与 DoH 路径写法（与运行期 UpstreamAddressParser 契约一致）必须放行: " + errors);
+        }
+    }
+
+    @Test
+    void userinfo剥离与非DoH路径拦截() {
+        List<ConfigError> errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "udp://user@1.1.1.1:53", 0))));
+        assertFalse(hasError(errors, "domainRouting[0].upstreamAddress", "非法"),
+                "userinfo 应剥离后按主机校验: " + errors);
+
+        errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "udp://1.1.1.1/dns-query", 0),
+                new DnsConfig.DomainRoutingEntry("www.b.com", "http://doh.pub", 0))));
+        assertTrue(hasError(errors, "domainRouting[0].upstreamAddress", "非法"),
+                "非 DoH 上游携带路径必须拦截");
+        assertTrue(hasError(errors, "domainRouting[1].upstreamAddress", "非法"),
+                "DoH 上游必须使用 https://（http 前缀拒绝，与运行期契约一致）");
+    }
+
+    @Test
+    void 畸形IPv6地址被拦截() {
+        List<ConfigError> errors = validate(config(List.of(
+                new DnsConfig.DomainRoutingEntry("www.a.com", "2a10:::4663", 0))));
+        assertTrue(hasError(errors, "domainRouting[0].upstreamAddress", "非法"));
+    }
+
+    @Test
     void 条目规范化大小写与尾点() {
         DnsConfig.DomainRoutingEntry entry =
                 new DnsConfig.DomainRoutingEntry("  WWW.A.COM.  ", " 8.8.8.8:53 ", -100);

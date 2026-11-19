@@ -34,12 +34,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <h2>积分滑动窗口（连续健康判定）</h2>
  * <p>维护长度为 {@code integralWindowSize} 的布尔环形窗口，每个调度周期记录一次
- * “该节点是否未被熔断”。只有窗口已填满且其中全部为健康时，
- * {@link #consecutivelyHealthy()} 才返回 {@code true}，调度器才会给予权重加成。
- * 这样一次熔断会立刻打断连续计数，避免节点在抖动中反复拿到加成。</p>
+ * “该节点是否未被熔断”。{@link #consecutivelyHealthy()} 沿用原有布尔阶跃语义：
+ * 只有窗口已填满且其中全部为健康时才返回 {@code true}（作为对比字段保留）。</p>
  *
- * <p>该窗口是积分项 I 的离散形式：{@code I = (1/N) * Σ h(t-k)}；本实现将
- * “加成”定义为窗口满且 {@code I == 1.0} 的二元判定，语义是“连续 N 个周期无熔断”。</p>
+ * <p>该窗口是积分项 I 的离散形式：{@code h_i = (1/N) * Σ h(t-k)}；
+ * {@link #healthRatio()} 给出连续的 {@code h_i ∈ [0, 1]}，供连续 sigmoid
+ * 积分加成使用（见 {@link IntegralHealthBonus}）。</p>
  */
 public final class NodeMetrics {
 
@@ -171,6 +171,28 @@ public final class NodeMetrics {
         Snapshot snapshot = state.get();
         return snapshot.healthFilled() >= integralWindowSize
                 && snapshot.healthyCount() == integralWindowSize;
+    }
+
+    /**
+     * 积分健康窗口内健康周期占比 {@code h_i ∈ [0, 1]}。
+     *
+     * <p>定义：{@code h_i = healthyCount / integralWindowSize}，即窗口 N 个采样槽位中
+     * 有多少个是健康的。分母固定为窗口容量 N 而非“已填样本数”，原因有两点：</p>
+     * <ol>
+     *   <li>与积分项 {@code I = (1/N) * Σ h(t-k)} 的定义完全一致，未填满的空槽位
+     *       按“不健康”计入，冷启动阶段 h_i 从 0 线性上升到 1，不会瞬间拿到满额加成；</li>
+     *   <li>{@code healthyCount} 由 {@link #nextHealth} 增量维护，等于窗口内 {@code true}
+     *       的数量，恒定 {@code ≤ integralWindowSize}，除法结果必然落在 [0, 1]。</li>
+     * </ol>
+     *
+     * <p>该方法只读取不可变快照，位于后台采样线程（每周期一次），无锁无分配；
+     * 不改变布尔环形窗口的任何结构或写入语义。</p>
+     *
+     * @return 窗口内健康周期占比，0 表示全不健康，1 表示全健康
+     */
+    public double healthRatio() {
+        Snapshot snapshot = state.get();
+        return (double) snapshot.healthyCount() / (double) integralWindowSize;
     }
 
     /** 返回当前不可变快照（数组字段已做防御性拷贝）。 */
