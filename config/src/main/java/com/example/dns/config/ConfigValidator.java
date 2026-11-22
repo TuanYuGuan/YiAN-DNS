@@ -353,7 +353,7 @@ public final class ConfigValidator {
     }
 
     /**
-     * 解析分流上游地址：{@code [scheme://][userinfo@]host[:port][/doh-path]}。
+     * 解析分流上游地址：{@code [scheme://][userinfo@]host[:port][/path]}。
      * scheme 白名单 udp/tcp/dot/tls/doh/https（缺省 udp）、端口缺省按协议默认（53/53/853/443）、
      * 仅 DoH 允许携带路径——与运行期 UpstreamAddressParser 的契约保持一致，
      * 避免“运行期可用的写法在保存时被 400 拦截”。
@@ -363,7 +363,7 @@ public final class ConfigValidator {
             return null;
         }
         String value = raw.trim();
-        boolean dohScheme = false;
+        boolean pathScheme = false;
         int schemeEnd = value.indexOf("://");
         int port = -1;
         if (schemeEnd > 0) {
@@ -377,7 +377,7 @@ public final class ConfigValidator {
             if (defaultPort < 0) {
                 return null;
             }
-            dohScheme = "doh".equals(scheme) || "https".equals(scheme);
+            pathScheme = "doh".equals(scheme) || "https".equals(scheme);
             port = defaultPort;
             value = value.substring(schemeEnd + 3);
         }
@@ -395,7 +395,7 @@ public final class ConfigValidator {
         // DoH 允许携带路径（含 query）；其余协议带路径视为非法，与运行期契约一致
         int slash = value.indexOf('/');
         if (slash >= 0) {
-            if (!dohScheme) {
+            if (!pathScheme) {
                 return null;
             }
             value = value.substring(0, slash);
@@ -579,10 +579,7 @@ public final class ConfigValidator {
                     "最低 TLS 版本仅支持 TLSv1.2 / TLSv1.3（不兼容已淘汰的 TLSv1/TLSv1.1），实际: "
                             + tls.minVersion()));
         }
-        if (tls.legacyRsaCompat() && "TLSv1.3".equalsIgnoreCase(tls.minVersion())) {
-            errors.add(new ConfigError("server.tls.legacyRsaCompat",
-                    "TLS 1.3 不支持 RSA 密钥交换，兼容老旧客户端需将 server.tls.minVersion 设为 TLSv1.2"));
-        }
+
         if (dot.enabled()) {
             validatePort("server.dot.port", dot.port(), false, errors);
             if (dot.port() == server.tcpPort()) {

@@ -642,20 +642,6 @@ async function handleLogout() {
   emit('logout')
 }
 
-async function fetchQueryLogs(limit = 100) {
-  return request(`/api/queries?limit=${limit}`)
-}
-
-async function addRule(content, group = 'blocklist') {
-  return request('/api/rules', {
-    method: 'POST',
-    body: JSON.stringify({ content, group })
-  })
-}
-
-async function fetchPlugins() {
-  return request('/api/plugins')
-}
 
 // 侧边栏选中：settings:<分区> 同步给设置面板，同时保持菜单高亮
 function onNavSelect(index) {

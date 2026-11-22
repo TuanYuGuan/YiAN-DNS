@@ -15,7 +15,6 @@ package com.example.dns.proxy.secure;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -33,15 +32,10 @@ class TlsPolicyTest {
     @TempDir
     Path tempDir;
 
-    @AfterEach
-    void restore() {
-        TlsSecurityPolicy.applyLegacyRsaCompat(false);
-    }
-
     @Test
-    void 默认上下文只下发现代套件() throws Exception {
+    void 过渡配置TLSv12下仍只下发现代套件() throws Exception {
         SslContext context = TlsPolicy.serverContext(
-                tlsMaterial("policy-modern"), "TLSv1.2", false, null);
+                tlsMaterial("policy-modern"), "TLSv1.2", null);
         SSLEngine engine = context.newEngine(UnpooledByteBufAllocator.DEFAULT);
         List<String> enabled = Arrays.asList(engine.getEnabledCipherSuites());
         List<String> protocols = Arrays.asList(engine.getEnabledProtocols());
@@ -51,31 +45,34 @@ class TlsPolicyTest {
         assertTrue(enabled.contains("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"), "应保留 ECDHE 套件");
         assertTrue(enabled.contains("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"), "应保留 ECDHE 套件");
         assertTrue(protocols.contains("TLSv1.2") && protocols.contains("TLSv1.3"),
-                "应启用 TLSv1.2/1.3: " + protocols);
+                "minVersion=TLSv1.2 时应启用 TLSv1.2/1.3: " + protocols);
         assertTrue(protocols.stream().noneMatch(protocol ->
                         protocol.equals("SSLv3") || protocol.equals("TLSv1") || protocol.equals("TLSv1.1")),
                 "必须封杀 SSLv3/TLSv1/TLSv1.1: " + protocols);
     }
 
     @Test
-    void 兼容模式追加RSA套件且保留现代套件() throws Exception {
+    void 最低版本TLSv13时仅启用TLSv13() throws Exception {
         SslContext context = TlsPolicy.serverContext(
-                tlsMaterial("policy-legacy"), "TLSv1.2", true, null);
-        List<String> enabled = enabledSuites(context);
+                tlsMaterial("policy-tls13"), "TLSv1.3", null);
+        SSLEngine engine = context.newEngine(UnpooledByteBufAllocator.DEFAULT);
+        List<String> enabled = Arrays.asList(engine.getEnabledCipherSuites());
+        List<String> protocols = Arrays.asList(engine.getEnabledProtocols());
 
-        assertTrue(enabled.contains("TLS_RSA_WITH_AES_128_GCM_SHA256"),
-                "兼容模式应下发 RSA 密钥交换套件: " + enabled);
-        assertTrue(enabled.contains("TLS_RSA_WITH_AES_256_GCM_SHA384"),
-                "兼容模式应下发 RSA 密钥交换套件: " + enabled);
-        assertTrue(enabled.contains("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"), "仍应保留现代套件");
-        assertTrue(enabled.stream().noneMatch(suite -> suite.contains("3DES") || suite.contains("RC4")),
-                "兼容模式不得下发 3DES/RC4: " + enabled);
+        assertTrue(protocols.contains("TLSv1.3"), "应启用 TLSv1.3: " + protocols);
+        assertTrue(!protocols.contains("TLSv1.2"),
+                "minVersion=TLSv1.3 时不得启用 TLSv1.2: " + protocols);
+        assertTrue(enabled.stream().noneMatch(suite -> suite.startsWith("TLS_RSA_")),
+                "TLSv1.3 下同样不得下发 TLS_RSA_*: " + enabled);
+        assertTrue(protocols.stream().noneMatch(protocol ->
+                        protocol.equals("SSLv3") || protocol.equals("TLSv1") || protocol.equals("TLSv1.1")),
+                "必须封杀 SSLv3/TLSv1/TLSv1.1: " + protocols);
     }
 
     @Test
     void 服务端关闭会话缓存复用并限制握手关闭超时() throws Exception {
         SslContext context = TlsPolicy.serverContext(
-                tlsMaterial("policy-session"), "TLSv1.2", false, null);
+                tlsMaterial("policy-session"), "TLSv1.2", null);
         SslHandler handler = TlsPolicy.newServerHandler(
                 context, UnpooledByteBufAllocator.DEFAULT, "test");
 
@@ -97,7 +94,7 @@ class TlsPolicyTest {
     @Test
     void serverHandlerUsesHardenedTimeouts() throws Exception {
         SslContext context = TlsPolicy.serverContext(
-                tlsMaterial("hardening"), "TLSv1.2", false, null);
+                tlsMaterial("hardening"), "TLSv1.2", null);
         SslHandler handler = TlsPolicy.newServerHandler(
                 context, UnpooledByteBufAllocator.DEFAULT, "DoT");
 
@@ -108,10 +105,5 @@ class TlsPolicyTest {
 
     private TlsMaterial tlsMaterial(String alias) throws Exception {
         return SecureDnsTestSupport.generateTlsMaterial(tempDir, alias);
-    }
-
-    private static List<String> enabledSuites(SslContext context) {
-        SSLEngine engine = context.newEngine(UnpooledByteBufAllocator.DEFAULT);
-        return Arrays.asList(engine.getEnabledCipherSuites());
     }
 }

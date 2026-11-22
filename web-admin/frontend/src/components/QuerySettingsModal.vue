@@ -18,6 +18,7 @@
       <el-descriptions-item label="耗时">{{ item.elapsedMs ?? 0 }} ms</el-descriptions-item>
       <el-descriptions-item label="响应码">{{ item.rcode || '-' }}</el-descriptions-item>
       <el-descriptions-item label="响应内容">{{ item.answers || '-' }}</el-descriptions-item>
+      <el-descriptions-item label="命中规则">{{ matchedRuleText }}</el-descriptions-item>
     </el-descriptions>
     <el-empty v-else description="未选择查询记录" />
 
@@ -50,6 +51,13 @@ const acting = ref('')
 
 const timeText = computed(() => formatDate(props.item?.timestampEpochMs, 'time'))
 const dateText = computed(() => formatDate(props.item?.timestampEpochMs, 'date'))
+
+// 命中规则展示：有规则原文显示原文；被拦截但无规则则标注未知；未拦截显示未命中
+const matchedRuleText = computed(() => {
+  const rule = String(props.item?.matchedRule || '').trim()
+  if (rule) return rule
+  return props.item?.blocked ? '未知规则（已拦截）' : '未命中'
+})
 
 function formatDate(ts, part) {
   const value = Number(ts)

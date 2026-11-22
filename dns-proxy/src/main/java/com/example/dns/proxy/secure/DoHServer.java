@@ -87,7 +87,7 @@ public final class DoHServer implements SecureDnsServer {
     private static final int MAX_MESSAGE_LENGTH = 65_535;
     private static final int DEFAULT_IDLE_SECONDS = 30;
     private static final String DEFAULT_PATH = "/dns-query";
-    private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.2";
+    private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.3";
     private static final String DNS_MEDIA_TYPE = "application/dns-message";
 
     /**
@@ -110,7 +110,6 @@ public final class DoHServer implements SecureDnsServer {
     /** DoH 数据面闸门拒绝累计计数（无锁，跨连接/stream 共享，热路径只递增）。 */
     private final AtomicLong rejectedQueries = new AtomicLong();
     private final String minTlsVersion;
-    private final boolean legacyRsaCompat;
 
     private volatile boolean running;
     private EventLoopGroup bossGroup;
@@ -139,43 +138,29 @@ public final class DoHServer implements SecureDnsServer {
                      TlsMaterial tlsMaterial, String path, ConnectionsTracker connections,
                      String minTlsVersion) {
         this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
-                false);
-    }
-
-    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
-                     TlsMaterial tlsMaterial, String path, ConnectionsTracker connections,
-                     String minTlsVersion, boolean legacyRsaCompat) {
-        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
-                legacyRsaCompat);
+                null);
     }
 
     /** 默认空闲超时 + 预测性闸门。 */
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, ConnectionsTracker connections,
-                     String minTlsVersion, boolean legacyRsaCompat,
+                     String minTlsVersion,
                      PredictiveVirtualThreadGuard guard) {
         this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections,
-                minTlsVersion, legacyRsaCompat, guard);
+                minTlsVersion, guard);
     }
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
                      ConnectionsTracker connections) {
         this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, DEFAULT_MIN_TLS_VERSION,
-                false);
+                null);
     }
 
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
                      ConnectionsTracker connections, String minTlsVersion) {
-        this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, minTlsVersion, false);
-    }
-
-    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
-                     TlsMaterial tlsMaterial, String path, int idleSeconds,
-                     ConnectionsTracker connections, String minTlsVersion, boolean legacyRsaCompat) {
-        this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, minTlsVersion,
-                legacyRsaCompat, null);
+        this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, minTlsVersion, null);
     }
 
     /**
@@ -184,7 +169,7 @@ public final class DoHServer implements SecureDnsServer {
      */
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
-                     ConnectionsTracker connections, String minTlsVersion, boolean legacyRsaCompat,
+                     ConnectionsTracker connections, String minTlsVersion,
                      PredictiveVirtualThreadGuard guard) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
@@ -193,8 +178,8 @@ public final class DoHServer implements SecureDnsServer {
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
         this.connections = connections;
         this.guard = guard;
-        this.minTlsVersion = TlsPolicy.normalize(minTlsVersion);
-        this.legacyRsaCompat = legacyRsaCompat && TlsPolicy.TLS_1_2.equals(this.minTlsVersion);
+        this.minTlsVersion = TlsPolicy.normalize(
+                minTlsVersion == null ? DEFAULT_MIN_TLS_VERSION : minTlsVersion);
     }
 
     @Override
@@ -309,11 +294,11 @@ public final class DoHServer implements SecureDnsServer {
         return running;
     }
 
-    /** JDK 提供者的 SslContext：TLSv1.2/TLSv1.3 + 现代套件。
+    /** JDK 提供者的 SslContext：按 minVersion（默认 TLSv1.3）启用至 TLSv1.3 + 现代套件。
      *  ALPN 协议选择由 {@link #newAlpnSslHandler(SslContext, SocketChannel)} 中的 selector 完成；
      *  客户端未提供 ALPN 时 NO_ADVERTISE 不回扩展，由 pipeline 回落到 HTTP/1.1。 */
     private SslContext buildSslContext() {
-        return TlsPolicy.serverContext(tlsMaterial, minTlsVersion, legacyRsaCompat,
+        return TlsPolicy.serverContext(tlsMaterial, minTlsVersion,
                 new ApplicationProtocolConfig(
                 ApplicationProtocolConfig.Protocol.ALPN,
                 ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,

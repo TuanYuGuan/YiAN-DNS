@@ -317,10 +317,10 @@ class DnsConfigManagerTest {
     }
 
     @Test
-    void TLS最低版本默认TLS12且拒绝淘汰版本() throws Exception {
+    void TLS最低版本默认TLS13且拒绝淘汰版本() throws Exception {
         DnsConfig defaults = DnsConfigManager.fromFiles(
                 writeYaml("tls-default.yaml", "server:\n  udpPort: 5353\n")).load();
-        assertEquals("TLSv1.2", defaults.server().tls().minVersion());
+        assertEquals("TLSv1.3", defaults.server().tls().minVersion());
 
         DnsConfigManager legacy = DnsConfigManager.fromFiles(writeYaml("tls-legacy.yaml", """
                 server:
@@ -344,37 +344,7 @@ class DnsConfigManagerTest {
     }
 
     @Test
-    void 老旧客户端兼容默认关闭并可持久化开启() throws Exception {
-        Path yaml = writeYaml("legacy-default.yaml", "server:\n  udpPort: 5353\n");
-        assertFalse(DnsConfigManager.fromFiles(yaml).load().server().tls().legacyRsaCompat(),
-                "默认必须关闭 TLS_RSA_* 兼容");
 
-        DnsConfigManager manager = DnsConfigManager.fromFiles(yaml);
-        manager.persistTo(yaml);
-        manager.load();
-        manager.updateOverlay(Map.of("server", Map.of("tls", Map.of("legacyRsaCompat", true))));
-
-        String written = Files.readString(yaml);
-        assertTrue(written.contains("legacyRsaCompat"), "兼容开关应写回配置文件: " + written);
-        assertTrue(DnsConfigManager.fromFiles(yaml).load().server().tls().legacyRsaCompat());
-    }
-
-    @Test
-    void TLS13不允许开启老旧客户端兼容() throws Exception {
-        DnsConfigManager manager = DnsConfigManager.fromFiles(writeYaml("legacy-tls13.yaml", """
-                server:
-                  udpPort: 5353
-                  tls:
-                    minVersion: TLSv1.3
-                    legacyRsaCompat: true
-                """));
-        ConfigValidationException error = assertThrows(ConfigValidationException.class, manager::load);
-        assertTrue(error.errors().stream()
-                        .anyMatch(e -> e.path().equals("server.tls.legacyRsaCompat")),
-                "TLS 1.3 不应允许 RSA 密钥交换兼容: " + error.errors());
-    }
-
-    @Test
     void 插件配置访问() throws Exception {
         Path yaml = writeYaml("plugins.yaml", """
                 plugins:

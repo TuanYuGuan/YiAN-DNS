@@ -1,16 +1,16 @@
 English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki)
 
-# 易安云网联DNS网关系统(YiANDNS) (v1.0.4-Beta1 Marhaba)
+# 易安云网联DNS网关系统(YiANDNS) (v1.0.4-Beta2 Marhaba)
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus YiAN-Link encrypted transport, ad/tracker filtering, per-client group policies with Split DNS, frequency-aware dynamic-TTL caching, multi-upstream load balancing / trend prediction / parallel requests with circuit breaking and fail-safe degradation, query logging and home-page performance monitoring, a Web admin REST API, and ServiceLoader plugin extensions.
 
-- **Version**: v1.0.4-Beta1 Marhaba
+- **Version**: v1.0.4-Beta2 Marhaba
 - **Runtime**: JDK 21+ (built with `--release 21`)
 - **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
 
 ## Release Codename
 
-- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.0.4-Beta1 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.4-Beta1` (spaces and quotes are not permitted in semantic versions).
+- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.0.4-Beta2 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.4-Beta2` (spaces and quotes are not permitted in semantic versions).
 
 ---
 
@@ -21,7 +21,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus Yi
 
 ### 1. Get the Release
 
-- If a Release is published: grab the prebuilt `dns-proxy-1.0.4-Beta1.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If a Release is published: grab the prebuilt `dns-proxy-1.0.4-Beta2.jar` from the **Releases** page on the project host (Gitee) — no local build required.
 - If no Release is out yet, or you need a custom build: follow "Building from Source" below.
 
 > `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.
@@ -30,7 +30,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus Yi
 
 ```powershell
 # Start with the sample config (DNS on 0.0.0.0:53, Web admin on 127.0.0.1:8080)
-java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta2.jar" "config\config.example.yaml"
 
 # With no arguments, the launcher auto-detects config.yaml / config.yml / config.json
 # in the working directory; if none exist, it falls back to built-in defaults.
@@ -46,7 +46,7 @@ nslookup baidu.com 127.0.0.1
 | Entry point | Address | Notes |
 |------|------|------|
 | DNS data plane | `0.0.0.0:53` (UDP + TCP) | Sample-config default; change to any free port |
-| Secure transport | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | Opt-in (see config `server.dot/doh/doq`, `yianlink`); drop certs into `TLS/` under the working directory. DoT is pinned to plain TLS 1.2 with ALPN fully disabled; DoH defaults to TLS 1.2/1.3 with modern ECDHE/AEAD suites. JDK security properties are untouched by default — only the explicit `server.tls.legacyRsaCompat` switch temporarily re-enables TLS_RSA_* (SSLv3/TLSv1/TLSv1.1 stay blocked forever). With `server.hostname` set, startup validates that the certificate covers that domain and prints client connection hints in the banner. YiAN-Link is a private encrypted transport (AES-256-GCM + PSK) counted under the `YIANLINK` protocol key |
+| Secure transport | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | Opt-in (see config `server.dot/doh/doq`, `yianlink`); drop certs into `TLS/` under the working directory. DoT/DoH minimum TLS is configurable (default TLSv1.3; drop to TLSv1.2 only as a legacy-client transition), DoT never negotiates ALPN, and only modern ECDHE/AEAD suites are offered at any version. JDK security properties stay untouched (SSLv3/TLSv1/TLSv1.1 blocked forever). With `server.hostname` set, startup validates that the certificate covers that domain and prints client connection hints in the banner. YiAN-Link is a private encrypted transport (AES-256-GCM + PSK) counted under the `YIANLINK` protocol key |
 | Web admin | http://127.0.0.1:8080 | Default `admin` / `admin`, login page at `/index.html` |
 | Query logs | `data/querylog/` | JSONL, daily rotation |
 
@@ -59,7 +59,7 @@ Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → D
 ## CLI & Exit Codes
 
 ```
-java -jar dns-proxy-1.0.4-Beta1.jar [path/to/config]
+java -jar dns-proxy-1.0.4-Beta2.jar [path/to/config]
 ```
 
 | Exit code | Constant | Meaning |
@@ -88,14 +88,11 @@ server:              # DNS listeners
   tls:               # Secure-transport certs (shared by DoT/DoH/DoQ; required if any is enabled)
     certFile: TLS/fullchain.pem   # PEM full chain
     keyFile: TLS/privkey.pem      # PEM private key (PKCS#8 or PKCS#1; DoQ supports RSA only)
-    minVersion: TLSv1.2           # DoH minimum TLS: TLSv1.2 (default) / TLSv1.3 (max security)
-                                  # DoT is pinned to plain TLSv1.2 with ALPN fully disabled (unaffected
-                                  # by this); DoQ is pinned to TLS 1.3; the deprecated TLSv1/TLSv1.1
+    minVersion: TLSv1.3           # DoT/DoH minimum TLS: TLSv1.3 (default) / TLSv1.2 (legacy transition)
+                                  # modern ECDHE/AEAD suites only; DoT never negotiates ALPN;
+                                  # DoQ is pinned to TLS 1.3; the deprecated TLSv1/TLSv1.1
                                   # are rejected on every protocol
-    legacyRsaCompat: false        # Legacy-client compat (default false): additionally offers TLS_RSA_* and
-                                  # relaxes the JDK disabled list — only for devices you cannot upgrade;
-                                  # SSLv3/TLSv1/TLSv1.1 stay blocked. Requires TLSv1.2; enabling takes full
-                                  # effect after a restart, disabling is immediate
+
   dot:               # DNS over TLS (RFC 7858), disabled by default
     enabled: false
     port: 853
@@ -161,6 +158,13 @@ plugins:                            # Plugin-private config (read via DnsConfigP
 ```
 
 > **Config persistence**: settings saved from the Web admin are validated as a whole first; on success they are atomically written back to the config file used at startup (YAML/JSON by extension), then applied to the runtime config. If the write fails, the entire save is rejected — "settings lost after restart" cannot happen. With multiple config files merged at startup, the first source file is written back.
+
+### TLS versions and legacy clients
+
+- **TLSv1.3 by default**: `server.tls.minVersion` for DoT and DoH defaults to `TLSv1.3`, so only TLS 1.3 clients negotiate; DoQ is fixed to TLS 1.3 per RFC 9250.
+- **Legacy transition**: to onboard TLS 1.2-only devices, explicitly set `minVersion: TLSv1.2` (the server then offers 1.2/1.3). This only relaxes the version floor — no weak suites are ever introduced; modern ECDHE/AEAD suites only, at any configuration.
+- **Unsupported clients**: legacy clients implementing only `TLS_RSA_*` static-RSA key exchange (no forward secrecy) or CBC-only suites cannot handshake and are intentionally unsupported; route such devices through DoH (whose HTTPS stack usually has broader suites) or upgrade the system TLS stack.
+- **DoT contract**: DoT never negotiates ALPN (RFC 7858), regardless of the minVersion setting; SSLv3/TLSv1/TLSv1.1 are rejected under every configuration.
 
 ---
 
@@ -250,7 +254,7 @@ The `package` phase uses maven-shade-plugin in the `dns-proxy` module to produce
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.4-Beta1
+Implementation-Version: 1.0.4-Beta2
 ```
 
 ---

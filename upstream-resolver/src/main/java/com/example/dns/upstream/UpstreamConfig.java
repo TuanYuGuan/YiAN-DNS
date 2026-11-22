@@ -38,6 +38,7 @@ public final class UpstreamConfig {
     private final int failureThreshold;
     private final long cooldownMs;
 
+
     private UpstreamConfig(Builder b) {
         if (b.endpoints.isEmpty()) {
             throw new IllegalArgumentException("至少配置一个上游服务器");
@@ -51,6 +52,7 @@ public final class UpstreamConfig {
         this.totalTimeoutMs = b.totalTimeoutMs;
         this.failureThreshold = b.failureThreshold;
         this.cooldownMs = b.cooldownMs;
+
     }
 
     public List<UpstreamEndpoint> endpoints() {
@@ -91,6 +93,7 @@ public final class UpstreamConfig {
         return cooldownMs;
     }
 
+
     public static Builder builder() {
         return new Builder();
     }
@@ -106,6 +109,7 @@ public final class UpstreamConfig {
         private long totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS;
         private int failureThreshold = DEFAULT_FAILURE_THRESHOLD;
         private long cooldownMs = DEFAULT_COOLDOWN_MS;
+
 
         public Builder endpoint(UpstreamEndpoint endpoint) {
             endpoints.add(Objects.requireNonNull(endpoint, "endpoint"));

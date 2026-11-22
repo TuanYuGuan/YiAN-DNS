@@ -1,0 +1,84 @@
+# YiANDNS 版本升级流程（对应 Wiki 10.3「构建、测试与发布流程」）
+
+> 本文是 Wiki《YiANDNS 项目 Wiki》10.3 节版本升级口径的**项目内等价文档与修正版**。
+> Wiki 为外部发布 PDF（当前 v1.0.3），不可直接编辑；下次 Wiki 发版时应按本文修订 10.3 节原文。
+>
+> **修正记录（2026-11-22）**：`package-lock.json` 移出批量替换口径。
+> 事故：v1.0.4-Beta1 → Beta2 升版时，全局字符串替换误伤 lock 中真实版本恰为 `1.0.3`
+> 的第三方依赖 `lodash-unified`（version / resolved / 父包依赖范围三处被改为不存在的
+> `1.0.4-Beta2`，integrity 未被波及），导致 `npm ci` 404。
+
+## 一、核心规则：package-lock.json 禁止版本脚本替换
+
+1. **`package-lock.json` 由 npm 生成，任何升版脚本禁止对其做字符串替换。**
+   lock 中除根 `version` 与 `packages[""].version` 外，全部内容（依赖 version、
+   resolved URL、依赖范围、integrity）属于第三方依赖口径，与项目版本号无关。
+2. **项目版本变更只改 `package.json` 的 `version` 字段**，然后执行
+   `npm install --package-lock-only` 让 npm 自行更新 lock 的根字段
+   （根 `version` 与 `packages[""].version` 两处）。
+3. **版本脚本必须限定文件类型与字段**，只允许改：
+   - 各 `pom.xml` 的 `<version>`（project / parent）
+   - `web-admin/frontend/package.json` 的 `version`
+   - `README.md` / `README_en.md` 的版本展示行
+   - 不得对 `package-lock.json`、任何依赖树内容做字符串替换；
+     脚本应显式排除 `**/package-lock.json`、`.m2/`、`target/`、`node_modules/`。
+
+## 二、升版步骤（修正后口径，共 14 处人工口径 + lock 交给 npm）
+
+1. 改 12 个 `pom.xml` 的 project/parent `<version>`（父 pom 1 处 + 11 子 pom 各 1 处，
+   `dependencyManagement` 走 `${project.version}` 自动跟随）。
+2. 改 `web-admin/frontend/package.json` 的 `version`。
+3. 执行 `cd web-admin/frontend && npm install --package-lock-only`
+   （lock 根字段由 npm 更新；npm 12 环境若遇 `EALLOWREMOTE`，
+   见下文「环境说明」）。
+4. 改 `README.md` / `README_en.md` 版本行与 jar 文件名引用。
+5. grep 残留检查（见第三节）。
+6. `powershell -ExecutionPolicy Bypass -File build.ps1 clean package` 全绿。
+7. 删除 shade 中间产物 `original-*.jar`，保证产物唯一。
+8. manifest `Implementation-Version` 与 `java -jar` 实跑横幅双验证。
+
+## 三、残留检查与构建期检查
+
+升版后人工检查（旧版本号应为 0 命中，除 changelog 历史行）：
+
+```bash
+grep -rn "<旧版本号>" pom.xml */pom.xml README.md README_en.md \
+  web-admin/frontend/package.json
+```
+
+**构建期检查（建议挂入 build.ps1 或 CI，锁文件出现项目版本号即失败）**：
+
+```bash
+# package-lock.json 依赖树中出现项目版本号 = 升版脚本误伤 lock，立即失败
+# 合法命中仅允许根 version 与 packages[""].version 两处
+hits=$(grep -c '"<项目版本号>"' web-admin/frontend/package-lock.json)
+if [ "$hits" -gt 2 ]; then
+  echo "FATAL: package-lock.json 依赖树被版本脚本污染 (命中 $hits 处, 预期 2)"
+  exit 1
+fi
+```
+
+等价的单行口径（不依赖具体版本号——依赖树中出现任何非 semver 的
+`x.y.z` 形态之外的 version 即可疑）：
+
+```bash
+python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock.json')); bad=[(k,v.get('version')) for k,v in d['packages'].items() if k and not re.fullmatch(r'\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?', v.get('version',''))]; sys.exit(1 if bad else 0)" \
+  || { echo "FATAL: lock 依赖树存在非法 version 形态"; exit 1; }
+```
+
+## 四、环境说明（npm 12）
+
+- npm 12 默认 `allow-remote=none`：lock 中 tarball 主机与配置 registry 不一致时
+  `npm ci` 报 `EALLOWREMOTE`。本项目 lock 源为 `repo.huaweicloud.com`、
+  registry 配置为 npmmirror，**当前用 `npm ci --allow-remote=all` 属环境绕过，不是修复**。
+- 长期方案：重生成 lock 使其 `resolved` 与所用 registry 同主机
+  （`npm install --package-lock-only` 在目标 registry 下执行），或统一团队 registry 口径。
+- 验证链：`npm cache verify` → `npm ci` → `npm ls --all` →
+  `grep '"1.0.4-Beta2"' package-lock.json`（预期仅根 2 处）→ `npm run build`。
+
+## 五、事故复盘索引（2026-11-22，v1.0.4-Beta2）
+
+- 误伤包：`lodash-unified`（真实 `1.0.3`，element-plus@2.9.1 依赖声明 `^1.0.2`）。
+- 误伤字段：`version`、`resolved`、父包 `dependencies` 范围，共 3 处；
+  `integrity` 为 base64 哈希不含版本串，未被波及，也是恢复时的核验锚点。
+- 恢复证据：`npm view lodash-unified@1.0.3 dist.integrity` 与 lock 逐字一致。

@@ -48,6 +48,7 @@ public record DnsConfig(
         yianlink = yianlink == null ? YiANLinkConfig.defaults() : yianlink;
         plugins = plugins == null ? Map.of() : Map.copyOf(plugins);
         domainRouting = domainRouting == null ? List.of() : List.copyOf(domainRouting);
+
     }
 
     /** 旧 10 参构造器：domainRouting 默认为空列表。 */
@@ -141,17 +142,14 @@ public record DnsConfig(
 
     /**
      * 安全传输证书材料路径：PEM 全链证书 + PEM 私钥，统一放运行目录 TLS/ 下。
-     * minVersion：服务端允许的最低 TLS 版本，仅支持 TLSv1.2 / TLSv1.3（默认 TLSv1.2）；
+     * minVersion：DoT/DoH 共用的最低 TLS 版本，仅支持 TLSv1.2 / TLSv1.3（默认 TLSv1.3）；
+     * TLSv1.2 仅作为老客户端过渡配置保留（仍只启用现代 ECDHE/AEAD 套件）；
      * TLSv1/TLSv1.1 已淘汰且被 JDK 21+ 安全默认禁用，不做兼容。
-     * legacyRsaCompat：是否兼容老旧客户端（默认 false）。开启后服务端额外下发 TLS_RSA_* 套件
-     * 并动态移除 JDK 禁用列表中的 TLS_RSA_* 条目，但 SSLv3/TLSv1/TLSv1.1 始终封杀；
-     * 仅在最低版本为 TLSv1.2 时有效（TLS 1.3 不支持 RSA 密钥交换）。
      * 注意：DoQ（QUIC）协议规范仅支持 TLS 1.3，不受该值影响。
      */
-    public record TlsConfig(String certFile, String keyFile, String minVersion,
-                            boolean legacyRsaCompat) {
+    public record TlsConfig(String certFile, String keyFile, String minVersion) {
 
-        public static final String DEFAULT_MIN_VERSION = "TLSv1.2";
+        public static final String DEFAULT_MIN_VERSION = "TLSv1.3";
 
         private static final List<String> SUPPORTED_VERSIONS = List.of("TLSv1.2", "TLSv1.3");
 
@@ -162,14 +160,9 @@ public record DnsConfig(
                     ? DEFAULT_MIN_VERSION : minVersion.trim();
         }
 
-        /** 旧 2 参构造器：最低 TLS 版本默认 TLSv1.2，不开启老旧客户端兼容。 */
+        /** 旧 2 参构造器：最低 TLS 版本默认 TLSv1.3。 */
         public TlsConfig(String certFile, String keyFile) {
-            this(certFile, keyFile, DEFAULT_MIN_VERSION, false);
-        }
-
-        /** 旧 3 参构造器：不开启老旧客户端兼容。 */
-        public TlsConfig(String certFile, String keyFile, String minVersion) {
-            this(certFile, keyFile, minVersion, false);
+            this(certFile, keyFile, DEFAULT_MIN_VERSION);
         }
 
         /** 从最低版本开始到 TLSv1.3 的协议列表。 */
@@ -195,7 +188,7 @@ public record DnsConfig(
 
 
         public static TlsConfig defaults() {
-            return new TlsConfig("TLS/fullchain.pem", "TLS/privkey.pem", DEFAULT_MIN_VERSION, false);
+            return new TlsConfig("TLS/fullchain.pem", "TLS/privkey.pem", DEFAULT_MIN_VERSION);
         }
     }
 
@@ -280,6 +273,7 @@ public record DnsConfig(
             return new UpstreamEntry("223.5.5.5", "UDP");
         }
     }
+
 
     public record FilterConfig(
             List<String> blocklistPaths,
@@ -470,8 +464,7 @@ public record DnsConfig(
         serverNode.put("tls", new LinkedHashMap<>(Map.of(
                 "certFile", server.tls().certFile(),
                 "keyFile", server.tls().keyFile(),
-                "minVersion", server.tls().minVersion(),
-                "legacyRsaCompat", server.tls().legacyRsaCompat())));
+                "minVersion", server.tls().minVersion())));
         serverNode.put("dot", new LinkedHashMap<>(Map.of(
                 "enabled", server.dot().enabled(),
                 "port", server.dot().port())));

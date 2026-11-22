@@ -49,15 +49,15 @@ import java.util.concurrent.atomic.AtomicLong;
  * DoT 服务端（RFC 7858）：TCP + TLS，默认端口 853。
  * TLS 走 Netty {@link SslContextBuilder} + JDK SSLProvider（纯 Java，严禁 tcnative/BoringSSL）；
  * 报文帧格式与明文 TCP 一致（2 字节长度前缀），复用现有 {@link DnsServerHandler} 编解码与查询流水线。
- * TLS 版本固定为 TLSv1.2（不随 server.tls.minVersion 变化），且不启用 ALPN：
- * 即使客户端在 ClientHello 中携带 ALPN 扩展也忽略，服务端不回应任何应用层协议。
+ * TLS 最低版本由 server.tls.minVersion 决定（默认 TLSv1.3，老客户端过渡可降为 TLSv1.2），
+ * 且不启用 ALPN：即使客户端在 ClientHello 中携带 ALPN 扩展也忽略，服务端不回应任何应用层协议。
  * 查询处理在虚拟线程执行，不阻塞 Netty IO 线程；空闲连接按超时强制关闭防资源占用。
  */
 public final class DoTServer implements SecureDnsServer {
 
     private static final int MAX_MESSAGE_LENGTH = 65_535;
     private static final int DEFAULT_IDLE_SECONDS = 30;
-    private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.2";
+    private static final String DEFAULT_MIN_TLS_VERSION = "TLSv1.3";
 
     /**
      * 拒绝日志节流间隔：拒绝计数每递增到 10_000 的整数倍才同步写一条 stderr，
@@ -71,10 +71,9 @@ public final class DoTServer implements SecureDnsServer {
     private final int idleSeconds;
     private final ConnectionsTracker connections;
     private final PredictiveVirtualThreadGuard guard;
+    private final String minTlsVersion;
     /** DoT 数据面闸门拒绝累计计数（无锁，跨连接共享，热路径只递增）。 */
     private final AtomicLong rejectedQueries = new AtomicLong();
-
-    private final boolean legacyRsaCompat;
 
     private volatile boolean running;
     private EventLoopGroup bossGroup;
@@ -93,40 +92,26 @@ public final class DoTServer implements SecureDnsServer {
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, ConnectionsTracker connections, String minTlsVersion) {
-        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion, false);
-    }
-
-    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
-                     TlsMaterial tlsMaterial, ConnectionsTracker connections, String minTlsVersion,
-                     boolean legacyRsaCompat) {
-        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
-                legacyRsaCompat);
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion, null);
     }
 
     /** 默认空闲超时 + 预测性闸门。 */
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, ConnectionsTracker connections, String minTlsVersion,
-                     boolean legacyRsaCompat, PredictiveVirtualThreadGuard guard) {
+                     PredictiveVirtualThreadGuard guard) {
         this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
-                legacyRsaCompat, guard);
+                guard);
     }
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections) {
-        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, DEFAULT_MIN_TLS_VERSION, false);
+        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, DEFAULT_MIN_TLS_VERSION, null);
     }
 
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
                      String minTlsVersion) {
-        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, minTlsVersion, false);
-    }
-
-    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
-                     TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
-                     String minTlsVersion, boolean legacyRsaCompat) {
-        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, minTlsVersion,
-                legacyRsaCompat, null);
+        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, minTlsVersion, null);
     }
 
     /**
@@ -135,7 +120,7 @@ public final class DoTServer implements SecureDnsServer {
      */
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
-                     String minTlsVersion, boolean legacyRsaCompat,
+                     String minTlsVersion,
                      PredictiveVirtualThreadGuard guard) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
@@ -143,8 +128,8 @@ public final class DoTServer implements SecureDnsServer {
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
         this.connections = connections;
         this.guard = guard;
-        // minTlsVersion 参数仅为构造器兼容保留：DoT 实际固定纯 TLSv1.2，兼容开关在 1.2 下始终有效
-        this.legacyRsaCompat = legacyRsaCompat;
+        this.minTlsVersion = TlsPolicy.normalize(
+                minTlsVersion == null ? DEFAULT_MIN_TLS_VERSION : minTlsVersion);
     }
 
     @Override
@@ -218,9 +203,9 @@ public final class DoTServer implements SecureDnsServer {
         return running;
     }
 
-    /** DoT 固定纯 TLSv1.2、禁用 ALPN 的 SslContext（纯 Java，无 native 依赖）。 */
+    /** DoT 按 minVersion 启用协议（默认 TLSv1.3）、禁用 ALPN 的 SslContext（纯 Java，无 native 依赖）。 */
     private SslContext buildSslContext() {
-        return TlsPolicy.tls12OnlyContext(tlsMaterial, legacyRsaCompat, null);
+        return TlsPolicy.serverContext(tlsMaterial, minTlsVersion, null);
     }
 
     private void shutdownResources() {

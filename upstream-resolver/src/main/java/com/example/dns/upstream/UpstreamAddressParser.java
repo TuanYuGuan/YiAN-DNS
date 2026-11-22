@@ -22,6 +22,7 @@ import java.util.Objects;
  *   <li>DoH：{@code https://doh.pub/dns-query}、{@code doh://doh.pub/dns-query}、
  *       {@code doh.pub/dns-query}、{@code doh.pub}（路径缺省由端点补 /dns-query）</li>
  *   <li>DoT：{@code tls://dot.pub}、{@code dot://dot.pub:853}、{@code dot.pub:853}</li>
+
  *   <li>UDP/TCP：{@code udp://1.1.1.1:53}、{@code tcp://1.1.1.1:53}、{@code 1.1.1.1:53}</li>
  *   <li>IPv6：{@code [2606:4700::1111]:853}、{@code https://[2606:4700::1111]/dns-query}</li>
  * </ul>
@@ -32,7 +33,7 @@ import java.util.Objects;
  */
 public final class UpstreamAddressParser {
 
-    /** 解析结果：裸主机名、端口、按 scheme 推导的协议、DoH 路径（非 DoH 为 null）。 */
+    /** 解析结果：裸主机名、端口、按 scheme 推导的协议、URL 路径（仅 DoH 可携带，其余为 null）。 */
     public record Parsed(String host, int port, UpstreamProtocol protocol, String dohPath) {
         public Parsed {
             Objects.requireNonNull(host, "host");
@@ -43,6 +44,7 @@ public final class UpstreamAddressParser {
     private static final int DEFAULT_UDP_TCP_PORT = 53;
     private static final int DEFAULT_DOT_PORT = 853;
     private static final int DEFAULT_DOH_PORT = 443;
+
 
     private UpstreamAddressParser() {
     }
@@ -87,7 +89,7 @@ public final class UpstreamAddressParser {
             value = value.substring(at + 1);
         }
 
-        // DoH 路径：第一个 '/' 之后的内容（含 query），其余协议不接受路径
+        // URL 路径：第一个 '/' 之后的内容（含 query），仅 DoH 接受路径
         int slash = value.indexOf('/');
         String dohPath = slash >= 0 ? value.substring(slash) : null;
         if (slash >= 0) {

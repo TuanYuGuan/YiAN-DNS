@@ -212,14 +212,17 @@ class DoHServerTest {
     }
 
     @Test
-    void servesHttp11OverTls12() throws Exception {
+    void servesHttp11OverTls12WhenConfigured() throws Exception {
+        // 显式过渡配置：minVersion=TLSv1.2 时 HTTP/1.1 明文请求路径仍可用
         DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
-                SecureDnsTestSupport.newFixedAResponseHandler(), tlsMaterial());
+                SecureDnsTestSupport.newFixedAResponseHandler(), tlsMaterial(),
+                "/dns-query", null, "TLSv1.2");
         try {
             server.start();
-            try (SSLSocket socket = openTrustingSocketTls12(server.localAddress().getPort())) {
+            try (SSLSocket socket = openTrustingSocketWithProtocol(
+                    server.localAddress().getPort(), "TLSv1.2")) {
                 assertEquals("TLSv1.2", socket.getSession().getProtocol(),
-                        "服务端显式声明 TLSv1.2，仅支持 TLSv1.2 的客户端应握手成功");
+                        "显式配置 TLSv1.2 过渡时，仅支持 TLSv1.2 的客户端应握手成功");
                 byte[] query = SecureDnsTestSupport.buildQuery().toWire();
                 String header = "POST /dns-query HTTP/1.1\r\n"
                         + "Host: localhost\r\n"
@@ -234,6 +237,27 @@ class DoHServerTest {
                         socket.getInputStream(), StandardCharsets.ISO_8859_1));
                 assertEquals("HTTP/1.1 200 OK", reader.readLine());
             }
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void dohDefaultsToTls13() throws Exception {
+        DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
+                SecureDnsTestSupport.newFixedAResponseHandler(), tlsMaterial());
+        try {
+            server.start();
+            int port = server.localAddress().getPort();
+            try (SSLSocket socket = openTrustingSocketWithProtocol(port, "TLSv1.3")) {
+                assertEquals("TLSv1.3", socket.getSession().getProtocol(),
+                        "DoH 默认（未配置 minVersion）必须以 TLSv1.3 握手");
+            }
+            assertThrows(Exception.class, () -> {
+                try (SSLSocket ignored = openTrustingSocketWithProtocol(port, "TLSv1.2")) {
+                    ignored.getOutputStream().write(1);
+                }
+            }, "DoH 默认 minVersion=TLSv1.3 时 TLSv1.2 客户端必须握手失败");
         } finally {
             server.stop();
         }
@@ -271,7 +295,7 @@ class DoHServerTest {
                 1, 1, 8.0, 1, 1, 0, () -> 0)) {
             DoHServer server = new DoHServer(SecureDnsTestSupport.localhost(0),
                     SecureDnsTestSupport.newBlockingHandler(entered, release),
-                    tlsMaterial(), "/dns-query", null, "TLSv1.2", false, guard);
+                    tlsMaterial(), "/dns-query", null, "TLSv1.2", guard);
             try {
                 server.start();
                 HttpClient client = newHttpClient();
@@ -332,7 +356,8 @@ class DoHServerTest {
         return socket;
     }
 
-    private static SSLSocket openTrustingSocketTls12(int port) throws Exception {
+    private static SSLSocket openTrustingSocketWithProtocol(int port, String protocol)
+            throws Exception {
         SSLContext clientContext = SSLContext.getInstance("TLS");
         clientContext.init(null, new TrustManager[]{new X509TrustManager() {
             @Override
@@ -351,7 +376,7 @@ class DoHServerTest {
         SSLSocket socket = (SSLSocket) clientContext.getSocketFactory()
                 .createSocket("127.0.0.1", port);
         socket.setUseClientMode(true);
-        socket.setEnabledProtocols(new String[]{"TLSv1.2"});
+        socket.setEnabledProtocols(new String[]{protocol});
         socket.startHandshake();
         return socket;
     }

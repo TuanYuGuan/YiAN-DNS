@@ -161,7 +161,7 @@
         <el-form-item label="上游 DNS 服务器">
           <div class="upstream-block">
             <div class="upstream-toolbar">
-              <span class="form-tip">支持 UDP / TCP / DOT / DOH；保存后立即生效，无需重启</span>
+              <span class="form-tip">支持 UDP / TCP / DOT / DOH / HTTP；保存后立即生效，无需重启</span>
               <div class="upstream-actions">
                 <el-button size="small" :loading="resettingUpstreams" @click="resetUpstreams">
                   重置上游状态
@@ -173,7 +173,7 @@
               <el-table-column label="地址" min-width="200">
                 <template #default="{ row }">
                   <el-input v-model="row.address"
-                            placeholder="223.5.5.5 / host:port / https://doh.pub/dns-query" />
+                            placeholder="223.5.5.5 / https://doh.pub/dns-query / tls://dot.pub" />
                 </template>
               </el-table-column>
               <el-table-column label="协议" width="130">
@@ -473,20 +473,11 @@
           <el-input-number v-model="protocol.doqPort" :min="1" :max="65535" controls-position="right" class="port-input" />
         </el-form-item>
         <el-form-item label="最低 TLS 版本">
-          <el-select v-model="protocol.minTlsVersion" class="time-select" @change="onMinTlsVersionChange">
-            <el-option label="TLS 1.2（兼容性优先）" value="TLSv1.2" />
-            <el-option label="TLS 1.3（最高安全）" value="TLSv1.3" />
+          <el-select v-model="protocol.minTlsVersion" class="time-select">
+            <el-option label="TLS 1.3（默认，最高安全）" value="TLSv1.3" />
+            <el-option label="TLS 1.2（老客户端过渡）" value="TLSv1.2" />
           </el-select>
-          <span class="time-hint">DoT 固定纯 TLS 1.2 且不协商 ALPN；DoQ 固定 TLS 1.3；本项仅作用于 DoH</span>
-        </el-form-item>
-        <el-form-item label="兼容老旧客户端">
-          <el-switch v-model="protocol.legacyRsaCompat"
-                     :disabled="!protocol.secureEnabled || protocol.minTlsVersion === 'TLSv1.3'"
-                     @change="onLegacyRsaToggle" />
-          <span class="time-hint">
-            默认关闭，仅下发现代 ECDHE 套件；开启后允许 TLS_RSA_*（放宽 JDK 禁用列表），
-            SSLv3/TLSv1/TLSv1.1 仍封杀
-          </span>
+          <span class="time-hint">作用于 DoT/DoH（默认 TLS 1.3，1.2 仅老客户端过渡）；DoT 不协商 ALPN；DoQ 固定 TLS 1.3</span>
         </el-form-item>
         <el-form-item label="证书位置">
           <el-input v-model="protocol.certFile" placeholder="TLS/fullchain.pem" />
@@ -503,7 +494,7 @@
         协议开关与端口保存后立即重建监听；切换瞬间可能有短暂中断，失败时自动回滚到上一套配置。
         所有设置会写入配置文件，重启后自动沿用。若 UDP 与 TCP 均关闭将无法保存（至少启用一种）。
         YiANLink 监听仅在服务启动时装配，修改开关、端口或密钥后需重启服务生效。
-        老旧客户端兼容关闭时立即生效，开启需重启服务完全生效。
+
       </div>
     </el-form>
   </div>
@@ -768,8 +759,8 @@ const protocol = reactive({
   yianLinkPsk: '',
   secureEnabled: false,
   hostname: '',
-  minTlsVersion: 'TLSv1.2',
-  legacyRsaCompat: false,
+  minTlsVersion: 'TLSv1.3',
+
   dotPort: 853,
   dohPort: 443,
   doqPort: 853,
@@ -879,8 +870,8 @@ async function loadAll() {
     protocol.yianLinkPsk = yianLink.psk || ''
     protocol.secureEnabled = Boolean(server.dot?.enabled || server.doh?.enabled || server.doq?.enabled)
     protocol.hostname = server.hostname || ''
-    protocol.minTlsVersion = server.tls?.minVersion || 'TLSv1.2'
-    protocol.legacyRsaCompat = server.tls?.legacyRsaCompat === true
+    protocol.minTlsVersion = server.tls?.minVersion || 'TLSv1.3'
+
     protocol.dotPort = Number(server.dot?.port ?? 853)
     protocol.dohPort = Number(server.doh?.port ?? 443)
     protocol.doqPort = Number(server.doq?.port ?? 853)
@@ -1055,26 +1046,6 @@ async function saveService() {
   }
 }
 
-async function onLegacyRsaToggle(value) {
-  if (!value) return
-  try {
-    await ElMessageBox.confirm(
-      '开启后将允许 TLS_RSA_* 套件（无前向保密），并放宽 JDK 对 RSA 密钥交换的禁用限制；'
-        + 'SSLv3/TLSv1/TLSv1.1 仍保持封杀。该开关需重启服务后完全生效，仅建议用于无法升级的老旧客户端。',
-      '兼容老旧客户端',
-      { type: 'warning', confirmButtonText: '确认开启', cancelButtonText: '取消' }
-    )
-  } catch {
-    protocol.legacyRsaCompat = false
-  }
-}
-
-function onMinTlsVersionChange(value) {
-  if (value === 'TLSv1.3') {
-    protocol.legacyRsaCompat = false
-  }
-}
-
 async function saveProtocol() {
   if (protocol.yianLinkEnabled && !isValidYianLinkPsk(protocol.yianLinkPsk)) {
     ElMessage.error('YiANLink 预共享密钥必须是 256 位（Base64 编码的 32 字节）')
@@ -1089,10 +1060,7 @@ async function saveProtocol() {
       tls: {
         certFile: (protocol.certFile || '').trim(),
         keyFile: (protocol.keyFile || '').trim(),
-        minVersion: protocol.minTlsVersion || 'TLSv1.2',
-        legacyRsaCompat: protocol.minTlsVersion === 'TLSv1.3'
-          ? false
-          : Boolean(protocol.legacyRsaCompat)
+        minVersion: protocol.minTlsVersion || 'TLSv1.3'
       },
       dot: { enabled: protocol.secureEnabled, port: Number(protocol.dotPort) || 853 },
       doh: { enabled: protocol.secureEnabled, port: Number(protocol.dohPort) || 443 },
@@ -1107,9 +1075,7 @@ async function saveProtocol() {
   saving.protocol = true
   try {
     await saveConfig(patch)
-    const message = protocol.legacyRsaCompat
-      ? 'DNS 协议配置已保存：老旧客户端兼容将在重启服务后完全生效'
-      : 'DNS 协议配置已保存到配置文件并立即生效'
+    const message = 'DNS 协议配置已保存到配置文件并立即生效'
     ElMessage.success(protocol.yianLinkEnabled
       ? message + '；YiANLink 监听需重启服务后生效'
       : message)

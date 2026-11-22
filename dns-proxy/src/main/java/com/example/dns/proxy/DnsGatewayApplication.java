@@ -47,7 +47,7 @@ import com.example.dns.proxy.secure.DoQServer;
 import com.example.dns.proxy.secure.DoTServer;
 import com.example.dns.proxy.secure.TlsMaterial;
 import com.example.dns.proxy.secure.TlsMaterialLoader;
-import com.example.dns.proxy.secure.TlsSecurityPolicy;
+
 import com.example.dns.proxy.yianlink.YiANLinkCrypto;
 import com.example.dns.proxy.yianlink.YiANLinkServer;
 import com.example.dns.upstream.LoadBalanceStrategy;
@@ -57,6 +57,7 @@ import com.example.dns.upstream.UpstreamConfig;
 import com.example.dns.upstream.UpstreamEndpoint;
 import com.example.dns.upstream.UpstreamForwarder;
 import com.example.dns.upstream.UpstreamProtocol;
+
 import com.example.dns.upstream.selector.SequentialSelector;
 import com.example.dns.upstream.routing.DomainRoutingRule;
 import com.example.dns.upstream.selector.UpstreamSelector;
@@ -72,6 +73,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -101,12 +103,44 @@ public final class DnsGatewayApplication implements AutoCloseable {
     /** 发行版代号配套标语：随代号一起更换，仅用于启动横幅展示。 */
     static final String RELEASE_CODENAME_TAGLINE = "Your name lit up my world.";
 
-    /** 全局预测性闸门建议参数。 */
-    private static final int PREDICTIVE_MAX_VIRTUAL_THREADS = 5_000;
-    private static final int PREDICTIVE_MIN_SAFETY_THRESHOLD = 1_000;
-    private static final double PREDICTIVE_MAX_JERK_LIMIT = 16.0;
-    private static final int PREDICTIVE_MIN_PERMITS = 1_000;
-    private static final int PREDICTIVE_DEAD_BAND = 1;
+    /**
+     * 全局预测性闸门许可上限（公式中的 {@code MAX_VIRTUAL_THREADS}，装配常量，非配置项）。
+     *
+     * <p><b>校准记录（版本基线 v1.0.4-Beta1，校准日期 2026-11-22，随 v1.0.4-Beta2 固化）：</b>
+     * 在 {@code -Xmx512m}（堆上限 536870912 B）、Eclipse OpenJ9 VM 21.0.13（{@code gcpolicy:gencon}）
+     * 环境下用三组实测反推 {@code dM/dt = a·λ_miss(t) − r·M(t)}：</p>
+     * <ul>
+     *   <li>实验 A（620 s，4 个完整 120 s 脉冲周期，300 QPS 唯一域名全 miss）：
+     *       {@code a = 469 B/miss}（窗口净增长法 {@code (dM/dt)/λ}，r≈0 假设；各周期
+     *       549/533/401/392 B/miss），{@code λ_miss 峰值 = 267 /s}，
+     *       {@code M_peak = 44.21 MB = 堆上限的 8.6%}，安全裕度
+     *       {@code (堆上限−M_peak)/堆上限 = 91.4%}。</li>
+     *   <li>实验 B（540 s，含 TTL 过期窗口与命中路径对照）：无 miss 窗口的堆包络
+     *       <b>不衰减</b>（斜率 +59635 B/s），过期窗口指数拟合 {@code R² = 0.048}；
+     *       命中路径净驻留 ≈ 46 B/hit（14948 次命中仅 +0.66 MB，GC 波动内），
+     *       young GC 频率 miss : hit = 1.51 : 0.44 每秒。</li>
+     *   <li>实验 C（90 s）：缓存未达 {@code maxEntries} 时 put 路径不回收过期条目，
+     *       过期条目常驻——即 {@code r} 在观测窗口内<b>不可辨识</b>
+     *       （联合最小二乘 {@code R² = 0.011 ≪ 0.8}，属低置信度）。</li>
+     * </ul>
+     *
+     * <p><b>结论：</b>因 {@code r} 不可辨识，{@code M* = a·λ_miss/r} 发散，
+     * {@code N_safe} 无法按稳态方程反解；同时实测 {@code M_peak} 仅占
+     * {@code 0.8·堆上限}（409.6 MB）的 10.8%，即 9.27 倍余量，5000 上限在实测负载下
+     * <b>未被证伪、不构成内存风险</b>。故数值维持 5000（差异无法计算，按数据不足处理）。</p>
+     *
+     * <p><b>待补数据（后续校准再评估 N_safe）：</b>
+     * ① TTL 过期后带低频查询触发的长衰减窗口（≥600 s）以辨识 r；
+     * ② 变 λ 脉冲序列（≥3 档 QPS）以分离 a 与 r（当前 λ 恒定导致共线）；
+     * ③ 生产上游延迟（T≈50 ms）下的 Little's Law 换算（本机 mock T=0.154 ms 不可外推）。</p>
+     *
+     * <p>{@code minSafetyThreshold=1000} 与 {@code maxJerkLimit=16.0} 本次数据不支持调整，保持不变。</p>
+     */
+    static final int PREDICTIVE_MAX_VIRTUAL_THREADS = 5_000;
+    static final int PREDICTIVE_MIN_SAFETY_THRESHOLD = 1_000;
+    static final double PREDICTIVE_MAX_JERK_LIMIT = 16.0;
+    static final int PREDICTIVE_MIN_PERMITS = 1_000;
+    static final int PREDICTIVE_DEAD_BAND = 1;
 
     private final List<Path> configFiles;
     private final Path ruleFilePath;
@@ -180,9 +214,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     : configFiles.get(0);
             configManager.persistTo(persistFile);
             DnsConfig config = configManager.load();
-            // 兼容开关必须在任何 TLS 握手之前应用：JDK 在首次握手时缓存算法禁用约束，
-            // 运行期再改 jdk.tls.disabledAlgorithms 不会生效，故启动阶段立即按配置处理。
-            applyTlsCompatPolicy(config);
+
 
             // 2. 指标采集 + 各传输协议活跃连接追踪
             metrics = new InMemoryMetricsRegistry();
@@ -732,13 +764,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     /** 协议变更：热启停 UDP/TCP/DoT/DoH/DoQ 监听；失败时回滚到上一套已应用配置。 */
     private synchronized void applyServer(DnsConfig config) {
         DnsConfig fallback = appliedConfig;
-        if (fallback != null
-                && fallback.server().tls().legacyRsaCompat() != config.server().tls().legacyRsaCompat()) {
-            System.out.println(config.server().tls().legacyRsaCompat()
-                    ? "[WARN] 已开启老旧客户端兼容：JDK 在首次 TLS 握手后缓存算法禁用约束，"
-                    + "该开关需重启服务后完全生效（关闭则立即生效）"
-                    : "[HOT] 已关闭老旧客户端兼容：服务端不再下发 TLS_RSA_* 套件，立即生效");
-        }
+
         try {
             rebuildTransportServers(config);
             appliedConfig = config;
@@ -900,7 +926,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
     }
 
     private ForwarderBundle buildForwarder(List<DnsConfig.UpstreamEntry> upstreams,
-                                             String strategyRaw, MetricsRegistry metrics) {
+                                             String strategyRaw,
+                                             MetricsRegistry metrics) {
         List<UpstreamEndpoint> endpoints = new ArrayList<>();
         for (DnsConfig.UpstreamEntry entry : upstreams) {
             try {
@@ -974,8 +1001,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         DnsConfig.DohConfig doh = server.doh();
         DnsConfig.DoqConfig doq = server.doq();
         boolean anySecureEnabled = dot.enabled() || doh.enabled() || doq.enabled();
-        // 默认不改动 JDK 安全属性；仅当用户显式开启兼容且确有安全协议启用时才放宽 TLS_RSA_*。
-        applyTlsCompatPolicy(config);
+
         if (!anySecureEnabled) {
             if (!server.hostname().isBlank()) {
                 System.err.println("[WARN] 已配置 server.hostname=" + server.hostname()
@@ -990,18 +1016,17 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     + "。请更换包含该域名的证书（如 Let's Encrypt）或修正 server.hostname");
         }
         String minTlsVersion = server.tls().minVersion();
-        boolean legacyRsaCompat = server.tls().legacyRsaCompat();
         if (dot.enabled()) {
             dotServer = new DoTServer(
                     new InetSocketAddress(server.bindAddress(), dot.port()),
-                    handler, tlsMaterial, connections, minTlsVersion, legacyRsaCompat,
+                    handler, tlsMaterial, connections, minTlsVersion,
                     queryGuard);
             dotServer.start();
         }
         if (doh.enabled()) {
             dohServer = new DoHServer(
                     new InetSocketAddress(server.bindAddress(), doh.port()),
-                    handler, tlsMaterial, doh.path(), connections, minTlsVersion, legacyRsaCompat,
+                    handler, tlsMaterial, doh.path(), connections, minTlsVersion,
                     queryGuard);
             dohServer.start();
         }
@@ -1036,12 +1061,6 @@ public final class DnsGatewayApplication implements AutoCloseable {
         yianLinkServer = server;
     }
 
-    /** 仅在用户显式开启兼容且确有安全协议启用时放宽 TLS_RSA_*；其余情况保持 JDK 默认封杀。 */
-    private static void applyTlsCompatPolicy(DnsConfig config) {
-        DnsConfig.ServerConfig server = config.server();
-        boolean anySecureEnabled = server.dot().enabled() || server.doh().enabled() || server.doq().enabled();
-        TlsSecurityPolicy.applyLegacyRsaCompat(anySecureEnabled && server.tls().legacyRsaCompat());
-    }
 
     private void initWebAdmin(DnsConfig.WebConfig webConfig) {
         if (!webConfig.enabled()) {

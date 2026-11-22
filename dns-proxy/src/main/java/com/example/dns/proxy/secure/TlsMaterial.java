@@ -18,7 +18,7 @@ import org.bouncycastle.asn1.x500.style.BCStyle;
 import org.bouncycastle.asn1.x500.style.IETFUtils;
 
 import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
+
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.cert.CertificateParsingException;
@@ -31,8 +31,8 @@ import java.util.Objects;
 
 /**
  * TLS 材料：已配对校验的私钥与证书链（leaf 在前，全链向后）。
- * 提供内存 PKCS12 KeyStore → KeyManagerFactory → JDK SSLContext 构建，
- * 供 DoT/DoH 服务端使用（纯 Java，不依赖 tcnative/BoringSSL）。
+ * 提供内存 PKCS12 KeyStore → KeyManagerFactory 构建，
+ * 供 TlsPolicy 构建 DoT/DoH 服务端 SslContext 使用（纯 Java，不依赖 tcnative/BoringSSL）。
  */
 public record TlsMaterial(PrivateKey privateKey, List<X509Certificate> certificateChain) {
 
@@ -130,29 +130,7 @@ public record TlsMaterial(PrivateKey privateKey, List<X509Certificate> certifica
     }
 
     /**
-     * 构建 JDK 原生 SSLContext：以本材料构造内存 PKCS12 KeyStore，
-     * 初始化 KeyManagerFactory 后交给 SSLContext（仅存于内存，无落盘）。
-     * 协议仅覆盖 TLSv1.2/TLSv1.3，不修改 JDK 禁用列表。
-     */
-    public SSLContext createSslContext() {
-        return createSslContext(TlsPolicy.TLS_1_2);
-    }
-
-    public SSLContext createSslContext(String minVersion) {
-        try {
-            KeyManagerFactory keyManagerFactory = keyManagerFactory();
-            String contextProtocol = TlsPolicy.TLS_1_3.equals(TlsPolicy.normalize(minVersion))
-                    ? TlsPolicy.TLS_1_3 : "TLS";
-            SSLContext sslContext = SSLContext.getInstance(contextProtocol);
-            sslContext.init(keyManagerFactory.getKeyManagers(), null, null);
-            return sslContext;
-        } catch (Exception e) {
-            throw new TlsMaterialException("构建 SSLContext 失败: " + e.getMessage(), e);
-        }
-    }
-
-    /**
-     * 显式构建 KeyManagerFactory：把「叶证书 + 全部中间证书」按原顺序写入同一个密钥条目。
+     * 显式构建 KeyManagerFactory：把「叶证书 + 全部中间证书」按原顺序存入同一个密钥条目。
      * 服务端使用该 KeyManager 时才会在握手中发送完整证书链；
      * 仅配置叶证书（无中间证书）时客户端通常会报链不完整。
      */

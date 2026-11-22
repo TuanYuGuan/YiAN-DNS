@@ -175,15 +175,15 @@ class DoTServerTest {
     }
 
     @Test
-
     void negotiatesTls12WhenClientRequiresIt() throws Exception {
+        // 显式过渡配置：minVersion=TLSv1.2 时服务端启用 1.2/1.3，仅支持 1.2 的客户端应握手成功
         DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
-                newHandler(), generateTlsMaterial());
+                newHandler(), generateTlsMaterial(), null, "TLSv1.2");
         try {
             server.start();
             try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort(), "TLSv1.2")) {
                 assertEquals("TLSv1.2", socket.getSession().getProtocol(),
-                        "服务端显式声明 TLSv1.2，仅支持 TLSv1.2 的客户端应握手成功");
+                        "显式配置 TLSv1.2 过渡时，仅支持 TLSv1.2 的客户端应握手成功");
             }
         } finally {
             server.stop();
@@ -191,22 +191,54 @@ class DoTServerTest {
     }
 
     @Test
-
-    void dotAlwaysUsesTls12RegardlessOfConfiguredMinVersion() throws Exception {
-        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+    void dotRespectsConfiguredMinVersion() throws Exception {
+        // 配置 TLSv1.3：仅 TLSv1.3 客户端可握手，TLSv1.2 客户端必须被拒绝
+        DoTServer server13 = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
                 newHandler(), generateTlsMaterial(), null, "TLSv1.3");
         try {
-            server.start();
-            int port = server.localAddress().getPort();
-            try (SSLSocket socket = openTrustingSocket(port, "TLSv1.2")) {
-                assertEquals("TLSv1.2", socket.getSession().getProtocol(),
-                        "DoT 必须强制纯 TLSv1.2，即使 server.tls.minVersion 配置为 TLSv1.3");
+            server13.start();
+            int port13 = server13.localAddress().getPort();
+            try (SSLSocket socket = openTrustingSocket(port13, "TLSv1.3")) {
+                assertEquals("TLSv1.3", socket.getSession().getProtocol(),
+                        "minVersion=TLSv1.3 时应以 TLSv1.3 握手");
             }
             assertThrows(Exception.class, () -> {
-                try (SSLSocket ignored = openTrustingSocket(port, "TLSv1.3")) {
+                try (SSLSocket ignored = openTrustingSocket(port13, "TLSv1.2")) {
                     ignored.getOutputStream().write(1);
                 }
-            });
+            }, "minVersion=TLSv1.3 时 TLSv1.2 客户端必须握手失败");
+        } finally {
+            server13.stop();
+        }
+
+        // 配置 TLSv1.2（过渡）：1.2 与 1.3 客户端均可握手，不再强制纯 1.2
+        DoTServer server12 = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial(), null, "TLSv1.2");
+        try {
+            server12.start();
+            int port12 = server12.localAddress().getPort();
+            try (SSLSocket socket = openTrustingSocket(port12, "TLSv1.2")) {
+                assertEquals("TLSv1.2", socket.getSession().getProtocol());
+            }
+            try (SSLSocket socket = openTrustingSocket(port12, "TLSv1.3")) {
+                assertEquals("TLSv1.3", socket.getSession().getProtocol());
+            }
+        } finally {
+            server12.stop();
+        }
+    }
+
+    @Test
+    void dotDefaultsToTls13() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial());
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(
+                    server.localAddress().getPort(), "TLSv1.3")) {
+                assertEquals("TLSv1.3", socket.getSession().getProtocol(),
+                        "DoT 默认（未配置 minVersion）必须以 TLSv1.3 握手");
+            }
         } finally {
             server.stop();
         }
@@ -214,19 +246,22 @@ class DoTServerTest {
 
     @Test
     void ignoresClientAlpnExtension() throws Exception {
-        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
-                newHandler(), generateTlsMaterial());
-        try {
-            server.start();
-            try (SSLSocket socket = openTrustingSocket(
-                    server.localAddress().getPort(), new String[]{"TLSv1.2"}, "dot")) {
-                String negotiated = socket.getApplicationProtocol();
-                assertTrue(negotiated == null || negotiated.isEmpty(),
-                        "DoT 必须彻底忽略客户端 ALPN 扩展，不得协商任何协议: " + negotiated);
-                assertEquals("TLSv1.2", socket.getSession().getProtocol());
+        // 默认 TLSv1.3 与过渡 TLSv1.2 配置下都必须禁用 ALPN（RFC 7858 契约）
+        for (String minVersion : new String[]{"TLSv1.3", "TLSv1.2"}) {
+            DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                    newHandler(), generateTlsMaterial(), null, minVersion);
+            try {
+                server.start();
+                try (SSLSocket socket = openTrustingSocket(
+                        server.localAddress().getPort(), new String[0], "h2", "dot")) {
+                    String negotiated = socket.getApplicationProtocol();
+                    assertTrue(negotiated == null || negotiated.isEmpty(),
+                            "DoT 必须彻底忽略客户端 ALPN 扩展，不得协商任何协议"
+                                    + "（minVersion=" + minVersion + "）: " + negotiated);
+                }
+            } finally {
+                server.stop();
             }
-        } finally {
-            server.stop();
         }
     }
 
@@ -238,8 +273,8 @@ class DoTServerTest {
             server.start();
             // 客户端 SNI 不在证书 SAN 中：服务端不得做任何 SNI 校验，必须照常下发当前证书
             try (SSLSocket socket = openTrustingSocketWithSni(
-                    server.localAddress().getPort(), "TLSv1.2", "not-in-cert.example.org")) {
-                assertEquals("TLSv1.2", socket.getSession().getProtocol());
+                    server.localAddress().getPort(), "TLSv1.3", "not-in-cert.example.org")) {
+                assertEquals("TLSv1.3", socket.getSession().getProtocol());
                 X509Certificate leaf = (X509Certificate) socket.getSession().getPeerCertificates()[0];
                 assertTrue(leaf.getSubjectX500Principal().getName().contains("CN=localhost"),
                         "任何 SNI（含证书未覆盖的域名）都应下发当前证书: "
@@ -300,7 +335,7 @@ class DoTServerTest {
                 1, 1, 8.0, 1, 1, 0, () -> 0)) {
             DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
                     SecureDnsTestSupport.newBlockingHandler(entered, release),
-                    generateTlsMaterial(), null, "TLSv1.2", false, guard);
+                    generateTlsMaterial(), null, "TLSv1.2", guard);
             try {
                 server.start();
                 try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {

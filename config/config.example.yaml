@@ -13,8 +13,9 @@ server:
   tls:                      # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）
     certFile: TLS/fullchain.pem   # PEM 全链证书
     keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
-    minVersion: TLSv1.2           # 最低 TLS 版本：TLSv1.2 / TLSv1.3（不支持 TLSv1/TLSv1.1）
-    legacyRsaCompat: false        # 兼容老旧客户端（默认关闭）：仅 TLSv1.2 时有效，开启需重启生效
+    minVersion: TLSv1.3           # DoT/DoH 最低 TLS 版本：默认 TLSv1.3；老客户端过渡可降为 TLSv1.2
+                                  # （仅 TLSv1.2/1.3，不支持 TLSv1/TLSv1.1；DoQ 固定 TLSv1.3 不受此影响）
+
   dot:                      # DNS over TLS（RFC 7858）
     enabled: false
     port: 853
@@ -33,11 +34,12 @@ yianlink:                   # YiAN-Link 私有应用层传输（仅搬运加密 
 
 upstreams:                  # 上游 DNS
   - address: 223.5.5.5      # 阿里 DNS
-    protocol: UDP           # UDP / TCP / DOT / DOH
+    protocol: UDP           # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
   - address: 119.29.29.29   # 腾讯 DNSPod
     protocol: UDP
   - address: 1.1.1.1        # Cloudflare DoT
     protocol: DOT
+
 
 upstream:                   # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
   strategy: ROUND_ROBIN     # ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求

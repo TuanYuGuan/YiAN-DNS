@@ -49,6 +49,7 @@ public final class ConfigUpstreamProvider implements DnsUpstreamProvider {
             case TCP -> com.example.dns.plugin.UpstreamProtocol.TCP;
             case DOT -> com.example.dns.plugin.UpstreamProtocol.DOT;
             case DOH -> com.example.dns.plugin.UpstreamProtocol.DOH;
+
         };
     }
 

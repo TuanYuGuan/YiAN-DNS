@@ -50,6 +50,7 @@ class WebAdminServerTest {
     Path tempDir;
 
     private WebAdminServer server;
+    private DnsConfigManager configManager;
     private QueryLogService queryLog;
     private InMemoryMetricsRegistry metrics;
     private PerformanceMetrics performanceMetrics;
@@ -62,7 +63,7 @@ class WebAdminServerTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        DnsConfigManager configManager = DnsConfigManager.fromFiles();
+        configManager = DnsConfigManager.fromFiles();
         configManager.load();
         queryLog = QueryLogService.inMemory(1000);
         metrics = new InMemoryMetricsRegistry();

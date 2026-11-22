@@ -1,17 +1,17 @@
 简体中文 | [English](README_en.md) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki)
 
 
-# 易安云网联DNS网关系统(YiANDNS)（v1.0.4-Beta1 Marhaba）
+# 易安云网联DNS网关系统(YiANDNS)（v1.0.4-Beta2 Marhaba）
 
 企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 与 YiAN-Link 加密传输、广告/追踪域名过滤、客户端分组策略与域名分流（Split DNS）、频率感知动态 TTL 缓存、多上游负载均衡/趋势预测/并行请求与熔断降级、查询日志与首页性能监控、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：v1.0.4-Beta1 Marhaba
+- **版本**：v1.0.4-Beta2 Marhaba
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
 ## 发行版代号
 
-- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **Marhaba**；当前版本 `v1.0.4-Beta1 Marhaba`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.4-Beta1`（语义版本规范不允许空格与引号）。
+- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **Marhaba**；当前版本 `v1.0.4-Beta2 Marhaba`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.4-Beta2`（语义版本规范不允许空格与引号）。
 
 ---
 
@@ -22,7 +22,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.4-Beta1.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.4-Beta2.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -31,7 +31,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta2.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -47,7 +47,7 @@ nslookup baidu.com 127.0.0.1
 | 入口 | 地址 | 说明 |
 |------|------|------|
 | DNS 数据面 | `0.0.0.0:53`（UDP + TCP） | 示例配置默认端口，可改为任意未占用端口 |
-| 安全传输 | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | 按需启用（见配置 `server.dot/doh/doq`、`yianlink`），证书放运行目录 `TLS/`；DoT 固定纯 TLS 1.2 且不协商 ALPN，DoH 默认仅 TLS 1.2/1.3 + 现代 ECDHE/AEAD 套件；默认不修改 JDK 安全属性，仅当显式开启 `server.tls.legacyRsaCompat` 时才临时放宽 TLS_RSA_*（SSLv3/TLSv1/TLSv1.1 始终封杀）；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示；YiAN-Link 为私有加密传输（AES-256-GCM + PSK），按协议前缀 `YIANLINK` 计入监控面板 |
+| 安全传输 | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | 按需启用（见配置 `server.dot/doh/doq`、`yianlink`），证书放运行目录 `TLS/`；DoT/DoH 最低 TLS 版本可配（默认 TLSv1.3，老客户端过渡可降 TLSv1.2），DoT 不协商 ALPN，任何版本下仅下发现代 ECDHE/AEAD 套件；不修改 JDK 安全属性（SSLv3/TLSv1/TLSv1.1 始终封杀）；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示；YiAN-Link 为私有加密传输（AES-256-GCM + PSK），按协议前缀 `YIANLINK` 计入监控面板 |
 | Web 管理 | http://127.0.0.1:8080 | 默认账号 `admin` / `admin`，登录页 `/index.html` |
 | 查询日志 | `data/querylog/` | JSONL 按天轮转文件 |
 
@@ -60,7 +60,7 @@ nslookup baidu.com 127.0.0.1
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.0.4-Beta1.jar [配置文件路径]
+java -jar dns-proxy-1.0.4-Beta2.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -88,12 +88,10 @@ server:              # DNS 监听
   tls:               # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）
     certFile: TLS/fullchain.pem   # PEM 全链证书
     keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
-    minVersion: TLSv1.2           # DoH 最低 TLS 版本：TLSv1.2（默认）/ TLSv1.3（最高安全）
-                                  # DoT 固定纯 TLSv1.2 且彻底禁用 ALPN（不受本项影响）；DoQ 固定 TLS 1.3
+    minVersion: TLSv1.3           # DoT/DoH 最低 TLS 版本：TLSv1.3（默认）/ TLSv1.2（老客户端过渡）
+                                  # 仅下发现代 ECDHE/AEAD 套件；DoT 不协商 ALPN；DoQ 固定 TLS 1.3
                                   # 所有协议均不支持已淘汰的 TLSv1/TLSv1.1
-    legacyRsaCompat: false        # 兼容老旧客户端（默认 false）：开启后额外下发 TLS_RSA_* 并放宽
-                                  # JDK 禁用列表，仅建议用于无法升级的老设备；SSLv3/TLSv1/TLSv1.1
-                                  # 始终封杀。需 TLSv1.2；开启需重启服务完全生效，关闭立即生效
+
   dot:               # DNS over TLS（RFC 7858），默认禁用
     enabled: false
     port: 853
@@ -159,6 +157,13 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 ```
 
 > **配置持久化**：Web 管理端保存的设置先做整体校验，通过后按扩展名（YAML/JSON）原子写回启动时使用的配置文件，再切换运行期配置；写盘失败则本次保存整体不生效，不会出现"重启后设置丢失"。多配置文件合并启动时，写回第一个源文件。
+
+### TLS 版本与老设备兼容
+
+- **默认 TLSv1.3**：DoT 与 DoH 的 `server.tls.minVersion` 默认 `TLSv1.3`，仅与 TLS 1.3 客户端协商；DoQ 依 RFC 9250 固定 TLS 1.3。
+- **老客户端过渡**：确需接入仅支持 TLS 1.2 的旧设备时，将 `minVersion` 显式降为 `TLSv1.2`（服务端同时启用 1.2/1.3）。该配置只放宽版本下限，**不会**引入弱套件——任何版本下都只下发现代 ECDHE/AEAD 套件。
+- **不支持的客户端**：仅实现 `TLS_RSA_*` 静态 RSA 密钥交换（无前向保密）或仅 CBC 套件的遗留客户端一律无法握手，且不计划兼容；此类设备建议改走 DoH（HTTPS 组件通常套件更全）或升级系统 TLS 组件。
+- **DoT 契约**：DoT 始终不协商 ALPN（RFC 7858），与 minVersion 配置无关；SSLv3/TLSv1/TLSv1.1 在任何配置下均被拒绝。
 
 ---
 
@@ -248,7 +253,7 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.4-Beta1
+Implementation-Version: 1.0.4-Beta2
 ```
 ---
 

@@ -30,8 +30,7 @@ final class ConfigMapping {
         DnsConfig.TlsConfig tlsConfig = new DnsConfig.TlsConfig(
                 tls.getString("certFile", defaults.server().tls().certFile()),
                 tls.getString("keyFile", defaults.server().tls().keyFile()),
-                tls.getString("minVersion", defaults.server().tls().minVersion()),
-                tls.getBoolean("legacyRsaCompat", defaults.server().tls().legacyRsaCompat()));
+                tls.getString("minVersion", defaults.server().tls().minVersion()));
         ConfigNode dot = server.node("dot");
         DnsConfig.DotConfig dotConfig = new DnsConfig.DotConfig(
                 dot.getBoolean("enabled", defaults.server().dot().enabled()),
