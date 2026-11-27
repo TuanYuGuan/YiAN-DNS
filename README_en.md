@@ -12,17 +12,21 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus Yi
 
 - Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.1.0-Beta3 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.1.0-Beta3` (spaces and quotes are not permitted in semantic versions).
 
+---
+
+## Software Privacy Policy
+
 YiANDNS firmly believes that the evolution of underlying network infrastructure cannot advance without data feedback from real-world environments. To continuously optimize the performance of its "Calculus-based Adaptive Scheduling Algorithm" and "Temperature-Aware Caching" under complex networks, YiANDNS ships with a minimalist Telemetry module.
 
-We promise: no DNS query records, IP addresses, or plaintext hardware identifiers are ever collected. All reported data undergoes strict one-way SHA-256 anonymization and is used solely for system performance diagnostics and algorithm tuning.
+> **Our commitment**: no DNS query records, IP addresses, or plaintext hardware identifiers are ever collected. All reported data undergoes strict one-way SHA-256 anonymization and is used solely for system performance diagnostics and algorithm tuning.
 
 Grounded in the sustainable development of the open-source ecosystem and its commercial licensing model, YiANDNS applies differentiated telemetry policies across editions:
 
-**Community Edition**
+### Community Edition
 
 As the cornerstone of the open-source ecosystem, the Community Edition has anonymous telemetry enabled by default and it cannot be turned off. Every anonymous report you send directly helps YiANDNS validate its underlying mathematical models, fix latent bugs, and drive the collective evolution of the entire open-source community.
 
-**Commercial / Enterprise Edition**
+### Commercial / Enterprise Edition
 
 For enterprise users with the most stringent data-isolation requirements, the Commercial Edition fully supports one-click telemetry disablement. With a commercial license in place, you can freely control reporting behavior in the configuration file, meeting the strictest intranet security and compliance-audit requirements.
 
