@@ -37,7 +37,15 @@ public final class PropertiesConfigLoader implements ConfigLoader {
         var server = new DnsConfig.ServerConfig(
                 props.getProperty("server.bindAddress", "0.0.0.0"),
                 Integer.parseInt(props.getProperty("server.udpPort", "53")),
-                Integer.parseInt(props.getProperty("server.tcpPort", "53")));
+                Integer.parseInt(props.getProperty("server.tcpPort", "53")),
+                0,
+                "",
+                DnsConfig.TlsConfig.defaults(),
+                DnsConfig.DotConfig.defaults(),
+                DnsConfig.DohConfig.defaults(),
+                DnsConfig.DoqConfig.defaults(),
+                true,
+                Boolean.parseBoolean(props.getProperty("server.ipv6Enabled", "false")));
         List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
         String upstreamsValue = props.getProperty("upstreams", "");
         for (String item : upstreamsValue.split(",")) {
@@ -50,10 +58,13 @@ public final class PropertiesConfigLoader implements ConfigLoader {
                 Boolean.parseBoolean(props.getProperty("cache.enabled", "true")),
                 Integer.parseInt(props.getProperty("cache.maxEntries", "100000")),
                 Long.parseLong(props.getProperty("cache.defaultTtlSeconds", "300")));
+        // v1.1.0-Beta3：queryLog.path / queryLog.retentionDays 随 JSONL 通道弃用，
+        // 此处静默忽略不再读取（不报错）；解析日志保留时长统一由
+        // storage.queryLogRetention（SQLite）控制，properties 源未提供该项时用默认值。
         var logging = new DnsConfig.LoggingConfig(
                 Boolean.parseBoolean(props.getProperty("queryLog.enabled", "true")),
-                props.getProperty("queryLog.path", "data/querylog"),
-                Integer.parseInt(props.getProperty("queryLog.retentionDays", "7")));
+                "INFO", 100_000, 8_192,
+                DnsConfig.LoggingConfig.DEFAULT_STATS_RETENTION_HOURS);
         var web = new DnsConfig.WebConfig(
                 Boolean.parseBoolean(props.getProperty("web.enabled", "true")),
                 props.getProperty("web.bindAddress", "127.0.0.1"),

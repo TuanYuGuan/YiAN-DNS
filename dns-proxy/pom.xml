@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>1.0.4-Beta2</version>
+        <version>1.1.0-Beta3</version>
     </parent>
     <artifactId>dns-proxy</artifactId>
     <name>DNS Proxy</name>
@@ -36,6 +36,11 @@
             <groupId>com.example.dns</groupId>
             <artifactId>cache</artifactId>
         </dependency>
+        <!-- 本地 Zone 权威解析：缓存未命中后、Split DNS/上游转发前拦截 -->
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>local-zone</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.example.dns</groupId>
             <artifactId>logging</artifactId>
@@ -47,6 +52,15 @@
         <dependency>
             <groupId>com.example.dns</groupId>
             <artifactId>config</artifactId>
+        </dependency>
+        <!-- SQLite 持久化：统计数据/解析日志/操作日志异步落盘、保留期清理与重启恢复 -->
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>storage-sqlite</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.xerial</groupId>
+            <artifactId>sqlite-jdbc</artifactId>
         </dependency>
         <dependency>
             <groupId>com.example.dns</groupId>

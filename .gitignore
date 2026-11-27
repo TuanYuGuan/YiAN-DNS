@@ -7,4 +7,11 @@ data/
 *.iml
 .vscode/
 .m2/
-web-admin/src/main/resources/static/assets/
+web-admin/src/main/resources/static/assets/# 本地运行时配置（可能包含 web.adminPassword / 上游凭据），禁止入库
+config/config.yaml
+# TLS 证书与私钥（DoT/DoH/DoQ 部署材料）
+TLS/
+*.pem
+*.key
+*.p12
+*.jks

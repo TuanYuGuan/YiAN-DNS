@@ -14,6 +14,7 @@ package com.example.dns.proxy.secure;
 
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
+import com.example.dns.proxy.ListenBinding;
 import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import net.luminis.quic.QuicConnection;
 import net.luminis.quic.QuicStream;
@@ -104,9 +105,11 @@ public final class DoQServer implements SecureDnsServer {
         requireRsaPrivateKey();
         byte[] certificatePem = toCertificatePem(tlsMaterial.certificateChain());
         byte[] privateKeyPem = toPrivateKeyPem(tlsMaterial.privateKey());
+        // Kwik 的 Receiver 直接使用本 socket 收发（receive + send(packet)），地址族对 Kwik 透明，
+        // IPv6 双栈与 JDK UDP 同走“unbound → IPV6_V6ONLY=false → bind”三步；IPv4 行为不变。
         try {
-            serverSocket = new DatagramSocket(bindAddress);
-        } catch (SocketException e) {
+            serverSocket = ListenBinding.openDatagramSocket(bindAddress);
+        } catch (IOException e) {
             throw new DnsGatewayApplication.PortInUseException(
                     "DoQ", bindAddress.getPort(), e);
         }

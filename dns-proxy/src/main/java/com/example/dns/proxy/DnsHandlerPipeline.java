@@ -33,9 +33,13 @@ import com.example.dns.plugin.DnsRequestFilter;
 import com.example.dns.plugin.DnsResponseFilter;
 import com.example.dns.plugin.RequestFilterDecision;
 import com.example.dns.plugin.ResponseFilterDecision;
+import com.example.dns.storage.ErrorLogService;
+import com.example.dns.storage.SlowLogService;
+import com.example.dns.zone.ZoneResolver;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -57,10 +61,22 @@ public final class DnsHandlerPipeline {
     private final FilterEngine filterEngine;
     private volatile DnsCache cache;
     private volatile Function<DnsRequest, CompletionStage<DnsResponse>> resolver;
+    /**
+     * 本地 Zone 权威解析入口：缓存未命中后、Split DNS/上游转发前拦截。
+     * 为 null 表示未启用；内部快照由 ZoneManager 负责热替换，本字段本身无需重建。
+     */
+    private volatile ZoneResolver zoneResolver;
     private final List<DnsRequestFilter> requestFilters;
     private final List<DnsResponseFilter> responseFilters;
     private final QueryLogWriter queryLogWriter;
     private final MetricsRegistry metrics;
+    /**
+     * 慢日志入口：命中时只投递 {@code SlowLogRecord} 轻量记录（域名/类型/耗时/时间/客户端 IP），
+     * 后台线程异步落盘；为 null 表示未启用 SQLite。
+     */
+    private volatile SlowLogService slowLogService;
+    /** 错误日志入口：上游失败等异常按阈值异步落盘；为 null 表示未启用。 */
+    private volatile ErrorLogService errorLogService;
 
     public DnsHandlerPipeline(
             FilterEngine filterEngine,
@@ -87,6 +103,37 @@ public final class DnsHandlerPipeline {
     /** 运行期热替换上游解析器（重建 UpstreamForwarder 后由网关调用）。 */
     public void updateResolver(Function<DnsRequest, CompletionStage<DnsResponse>> newResolver) {
         this.resolver = newResolver;
+    }
+
+    /**
+     * 注入/替换本地 Zone 解析器；传 null 表示关闭本地权威解析。
+     *
+     * <p>Zone 数据本身的热更新由 {@link ZoneResolver} 背后的 {@code ZoneManager}
+     * 通过 volatile 快照完成，不需要重新注入本字段。</p>
+     */
+    public void setZoneResolver(ZoneResolver newZoneResolver) {
+        this.zoneResolver = newZoneResolver;
+    }
+
+    /**
+     * 注入慢日志服务（SQLite 启用时由网关调用）；传 null 表示关闭慢日志采集。
+     *
+     * <p>热路径只在 {@link #finish} 中做一次阈值比较 + 非阻塞入队，
+     * 不在这里做任何 IO。</p>
+     *
+     * @param service 慢日志服务
+     */
+    public void setSlowLogService(SlowLogService service) {
+        this.slowLogService = service;
+    }
+
+    /**
+     * 注入错误日志服务（SQLite 启用时由网关调用）；传 null 表示关闭错误日志采集。
+     *
+     * @param service 错误日志服务
+     */
+    public void setErrorLogService(ErrorLogService service) {
+        this.errorLogService = service;
     }
 
     public CompletionStage<DnsResponse> handle(DnsExchange exchange) {
@@ -144,8 +191,20 @@ public final class DnsHandlerPipeline {
         if (cached != null) {
             metrics.incrementCounter("dns.query.cache.hit");
             DnsResponse hit = new DnsResponse(current.id(), cached.rcode(), cached.answers(),
-                    true, cached.upstreamAddress(), 0);
+                    true, cached.upstreamAddress(), 0, cached.authoritative());
             return CompletableFuture.completedFuture(finish(exchange, current, hit, start));
+        }
+
+        // 本地 Zone 权威解析：位于缓存未命中之后、Split DNS/上游转发之前。
+        // 命中即直接返回（AA=1），不再进入 forwarder 的域名分流与上游调度。
+        if (zoneResolver != null) {
+            Optional<DnsResponse> zone = zoneResolver.resolve(current);
+            if (zone.isPresent()) {
+                metrics.incrementCounter("dns.query.zone.hit");
+                return CompletableFuture.completedFuture(
+                        finish(exchange, current, zone.get(), start));
+            }
+            metrics.incrementCounter("dns.query.zone.miss");
         }
 
         return resolver.apply(current)
@@ -155,8 +214,11 @@ public final class DnsHandlerPipeline {
                     }
                     return finish(exchange, current, response, start);
                 })
-                .exceptionally(ex -> finish(exchange, current,
-                        DnsResponse.error(current.id(), DnsErrorCode.UPSTREAM_FAILURE), start));
+                .exceptionally(ex -> {
+                    recordUpstreamFailure(current, ex);
+                    return finish(exchange, current,
+                            DnsResponse.error(current.id(), DnsErrorCode.UPSTREAM_FAILURE), start);
+                });
     }
 
     /**
@@ -274,7 +336,8 @@ public final class DnsHandlerPipeline {
         }
         DnsResponse enriched = new DnsResponse(
                 response.requestId(), response.rcode(), response.answers(),
-                response.fromCache(), response.upstreamAddress(), elapsed);
+                response.fromCache(), response.upstreamAddress(), elapsed,
+                response.authoritative());
         for (DnsResponseFilter filter : responseFilters) {
             ResponseFilterDecision decision = filter.filter(request, enriched);
             if (decision instanceof ResponseFilterDecision.Drop) {
@@ -287,6 +350,13 @@ public final class DnsHandlerPipeline {
             }
         }
         exchange.setResponse(enriched);
+        // 慢日志：热路径只读一次阈值 AtomicReference + 非阻塞 offer，绝不同步写盘。
+        // 只传五个标量，不把 DnsRequest/DnsResponse/报文缓冲区放入队列。
+        SlowLogService slow = slowLogService;
+        if (slow != null) {
+            slow.maybeRecord(startMs, request.clientAddress(), request.normalizedQname(),
+                    request.qtype().name(), elapsed);
+        }
         if (queryLogWriter != null) {
             Object rule = exchange.attribute(ATTR_MATCHED_RULE);
             Object blockedFlag = exchange.attribute(ATTR_BLOCKED);
@@ -299,6 +369,44 @@ public final class DnsHandlerPipeline {
                     transport, answersSummary(enriched.answers())));
         }
         return enriched;
+    }
+
+    /**
+     * 上游失败时记录一条错误日志；只提取异常类名与短消息，不保存堆栈或响应对象。
+     *
+     * @param request 当前查询
+     * @param error   CompletableFuture 包装的异常
+     */
+    private void recordUpstreamFailure(DnsRequest request, Throwable error) {
+        ErrorLogService service = errorLogService;
+        if (service == null) {
+            return;
+        }
+        Throwable cause = unwrapCompletion(error);
+        String message = "upstream failure: " + request.normalizedQname()
+                + " " + request.qtype().name()
+                + " - " + abbreviate(cause.getMessage(), 512);
+        service.error(cause.getClass().getSimpleName(), message);
+    }
+
+    /** 剥离 CompletionException/ExecutionException 包装，取根因。 */
+    private static Throwable unwrapCompletion(Throwable error) {
+        Throwable current = error;
+        while ((current instanceof java.util.concurrent.CompletionException
+                || current instanceof java.util.concurrent.ExecutionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
+    }
+
+    /** 字符串截断：错误消息落盘前限制长度。 */
+    private static String abbreviate(String value, int max) {
+        if (value == null) {
+            return "";
+        }
+        String trimmed = value.trim();
+        return trimmed.length() <= max ? trimmed : trimmed.substring(0, max) + "...";
     }
 
     /** 应答记录摘要：每条 "TYPE value"，以 "; " 分隔；无应答返回空串。 */

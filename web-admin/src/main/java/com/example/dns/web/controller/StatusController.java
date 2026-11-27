@@ -65,7 +65,9 @@ public final class StatusController {
                 config.cache().maxEntries(),
                 cache == null ? 0 : cache.size(),
                 config.logging().queryLogEnabled(),
-                config.logging().storageType(),
+                // v1.1.0-Beta3：JSONL/MEMORY 通道已移除，查询日志唯一持久化实现为 SQLite；
+                // 字段值固定 "SQLITE" 保留给旧前端消费方（StatusDto.queryLogStorageType）
+                "SQLITE",
                 webEnabled,
                 webBindAddress,
                 webPort,

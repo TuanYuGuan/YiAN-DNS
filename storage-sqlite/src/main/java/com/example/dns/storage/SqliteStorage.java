@@ -1,0 +1,316 @@
+/*
+ * Copyright (c) 2026 TunaYuGuan(王冠捷)
+ * 易安云网联DNS网关系统(YiANDNS) is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+package com.example.dns.storage;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * SQLite 连接管理与 schema 生命周期（单文件库，默认 {@code <dataDir>/yiandns.db}）。
+ * <p>
+ * 设计与雷区规避：
+ * <ul>
+ *   <li><b>WAL 模式</b>：连接初始化即执行 {@code PRAGMA journal_mode=WAL}，
+ *       提升读写并发；{@code busy_timeout=5000} 兜底瞬时 {@code SQLITE_BUSY}；</li>
+ *   <li><b>增量空间回收</b>：新库直接 {@code auto_vacuum=INCREMENTAL}；
+ *       旧库若为 {@code auto_vacuum=NONE} 会先改属性并执行一次 {@code VACUUM} 使其生效，
+ *       之后清理任务可用 {@code PRAGMA incremental_vacuum}；</li>
+ *   <li><b>写并发保护</b>：JDBC {@link Connection} 非线程安全，且 SQLite 同库写互斥，
+ *       所有数据库访问统一经过一把 {@link ReentrantLock}；写操作在锁内包一层事务
+ *       （{@code autoCommit=false} → 提交，异常回滚）；</li>
+ *   <li><b>自动建表</b>：构造时以 {@code CREATE TABLE IF NOT EXISTS} 建立
+ *       statistics / query_logs / audit_logs 三张表及时间戳索引，无需外部 SQL 脚本。</li>
+ * </ul>
+ * 本类不负责 DNS 查询热路径——调用方必须是后台刷盘线程／管理面线程。
+ */
+public final class SqliteStorage implements AutoCloseable {
+
+    /** 统计聚合表：metric_name 唯一，UPSERT 覆盖，updated_at 供清理。 */
+    static final String DDL_STATISTICS = """
+            CREATE TABLE IF NOT EXISTS statistics (
+                metric_name TEXT PRIMARY KEY,
+                metric_value REAL NOT NULL,
+                updated_at INTEGER NOT NULL
+            )""";
+
+    /** 解析日志表：timestamp 为 epoch 毫秒，冗余列支持重启回填完整重建条目。 */
+    static final String DDL_QUERY_LOGS = """
+            CREATE TABLE IF NOT EXISTS query_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                client_ip TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                type TEXT NOT NULL,
+                rcode TEXT NOT NULL,
+                elapsed_ms INTEGER NOT NULL,
+                matched_rule TEXT NOT NULL DEFAULT '',
+                blocked INTEGER NOT NULL DEFAULT 0,
+                cached INTEGER NOT NULL DEFAULT 0,
+                upstream TEXT NOT NULL DEFAULT '',
+                protocol TEXT NOT NULL DEFAULT '',
+                answers TEXT NOT NULL DEFAULT ''
+            )""";
+
+    /** 操作日志表：记录谁在什么时间、从哪里修改了什么配置/登录行为。 */
+    static final String DDL_AUDIT_LOGS = """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                client_ip TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                details TEXT NOT NULL DEFAULT ''
+            )""";
+
+    /** 错误日志表：系统异常、上游连接失败、解析报错等。 */
+    static final String DDL_ERROR_LOGS = """
+            CREATE TABLE IF NOT EXISTS error_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                level TEXT NOT NULL,
+                exception_class TEXT NOT NULL DEFAULT '',
+                message TEXT NOT NULL
+            )""";
+
+    /** 运行日志表：服务启动/停止、网络监听状态、热更新触发等。 */
+    static final String DDL_RUNTIME_LOGS = """
+            CREATE TABLE IF NOT EXISTS runtime_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT ''
+            )""";
+
+    /** 慢日志表：只存域名/类型/耗时/时间/客户端 IP 五个核心字段。 */
+    static final String DDL_SLOW_LOGS = """
+            CREATE TABLE IF NOT EXISTS slow_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                client_ip TEXT NOT NULL DEFAULT '',
+                domain TEXT NOT NULL,
+                type TEXT NOT NULL,
+                elapsed_ms INTEGER NOT NULL
+            )""";
+
+    private static final String[] DDL_INDEXES = {
+            "CREATE INDEX IF NOT EXISTS idx_statistics_updated_at ON statistics(updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_query_logs_timestamp ON query_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_error_logs_timestamp ON error_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_runtime_logs_timestamp ON runtime_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_slow_logs_timestamp ON slow_logs(timestamp)"
+    };
+
+    private final Path dbFile;
+    private final Connection connection;
+    private final ReentrantLock ioLock = new ReentrantLock();
+
+    private SqliteStorage(Path dbFile, Connection connection) {
+        this.dbFile = dbFile;
+        this.connection = connection;
+    }
+
+    /**
+     * 打开（或创建）数据库并完成 PRAGMA 调优与自动建表/建索引。
+     *
+     * @param dbFile 数据库文件路径（父目录不存在时自动创建）
+     * @return 已就绪的存储实例；调用方负责 close()
+     * @throws IOException  目录创建失败
+     * @throws SQLException 连接、PRAGMA 或 DDL 失败（驱动缺失时同样在此抛出）
+     */
+    public static SqliteStorage open(Path dbFile) throws IOException, SQLException {
+        Path parent = dbFile.toAbsolutePath().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        boolean fresh = !Files.exists(dbFile);
+        Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbFile.toAbsolutePath());
+        SqliteStorage storage = new SqliteStorage(dbFile, conn);
+        try {
+            storage.initialize(fresh);
+        } catch (SQLException | RuntimeException e) {
+            try {
+                conn.close();
+            } catch (SQLException ignored) {
+            }
+            throw e;
+        }
+        return storage;
+    }
+
+    /** PRAGMA 序列 + 建表建索引；失败向上抛出由装配层降级处理。 */
+    private void initialize(boolean fresh) throws SQLException {
+        ioLock.lock();
+        try (Statement st = connection.createStatement()) {
+            st.execute("PRAGMA journal_mode=WAL");
+            st.execute("PRAGMA busy_timeout=5000");
+            st.execute("PRAGMA synchronous=NORMAL");
+            if (!fresh) {
+                int autoVacuum = currentAutoVacuum(st);
+                if (autoVacuum != 2) {
+                    // 已存在的旧库：改属性后必须 VACUUM 重建才生效（库此时通常很小）
+                    st.execute("PRAGMA auto_vacuum=INCREMENTAL");
+                    st.execute("VACUUM");
+                }
+            } else {
+                st.execute("PRAGMA auto_vacuum=INCREMENTAL");
+            }
+            st.execute(DDL_STATISTICS);
+            st.execute(DDL_QUERY_LOGS);
+            st.execute(DDL_AUDIT_LOGS);
+            st.execute(DDL_ERROR_LOGS);
+            st.execute(DDL_RUNTIME_LOGS);
+            st.execute(DDL_SLOW_LOGS);
+            // v1.1.0-Beta3 旧库迁移：audit_logs 缺少 client_ip 时补列（幂等）
+            ensureColumn(st, "audit_logs", "client_ip", "TEXT NOT NULL DEFAULT ''");
+            for (String index : DDL_INDEXES) {
+                st.execute(index);
+            }
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    /**
+     * 幂等补列：读取 {@code PRAGMA table_info} 判断列是否存在，不存在才 ALTER。
+     * 表名/列名均为内部常量，不接受外部输入。
+     *
+     * @param statement 已打开的语句句柄
+     * @param table     表名
+     * @param column    列名
+     * @param definition 列定义（如 {@code TEXT NOT NULL DEFAULT ''}）
+     * @throws SQLException PRAGMA 或 ALTER 失败
+     */
+    private static void ensureColumn(Statement statement, String table, String column,
+                                     String definition) throws SQLException {
+        boolean exists = false;
+        try (ResultSet rs = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) {
+                if (column.equalsIgnoreCase(rs.getString("name"))) {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        if (!exists) {
+            statement.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+        }
+    }
+
+    private static int currentAutoVacuum(Statement st) throws SQLException {
+        try (ResultSet rs = st.executeQuery("PRAGMA auto_vacuum")) {
+            return rs.next() ? rs.getInt(1) : 0;
+        }
+    }
+
+    /**
+     * 写事务：锁内执行任务并提交；任务抛出任何异常即回滚并原样传播。
+     *
+     * @param task 持有已开启事务的连接的写操作
+     * @param <T>  返回值类型
+     * @return 任务返回值
+     * @throws SQLException 连接/提交/回滚失败
+     */
+    public <T> T executeWrite(SqlTask<T> task) throws SQLException {
+        ioLock.lock();
+        try {
+            connection.setAutoCommit(false);
+            try {
+                T result = task.apply(connection);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException e) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackFailure) {
+                    e.addSuppressed(rollbackFailure);
+                }
+                throw e;
+            } finally {
+                connection.setAutoCommit(true);
+            }
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    /**
+     * 只读访问：与写共用同一连接与锁（JDBC Connection 非线程安全；
+     * 读发生在管理面/后台线程，频率低，串行无碍）。
+     *
+     * @param task 读查询
+     * @param <T>  返回值类型
+     * @return 任务返回值
+     * @throws SQLException 查询失败
+     */
+    public <T> T executeRead(SqlTask<T> task) throws SQLException {
+        ioLock.lock();
+        try {
+            return task.apply(connection);
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    /**
+     * 空间回收：优先 {@code PRAGMA incremental_vacuum}（auto_vacuum=INCREMENTAL 生效时），
+     * 无效时回退整库 {@code VACUUM}。清理任务每小时调用。
+     *
+     * @return 实际执行的回收方式描述（供日志）
+     */
+    public String vacuumOrIncremental() throws SQLException {
+        ioLock.lock();
+        try (Statement st = connection.createStatement()) {
+            int autoVacuum = currentAutoVacuum(st);
+            if (autoVacuum == 2) {
+                st.execute("PRAGMA incremental_vacuum");
+                return "incremental_vacuum";
+            }
+            st.execute("VACUUM");
+            return "vacuum";
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    /** 数据库文件路径。 */
+    public Path dbFile() {
+        return dbFile;
+    }
+
+    /** 关闭连接（调用方须保证后台写线程已停止并向队列排空）。 */
+    @Override
+    public void close() {
+        ioLock.lock();
+        try {
+            connection.close();
+        } catch (SQLException ignored) {
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    /** 以连接为输入、可抛 SQLException 的任务函数。 */
+    @FunctionalInterface
+    public interface SqlTask<T> {
+        T apply(Connection connection) throws SQLException;
+    }
+}

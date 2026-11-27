@@ -562,8 +562,12 @@ public class DnsGatewayApplicationTest {
                     - %s
                 cache:
                   enabled: true
+                storage:
+                  dataDir: %s
                 logging:
                   queryLogEnabled: true
+                  # v1.1.0-Beta3 起 queryLogPath/storageType 为已弃用残留字段：
+                  # 故意保留以验证旧配置文件加载不报错（映射层静默忽略）
                   queryLogPath: %s
                   storageType: MEMORY
                 web:
@@ -572,7 +576,7 @@ public class DnsGatewayApplicationTest {
                   port: %d
                   adminUsername: admin
                   adminPassword: admin
-                """.formatted(udpPort, tcpPort, blockFile, tempDir.resolve("querylog"),
+                """.formatted(udpPort, tcpPort, blockFile, tempDir, tempDir.resolve("querylog"),
                 webEnabled, webPort), StandardCharsets.UTF_8);
         return configFile;
     }

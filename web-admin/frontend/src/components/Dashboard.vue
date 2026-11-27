@@ -26,20 +26,28 @@
           <el-icon><Histogram /></el-icon>
           <span>状态</span>
         </el-menu-item>
-        <el-sub-menu index="settings">
-          <template #title>
-            <el-icon><Setting /></el-icon>
-            <span>设置</span>
-          </template>
-          <el-menu-item index="settings:basic">基本设置</el-menu-item>
-          <el-menu-item index="settings:service">DNS服务</el-menu-item>
-          <el-menu-item index="settings:rules">管控规则</el-menu-item>
-          <el-menu-item index="settings:protocol">DNS协议</el-menu-item>
-        </el-sub-menu>
-        <el-menu-item index="logs">
-          <el-icon><Document /></el-icon>
-          <span>查询日志</span>
-        </el-menu-item>
+          <el-sub-menu index="settings">
+            <template #title>
+              <el-icon><Setting /></el-icon>
+              <span>设置</span>
+            </template>
+            <el-menu-item index="settings:basic">基本设置</el-menu-item>
+            <el-menu-item index="settings:service">DNS服务</el-menu-item>
+            <el-menu-item index="settings:rules">管控规则</el-menu-item>
+            <el-menu-item index="settings:protocol">DNS协议</el-menu-item>
+          </el-sub-menu>
+          <el-menu-item index="zones">
+            <el-icon><Location /></el-icon>
+            <span>Zone 区</span>
+          </el-menu-item>
+          <el-menu-item index="api-settings">
+            <el-icon><Connection /></el-icon>
+            <span>API 设置</span>
+          </el-menu-item>
+          <el-menu-item index="logs">
+            <el-icon><Document /></el-icon>
+            <span>综合日志</span>
+          </el-menu-item>
       </el-menu>
 
       <div class="sidebar-footer">
@@ -164,7 +172,11 @@
 
         <SettingsPanel v-else-if="activeNav.startsWith('settings:')" v-model:section="settingsSection" />
 
-        <QuerySettings v-else />
+        <ZoneSettings v-else-if="activeNav === 'zones'" />
+
+        <ApiSettings v-else-if="activeNav === 'api-settings'" />
+
+        <LogSettings v-else />
       </div>
     </main>
   </div>
@@ -174,16 +186,18 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, markRaw } from 'vue'
 import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
-import { Histogram, Setting, Document } from '@element-plus/icons-vue'
+import { Histogram, Setting, Document, Connection, Location } from '@element-plus/icons-vue'
 import StatCard from './StatCard.vue'
 import ChartCard from './ChartCard.vue'
-import QuerySettings from './QuerySettings.vue'
+import LogSettings from './LogSettings.vue'
 import SettingsPanel from './SettingsPanel.vue'
+import ApiSettings from './ApiSettings.vue'
+import ZoneSettings from './ZoneSettings.vue'
 import { request, clearToken } from '../api/http.js'
 
 const emit = defineEmits(['logout'])
 
-// 侧边栏菜单 index 约定：status / settings:<分区> / logs
+// 侧边栏菜单 index 约定：status / settings:<分区> / zones / api-settings / logs
 const activeNav = ref('status')
 // 设置分区（basic/service/rules/protocol），由左侧纵栏二级菜单驱动
 const settingsSection = ref('basic')

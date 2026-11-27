@@ -50,7 +50,8 @@ public final class DnsServerExample {
 
         MetricsRegistry metrics = new InMemoryMetricsRegistry();
         DnsjavaCodec codec = new DnsjavaCodec();
-        QueryLogService queryLog = QueryLogService.create(QueryLogConfig.defaults());
+        // v1.1.0-Beta3：唯一工厂签名 create(config, store)；示例进程内无持久化，store 传 null
+        QueryLogService queryLog = QueryLogService.create(QueryLogConfig.defaults(), null);
         DnsConfigManager configManager = DnsConfigManager.fromFiles();
         configManager.persistTo(Path.of("config.yaml"));
         configManager.load();

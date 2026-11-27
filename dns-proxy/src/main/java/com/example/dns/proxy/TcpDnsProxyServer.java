@@ -51,10 +51,25 @@ public final class TcpDnsProxyServer implements DnsProxyServer {
         this.connections = connections;
     }
 
+    /**
+     * 打开 TCP 监听：ServerSocket 天然是“创建/绑定”两步，IPv6 时在 bind 前
+     * 经 {@link ListenBinding} 追加 {@code IPV6_V6ONLY=false}（双栈）；
+     * IPv4 路径不设置任何选项，与升级前行为完全一致。
+     */
     @Override
     public void start() throws IOException {
         serverSocket = new ServerSocket();
-        serverSocket.bind(bindAddress);
+        try {
+            ListenBinding.prepareServerSocket(serverSocket, bindAddress);
+            serverSocket.bind(bindAddress);
+        } catch (IOException | RuntimeException e) {
+            try {
+                serverSocket.close();
+            } catch (IOException ignored) {
+                // 绑定失败路径统一抛给调用方，关闭异常忽略
+            }
+            throw e;
+        }
         running = true;
         acceptThread = Thread.ofVirtual().name("dns-tcp-accept").start(this::acceptLoop);
     }

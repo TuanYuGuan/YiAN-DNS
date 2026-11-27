@@ -130,6 +130,32 @@ public final class PerformanceMetrics {
         recordLifetime(kind);
     }
 
+    /**
+     * 重启回填（SQLite 持久化恢复）：把历史累计失败数与启动至今峰值窗口计数
+     * seed 回内存，使卡片主值在重启后延续而不是从零开始。
+     * <p>
+     * 必须先于查询流水线启动调用；峰值按 CAS max seed，不会把峰值改低。
+     *
+     * @param lifetimeFailures 历史累计失败总数（负数忽略）
+     * @param lifetimePeakCount 历史峰值 60 秒窗口总查询数（负数忽略）
+     */
+    public void seedLifetime(long lifetimeFailures, long lifetimePeakCount) {
+        if (lifetimeFailures > 0) {
+            this.lifetimeFailures.add(lifetimeFailures);
+        }
+        qps.seedLifetimePeakCount(lifetimePeakCount);
+    }
+
+    /** 启动至今失败累计当前值，供 SQLite 统计快照持久化。 */
+    public long lifetimeFailuresValue() {
+        return lifetimeFailures.sum();
+    }
+
+    /** 启动至今峰值的 60 秒窗口原始计数，供 SQLite 统计快照持久化。 */
+    public long lifetimePeakCountRaw() {
+        return qps.lifetimePeakCountRaw();
+    }
+
     /** 启动至今累计失败：口径与失败总数一致——null 与 NXDOMAIN 不计。 */
     private void recordLifetime(FailureKind kind) {
         if (kind != null && kind != FailureKind.NXDOMAIN) {

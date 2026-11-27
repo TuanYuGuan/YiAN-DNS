@@ -20,8 +20,10 @@ export function clearToken() {
 
 export async function request(path, options = {}) {
   const { headers: extraHeaders, ...rest } = options
+  // FormData 由浏览器自动带 multipart boundary，不能手动设置 Content-Type
+  const isFormData = typeof FormData !== 'undefined' && rest.body instanceof FormData
   const headers = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(extraHeaders || {})
   }
   const token = getToken()
@@ -40,10 +42,12 @@ export async function request(path, options = {}) {
       const body = await res.text()
       if (body) {
         const parsed = JSON.parse(body)
-        detail = parsed?.message
+        const text = parsed?.message
           || (Array.isArray(parsed?.errors) && parsed.errors.length
             ? parsed.errors.map(e => e.message || e.field).join('；')
             : '')
+        // 业务错误码随消息透传（如 DOWNLOAD_FAILED），供页面按码归一提示文案
+        detail = parsed?.code ? `${parsed.code}：${text}` : text
       }
     } catch {
       // 非 JSON 错误体：保留状态码提示

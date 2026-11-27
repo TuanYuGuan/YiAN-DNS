@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>1.0.4-Beta2</version>
+        <version>1.1.0-Beta3</version>
     </parent>
     <artifactId>web-admin</artifactId>
     <name>DNS Web Admin</name>
@@ -32,9 +32,19 @@
             <groupId>com.example.dns</groupId>
             <artifactId>cache</artifactId>
         </dependency>
+        <!-- 本地 Zone 管理接口：状态查询与 .zone 上传 -->
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>local-zone</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.example.dns</groupId>
             <artifactId>logging</artifactId>
+        </dependency>
+        <!-- SQLite 持久化：操作日志（审计）异步落盘与查询 -->
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>storage-sqlite</artifactId>
         </dependency>
         <dependency>
             <groupId>com.example.dns</groupId>

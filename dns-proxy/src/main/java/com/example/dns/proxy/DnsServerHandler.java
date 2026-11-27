@@ -19,6 +19,8 @@ import com.example.dns.core.codec.DnsCodec;
 import com.example.dns.core.exchange.DnsExchange;
 import com.example.dns.metrics.performance.FailureKind;
 import com.example.dns.metrics.performance.PerformanceMetrics;
+import com.example.dns.storage.ErrorLogService;
+import com.example.dns.storage.LogLevel;
 
 import java.net.InetSocketAddress;
 
@@ -37,6 +39,8 @@ public final class DnsServerHandler {
     private final DnsCodec codec;
     private final DnsHandlerPipeline pipeline;
     private final PerformanceMetrics performance;
+    /** 错误日志入口（SQLite 启用时由网关注入）：只做阈值判断 + 非阻塞入队。 */
+    private volatile ErrorLogService errorLogService;
 
     public DnsServerHandler(DnsCodec codec, DnsHandlerPipeline pipeline) {
         this(codec, pipeline, null);
@@ -55,6 +59,15 @@ public final class DnsServerHandler {
         return process(payload, client, null);
     }
 
+    /**
+     * 注入错误日志服务（SQLite 启用时由网关调用）；null 表示关闭错误日志采集。
+     *
+     * @param service 错误日志服务
+     */
+    public void setErrorLogService(ErrorLogService service) {
+        this.errorLogService = service;
+    }
+
     /** 携带传输协议（UDP/TCP/DoT/DoH/DoQ）处理：写入 exchange 上下文供指标协议占比打点。 */
     public byte[] process(byte[] payload, InetSocketAddress client, String protocol) {
         // 性能指标统一从消息处理器入口计时：解码 → 过滤/缓存/上游 → 响应编码，覆盖完整链路。
@@ -68,6 +81,8 @@ public final class DnsServerHandler {
             request = codec.decodeQuery(payload, client.getAddress().getHostAddress(),
                     System.currentTimeMillis());
         } catch (RuntimeException e) {
+            recordError(LogLevel.WARN, "DECODE_ERROR", e,
+                    "failed to decode query from " + client);
             return minimalFormerr(payload);
         }
         DnsExchange exchange = new DnsExchange(request, client);
@@ -80,12 +95,17 @@ public final class DnsServerHandler {
                     .toCompletableFuture()
                     .get(HANDLER_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
+            recordError(LogLevel.ERROR, "UPSTREAM_TIMEOUT", e,
+                    "query timed out after " + HANDLER_TIMEOUT_SECONDS + "s: "
+                            + request.normalizedQname());
             return finishWire(DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_TIMEOUT),
                     payload, exchange, startNanos, querySecond);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return null;
         } catch (Exception e) {
+            recordError(LogLevel.ERROR, "INTERNAL_ERROR", e,
+                    "pipeline failed: " + request.normalizedQname());
             return finishWire(DnsResponse.error(request.id(), DnsErrorCode.INTERNAL_ERROR),
                     payload, exchange, startNanos, querySecond);
         }
@@ -125,6 +145,25 @@ public final class DnsServerHandler {
             }
         }
         return encoded;
+    }
+
+    /**
+     * 记录一条错误日志：只提取异常类名与短描述，不保存堆栈/请求报文，
+     * 由 {@link ErrorLogService} 判断阈值并异步落盘（热路径不阻塞）。
+     *
+     * @param level     等级
+     * @param operation 操作标识（如 DECODE_ERROR）
+     * @param error     异常；可为 null
+     * @param detail    上下文描述
+     */
+    private void recordError(LogLevel level, String operation, Throwable error, String detail) {
+        ErrorLogService service = errorLogService;
+        if (service == null) {
+            return;
+        }
+        String message = operation + ": " + detail
+                + (error == null || error.getMessage() == null ? "" : " - " + error.getMessage());
+        service.record(level, error == null ? "" : error.getClass().getSimpleName(), message);
     }
 
     /**

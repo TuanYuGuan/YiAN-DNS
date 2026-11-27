@@ -1,0 +1,26 @@
+[
+  {
+    "id": "adblock-basic",
+    "name": "基础广告拦截包",
+    "description": "官方基础广告与追踪域名拦截列表（部署前请替换为官方托管地址）",
+    "requiredTier": "FREE",
+    "group": "BLOCK",
+    "url": "https://rules.example.com/txt/adblock-basic.txt"
+  },
+  {
+    "id": "security-advanced",
+    "name": "高级安全防病毒包",
+    "description": "官方恶意软件与钓鱼域名拦截列表（部署前请替换为官方托管地址）",
+    "requiredTier": "PRO",
+    "group": "BLOCK",
+    "url": "https://rules.example.com/txt/security-advanced.txt"
+  },
+  {
+    "id": "allowlist-trusted",
+    "name": "官方可信域白名单",
+    "description": "官方维护的可信域名放行列表（部署前请替换为官方托管地址）",
+    "requiredTier": "FREE",
+    "group": "ALLOW",
+    "url": "https://rules.example.com/txt/trusted-allow.txt"
+  }
+]

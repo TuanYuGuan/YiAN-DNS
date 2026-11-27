@@ -77,6 +77,35 @@ public final class InMemoryMetricsRegistry implements MetricsRegistry {
         return adder == null ? 0L : adder.sum();
     }
 
+    /**
+     * 重启回填计数：把 SQLite 持久化的累计值 seed 进指定限定名计数器。
+     * <p>
+     * 必须先于查询流水线启动调用（装配期单线程执行，与热路径无竞态）；
+     * seed 语义为"重置后加上历史累计值"，重复 seed 同一名称会覆盖旧值而不是累加。
+     *
+     * @param qualifiedName 限定计数器名（含标签键，如 {@code dns.protocol{DOT}}）
+     * @param value         历史累计值，负数按 0 处理
+     */
+    public void seedCounter(String qualifiedName, long value) {
+        if (qualifiedName == null || qualifiedName.isBlank()) {
+            return;
+        }
+        LongAdder adder = counters.computeIfAbsent(qualifiedName, k -> new LongAdder());
+        adder.reset();
+        adder.add(Math.max(0L, value));
+    }
+
+    /**
+     * 全部计数器当前值快照（限定名 → 累计值），供 SQLite 统计刷盘任务周期采集。
+     *
+     * @return 不可变快照副本；计数器为空时返回空 Map
+     */
+    public java.util.Map<String, Long> counterSnapshot() {
+        java.util.Map<String, Long> snapshot = new java.util.LinkedHashMap<>();
+        counters.forEach((key, adder) -> snapshot.put(key, adder.sum()));
+        return java.util.Map.copyOf(snapshot);
+    }
+
     public double averageLatency(String name) {
         LongAdder sum = latencySum.get(name);
         LongAdder count = latencyCount.get(name);

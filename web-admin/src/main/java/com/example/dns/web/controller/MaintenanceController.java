@@ -16,6 +16,9 @@ import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.metrics.MetricsRegistry;
 import com.example.dns.metrics.performance.PerformanceMetrics;
+import com.example.dns.storage.AuditLogService;
+import com.example.dns.storage.SqlitePersistenceService;
+import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.http.HttpRouter;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -23,22 +26,51 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 维护控制器：
- * POST /api/maintenance/clear-query-log —— 清空查询日志内存缓冲并删除落盘 JSONL。
- * POST /api/maintenance/clear-stats —— 清零查询统计（小时桶/累计/排行）、指标计数器
- * 与首页性能指标（QPS/峰值/分位/失败/小时折线/实时序列/lifetime 累计）。
+ * 维护控制器（三张 SQLite 表的用户清理入口全覆盖）：
+ * <ul>
+ *   <li>POST /api/maintenance/clear-query-log ——「清除保存数据」：清空查询日志内存缓冲、
+ *       删除 SQLite {@code query_logs} 表，并联动清空 {@code audit_logs} 表与待落盘
+ *       审计队列（操作日志同属保存数据）；</li>
+ *   <li>POST /api/maintenance/clear-stats ——「清除统计数据」：清零查询统计（小时桶/累计/排行）、
+ *       指标计数器与首页性能指标（QPS/峰值/分位/失败/小时折线/实时序列/lifetime 累计），
+ *       并同步清空 SQLite {@code statistics} 表——否则重启 seed 会把已清除的累计值"复活"。</li>
+ * </ul>
+ * 两类操作均记入操作日志（可选注入；执行清理的动作本身会留痕一条记录）。
  */
 public final class MaintenanceController {
 
     private final QueryLogService queryLog;
     private final MetricsRegistry metrics;
     private final PerformanceMetrics performanceMetrics;
+    private final SqlitePersistenceService sqliteStorage;
+    private final AuthService auth;
+    private final AuditLogService auditLog;
 
     public MaintenanceController(QueryLogService queryLog, MetricsRegistry metrics,
                                  PerformanceMetrics performanceMetrics) {
+        this(queryLog, metrics, performanceMetrics, null, null, null);
+    }
+
+    /**
+     * 带持久化/审计注入的构造器。
+     *
+     * @param queryLog           查询日志服务（内存缓冲+store 清空入口）
+     * @param metrics            指标注册表
+     * @param performanceMetrics 首页性能指标
+     * @param sqliteStorage      SQLite 持久化服务，可为 null（未启用时统计清零仅内存）
+     * @param auth               认证服务（解析操作用户），可为 null
+     * @param auditLog           操作日志服务，可为 null
+     */
+    public MaintenanceController(QueryLogService queryLog, MetricsRegistry metrics,
+                                 PerformanceMetrics performanceMetrics,
+                                 SqlitePersistenceService sqliteStorage,
+                                 AuthService auth, AuditLogService auditLog) {
         this.queryLog = queryLog;
         this.metrics = metrics;
         this.performanceMetrics = performanceMetrics;
+        this.sqliteStorage = sqliteStorage;
+        this.auth = auth;
+        this.auditLog = auditLog;
     }
 
     public void register(HttpRouter router) {
@@ -47,16 +79,23 @@ public final class MaintenanceController {
     }
 
     private void clearQueryLog(HttpExchange exchange, Map<String, String> query) throws Exception {
-        if (queryLog == null) {
+        if (queryLog == null && sqliteStorage == null) {
             HttpRouter.respondJson(exchange, 409, error("查询日志未启用"));
             return;
         }
         try {
-            queryLog.clearEntries();
+            if (queryLog != null) {
+                queryLog.clearEntries();
+            }
+            // 「清除保存数据」覆盖日志类两表：解析日志 query_logs + 操作日志 audit_logs
+            if (sqliteStorage != null) {
+                sqliteStorage.clearAuditLogs();
+            }
         } catch (Exception e) {
-            HttpRouter.respondJson(exchange, 500, error("清除查询日志失败: " + e.getMessage()));
+            HttpRouter.respondJson(exchange, 500, error("清除保存数据失败: " + e.getMessage()));
             return;
         }
+        record(exchange, "CLEAR_QUERY_LOG");
         HttpRouter.respondJson(exchange, 200, result("query-log"));
     }
 
@@ -70,7 +109,37 @@ public final class MaintenanceController {
         if (performanceMetrics != null) {
             performanceMetrics.clear();
         }
+        if (sqliteStorage != null) {
+            try {
+                sqliteStorage.clearStatistics();
+            } catch (Exception e) {
+                HttpRouter.respondJson(exchange, 500, error("清除统计持久化数据失败: " + e.getMessage()));
+                return;
+            }
+        }
+        record(exchange, "CLEAR_STATS");
         HttpRouter.respondJson(exchange, 200, result("stats"));
+    }
+
+    /** 记一条操作日志（未注入审计时静默）。 */
+    private void record(HttpExchange exchange, String action) {
+        if (auditLog == null) {
+            return;
+        }
+        String username = "anonymous";
+        if (auth != null) {
+            AuthService.Session session = auth.validate(HttpRouter.bearerToken(exchange));
+            if (session != null) {
+                username = session.username();
+            }
+        }
+        auditLog.record(username, remoteIp(exchange), action, "maintenance", "");
+    }
+
+    /** 管理面客户端 IP。 */
+    private static String remoteIp(HttpExchange exchange) {
+        return exchange.getRemoteAddress() == null
+                ? "" : exchange.getRemoteAddress().getAddress().getHostAddress();
     }
 
     private static Map<String, Object> result(String target) {

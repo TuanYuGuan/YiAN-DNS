@@ -12,26 +12,60 @@
 
 package com.example.dns.logging;
 
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/**
+ * 查询日志服务测试（v1.1.0-Beta3：JSONL 通道已移除，唯一持久化路径为
+ * 注入 {@link QueryLogStore}——此处以内存 fake store 模拟 SQLite store 契约：
+ * append 攒批、flush/close 落盘、purge/clear 语义；真实 SQLite 通道由
+ * storage-sqlite 模块测试覆盖）。
+ */
 class QueryLogServiceTest {
 
     private static final long HOUR_MS = 3_600_000L;
 
-    @TempDir
-    Path tempDir;
+    /** 收集型 fake store：断言写线程 drain/flush/close 的投递顺序与数量。 */
+    private static final class RecordingStore implements QueryLogStore {
+        final List<QueryLogEntry> received = new ArrayList<>();
+        final AtomicInteger flushes = new AtomicInteger();
+        final AtomicInteger purges = new AtomicInteger();
+        volatile boolean closed;
+
+        @Override
+        public synchronized void append(QueryLogEntry entry) {
+            received.add(entry);
+        }
+
+        @Override
+        public void flush() {
+            flushes.incrementAndGet();
+        }
+
+        @Override
+        public void purge() {
+            purges.incrementAndGet();
+        }
+
+        @Override
+        public synchronized void clear() {
+            received.clear();
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
 
     private static QueryLogEntry entry(long ts, String qname, String rcode,
                                        boolean blocked, boolean cached, String rule) {
@@ -119,11 +153,12 @@ class QueryLogServiceTest {
     }
 
     @Test
-    void statsWindowFollowsConfiguredStatsRetentionHours() throws IOException {
-        QueryLogConfig config = new QueryLogConfig(true, "data/querylog", 168, 100, 64, "MEMORY", 1);
-        try (QueryLogService service = QueryLogService.create(config)) {
+    @DisplayName("统计小时桶窗口按 statsRetentionHours 滚动")
+    void statsWindowFollowsConfiguredStatsRetentionHours() {
+        QueryLogConfig config = new QueryLogConfig(true, 100, 64, 1);
+        try (QueryLogService service = QueryLogService.create(config, null)) {
             long now = System.currentTimeMillis();
-            service.append(entry(now - 2 * 3_600_000L, "old.example.com", "NOERROR", false, false, ""));
+            service.append(entry(now - 2 * HOUR_MS, "old.example.com", "NOERROR", false, false, ""));
             service.append(entry(now, "now.example.com", "NOERROR", false, false, ""));
             assertEquals(1, service.statistics(10).total24h(), "1 小时统计窗口只应包含当前小时条目");
         }
@@ -149,54 +184,64 @@ class QueryLogServiceTest {
     }
 
     @Test
-    void asynchronouslyPersistsToStoreAndFlushOnClose() throws IOException {
-        Path dir = tempDir.resolve("qlog");
-        QueryLogConfig config = new QueryLogConfig(true, dir.toString(), 7, 1000, 64, "JSONL");
-        QueryLogService service = QueryLogService.create(config);
+    @DisplayName("异步批量投递至 store 且 close 排空剩余队列（SQLite 通道同构契约）")
+    void asynchronouslyPersistsToStoreAndFlushOnClose() {
+        RecordingStore store = new RecordingStore();
+        QueryLogConfig config = new QueryLogConfig(true, 1000, 64, 24);
+        QueryLogService service = QueryLogService.create(config, store);
         long now = System.currentTimeMillis();
         for (int i = 0; i < 10; i++) {
             service.append(entry(now, "q" + i + ".example.com", "NOERROR", false, false, "rule-" + i));
         }
         service.close();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-        List<Path> files;
-        do {
-            files = Files.list(dir).filter(p -> p.toString().endsWith(".jsonl")).toList();
-            if (!files.isEmpty() && Files.size(files.get(0)) > 0) {
-                break;
-            }
-        } while (System.nanoTime() < deadline);
-        assertFalse(files.isEmpty(), "应生成 JSONL 日志文件");
-        List<String> lines = Files.readAllLines(files.get(0));
-        assertEquals(10, lines.size());
-        assertTrue(lines.get(0).contains("\"rule\":\"rule-0\""));
+        synchronized (store) {
+            assertEquals(10, store.received.size(), "close 必须排空写队列投递全部条目");
+            assertTrue(store.received.get(0).matchedRule().startsWith("rule-"));
+        }
+        assertTrue(store.flushes.get() > 0, "写线程应周期性 flush（批量事务提交点）");
+        assertTrue(store.closed, "store.close 必须由服务关闭触发");
     }
 
     @Test
-    void disabledConfigDropsEntries() throws IOException {
-        QueryLogConfig disabled = new QueryLogConfig(false, tempDir.toString(), 7, 100, 16, "MEMORY");
-        try (QueryLogService service = QueryLogService.create(disabled)) {
+    @DisplayName("bootstrap 回填历史条目可被 recentEntries 检索（重启不丢失）")
+    void bootstrapRestoresRingBufferForDisplay() {
+        QueryLogService service = QueryLogService.create(new QueryLogConfig(true, 100, 64, 24), null);
+        long now = System.currentTimeMillis();
+        service.bootstrap(List.of(
+                entry(now - 2_000L, "hist1.example.com", "NOERROR", false, false, ""),
+                entry(now - 1_000L, "hist2.example.com", "NXDOMAIN", true, false, "||x^")));
+        List<QueryLogEntry> recent = service.recentEntries(10);
+        assertEquals(2, recent.size());
+        assertEquals("hist2.example.com", recent.get(0).qname(), "回填后仍按最新在前");
+        service.close();
+    }
+
+    @Test
+    void disabledConfigDropsEntries() {
+        QueryLogConfig disabled = new QueryLogConfig(false, 100, 16, 24);
+        RecordingStore store = new RecordingStore();
+        try (QueryLogService service = QueryLogService.create(disabled, store)) {
             service.append(entry(System.currentTimeMillis(), "a.com", "NOERROR", false, false, ""));
             assertEquals(0, service.statistics(10).allTimeTotal());
             assertTrue(service.recentEntries(10).isEmpty());
         }
+        assertTrue(store.received.isEmpty(), "禁用后不得向 store 投递任何条目");
     }
 
     @Test
+    @DisplayName("非法内存参数归一为默认值；defaults/memoryOnly 工厂语义")
     void configNormalizesInvalidValues() {
-        QueryLogConfig config = new QueryLogConfig(true, " ", -1, -5, -5, "unknown");
-        assertEquals("data/querylog", config.path());
-        assertEquals(168, config.retentionHours());
+        QueryLogConfig config = new QueryLogConfig(true, -5, -5, 0);
         assertEquals(100_000, config.maxEntries());
         assertEquals(8_192, config.bufferSize());
-        assertEquals(QueryLogConfig.STORAGE_JSONL, config.storageType());
-        assertTrue(config.fileBacked());
-        assertFalse(QueryLogConfig.memoryOnly(10).fileBacked());
-    }
+        assertEquals(QueryLogConfig.DEFAULT_STATS_RETENTION_HOURS, config.statsRetentionHours());
 
-    @Test
-    void dayBasedConvenienceConstructorConvertsToHours() {
-        QueryLogConfig config = new QueryLogConfig(true, "data/querylog", 30);
-        assertEquals(720, config.retentionHours(), "30 天应换算为 720 小时存储");
+        QueryLogConfig defaults = QueryLogConfig.defaults();
+        assertTrue(defaults.enabled());
+        assertEquals(100_000, defaults.maxEntries());
+
+        QueryLogConfig memoryOnly = QueryLogConfig.memoryOnly(10);
+        assertEquals(10, memoryOnly.maxEntries());
+        assertFalse(memoryOnly.bufferSize() <= 0);
     }
 }

@@ -47,7 +47,9 @@ class DnsConfigManagerTest {
 
     @Test
     void 无用户源时全部默认值() throws Exception {
-        DnsConfigManager manager = new DnsConfigManager();
+        // 显式给一个不存在的用户源：sources 非空即跳过 CWD config.yaml 探测，
+        // 隔离工作目录配置对“纯默认值”断言的干扰（缺失文件返回空树）。
+        DnsConfigManager manager = DnsConfigManager.fromFiles(tempDir.resolve("isolated-absent.yaml"));
         DnsConfig config = manager.load();
         assertEquals(53, config.server().udpPort());
         assertEquals("0.0.0.0", config.server().bindAddress());
@@ -272,7 +274,8 @@ class DnsConfigManagerTest {
         manager.load();
         manager.updateOverlay(Map.of(
                 "cache", Map.of("maxEntries", 4096),
-                "logging", Map.of("retentionHours", 720),
+                // v1.1.0-Beta3：retentionHours 已随 JSONL 通道删除，改用存活的统计窗口字段
+                "logging", Map.of("statsRetentionHours", 48),
                 "server", Map.of("udpEnabled", false)));
 
         String written = Files.readString(yaml);
@@ -280,7 +283,7 @@ class DnsConfigManagerTest {
 
         DnsConfig restarted = DnsConfigManager.fromFiles(yaml).load();
         assertEquals(4096, restarted.cache().maxEntries());
-        assertEquals(720, restarted.logging().retentionHours());
+        assertEquals(48, restarted.logging().statsRetentionHours());
         assertFalse(restarted.server().udpEnabled());
         assertEquals(5353, restarted.server().udpPort(), "原有用户配置应保留");
     }
@@ -392,37 +395,55 @@ class DnsConfigManagerTest {
         assertEquals(20, manager.getInt("plugins.example-filter.topN", -1));
     }
 
+    /**
+     * v1.1.0-Beta3：JSONL 通道移除后查询日志模型只剩内存参数与统计窗口；
+     * 三档保留时长迁移到 storage 段（SQLite 生效）。
+     */
     @Test
     void 查询日志新字段默认值() throws Exception {
         DnsConfig config = DnsConfigManager.fromFiles(writeYaml("empty.yaml", "server:\n  udpPort: 53\n")).load();
         assertEquals(100_000, config.logging().maxEntries());
         assertEquals(8_192, config.logging().bufferSize());
-        assertEquals("JSONL", config.logging().storageType());
-        assertEquals(168, config.logging().retentionHours());
+        assertEquals(24, config.logging().statsRetentionHours());
         assertEquals("data", config.storage().dataDir());
+        assertEquals("30d", config.storage().statisticsRetention());
+        assertEquals("7d", config.storage().queryLogRetention());
+        assertEquals("90d", config.storage().auditLogRetention());
     }
 
+    /**
+     * 弃用兼容核心用例：旧 JSONL 字段（queryLogPath/storageType/retentionHours/retentionDays）
+     * 残留在配置文件中必须加载成功（不抛校验异常），仅由 deprecatedLoggingKeys 检出供启动提示；
+     * 新结构 toTree 不再输出这些键。
+     */
     @Test
-    void 保留时长小时存储与天数兼容换算() throws Exception {
-        DnsConfig hours = DnsConfigManager.fromFiles(writeYaml("retention-hours.yaml", """
+    void 旧JSONL渠道字段残留时静默忽略并被检测() throws Exception {
+        Path yaml = writeYaml("legacy-jsonl.yaml", """
                 logging:
+                  queryLogPath: data/querylog
+                  storageType: JSONL
                   retentionHours: 720
-                """)).load();
-        assertEquals(720, hours.logging().retentionHours(), "自定义小时数应原样存储");
-
-        DnsConfig days = DnsConfigManager.fromFiles(writeYaml("retention-days.yaml", """
-                logging:
                   retentionDays: 30
-                """)).load();
-        assertEquals(720, days.logging().retentionHours(), "旧 retentionDays=30 应换算为 720 小时存储");
+                """);
+        DnsConfigManager manager = DnsConfigManager.fromFiles(yaml);
+        DnsConfig config = manager.load();
 
+        java.util.Map<?, ?> loggingNode = (java.util.Map<?, ?>) config.toTree().get("logging");
+        assertFalse(loggingNode.containsKey("queryLogPath"), "新结构不应输出已弃用字段");
+        assertFalse(loggingNode.containsKey("storageType"), "新结构不应输出已弃用字段");
+        assertFalse(loggingNode.containsKey("retentionHours"), "新结构不应输出已弃用字段");
 
-        assertEquals("30 天", RetentionFormatter.format(720));
-        assertEquals("1 天", RetentionFormatter.format(24));
-        assertEquals("1 天", RetentionFormatter.format(12), "不足一天按一天显示");
-        assertEquals("90 天", RetentionFormatter.format(2160));
-        assertEquals("7 天", RetentionFormatter.format(168));
-        assertEquals("1 天 6 小时", RetentionFormatter.format(30));
+        java.util.List<String> deprecated = manager.deprecatedLoggingKeys();
+        assertTrue(deprecated.containsAll(java.util.List.of(
+                "logging.queryLogPath", "logging.storageType",
+                "logging.retentionHours", "logging.retentionDays")),
+                "残留字段应全部被检出用于启动弃用提示: " + deprecated);
+
+        // 干净配置不再报弃用键
+        DnsConfigManager clean = DnsConfigManager.fromFiles(
+                writeYaml("clean-logging.yaml", "logging:\n  maxEntries: 50000\n"));
+        clean.load();
+        assertTrue(clean.deprecatedLoggingKeys().isEmpty());
     }
 
     @Test
@@ -430,45 +451,26 @@ class DnsConfigManagerTest {
         DnsConfig config = DnsConfigManager.fromFiles(writeYaml("storage.yaml", """
                 storage:
                   dataDir: /var/lib/dns-gateway
-                logging:
-                  queryLogPath: querylog
+                  queryLogRetention: 36h
                 """)).load();
         assertEquals("/var/lib/dns-gateway", config.storage().dataDir());
-        assertEquals("querylog", config.logging().queryLogPath());
+        assertEquals("36h", config.storage().queryLogRetention());
         assertEquals("/var/lib/dns-gateway", config.toTree().get("storage") instanceof java.util.Map<?, ?> storage
                 ? storage.get("dataDir") : null);
     }
 
+    /** 旧 storageType 任意值（含曾经的非法值 H2）不再触发校验错误——字段已废弃被忽略。 */
     @Test
-    void 旧查询日志路径前缀自动剥离() throws Exception {
-        DnsConfig config = DnsConfigManager.fromFiles(writeYaml("legacy-path.yaml", """
-                logging:
-                  queryLogPath: data/querylog
-                """)).load();
-        assertEquals("querylog", config.logging().queryLogPath(),
-                "旧 data/querylog 应剥前缀后相对 storage.dataDir 解析");
-    }
-
-    @Test
-    void 查询日志新字段解析与存储类型校验() throws Exception {
+    void 查询日志内存参数解析且旧存储类型不再校验() throws Exception {
         Path yaml = writeYaml("qlog.yaml", """
                 logging:
                   maxEntries: 50000
                   bufferSize: 1024
-                  storageType: memory
+                  storageType: H2
                 """);
         DnsConfig config = DnsConfigManager.fromFiles(yaml).load();
         assertEquals(50_000, config.logging().maxEntries());
         assertEquals(1_024, config.logging().bufferSize());
-        assertEquals("MEMORY", config.logging().storageType());
-
-        Path bad = writeYaml("qlog-bad.yaml", """
-                logging:
-                  storageType: H2
-                """);
-        ConfigValidationException ex = assertThrows(ConfigValidationException.class,
-                () -> DnsConfigManager.fromFiles(bad).load());
-        assertTrue(ex.errors().stream().anyMatch(e -> e.path().equals("logging.storageType")));
     }
 
     @Test

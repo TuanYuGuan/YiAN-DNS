@@ -12,6 +12,12 @@
 
 package com.example.dns.web.dto;
 
-/** 远程规则刷新响应：refreshed 为触发的源数量。 */
-public record RuleRefreshResponse(boolean accepted, int refreshed, String message) {
+/**
+ * 远程规则源刷新响应（{@code POST /api/rules/sources/refresh}）。
+ *
+ * @param accepted  是否已受理
+ * @param triggered 本次触发的规则源数量
+ * @param message   可读提示（含最终一致性说明）
+ */
+public record RuleRefreshResponse(boolean accepted, int triggered, String message) {
 }

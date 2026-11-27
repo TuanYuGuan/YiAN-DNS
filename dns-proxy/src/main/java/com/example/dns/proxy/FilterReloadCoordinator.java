@@ -17,6 +17,7 @@ import com.example.dns.config.DnsConfig;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.filter.FilterEngine;
 import com.example.dns.filter.ReloadableFilterEngine;
+import com.example.dns.storage.RuntimeLogService;
 import com.example.dns.web.RuleService;
 
 import java.io.IOException;
@@ -58,6 +59,8 @@ public final class FilterReloadCoordinator implements AutoCloseable {
     private final ExecutorService rebuilder;
     private final AtomicBoolean pending = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    /** 运行日志入口（可选）：热更新成功/失败写入 runtime_logs，异步落盘。 */
+    private volatile RuntimeLogService runtimeLog;
 
     public FilterReloadCoordinator(DnsConfigManager configManager,
                                    List<Path> configFiles,
@@ -76,6 +79,15 @@ public final class FilterReloadCoordinator implements AutoCloseable {
         });
         this.rebuilder = Executors.newSingleThreadExecutor(
                 Thread.ofVirtual().name("filter-rebuild-", 0).factory());
+    }
+
+    /**
+     * 注入运行日志服务（SQLite 启用时由网关调用）；null 表示不记录运行轨迹。
+     *
+     * @param service 运行日志服务
+     */
+    public void setRuntimeLog(RuntimeLogService service) {
+        this.runtimeLog = service;
     }
 
     public void start() {
@@ -103,8 +115,17 @@ public final class FilterReloadCoordinator implements AutoCloseable {
                 FilterEngine next = engineFactory.apply(configManager.current());
                 engine.swap(next);
                 System.out.println("[HOT] 过滤引擎已原子重建并生效");
+                RuntimeLogService log = runtimeLog;
+                if (log != null) {
+                    log.info("FILTER_REBUILD_OK", "过滤引擎已原子重建并生效");
+                }
             } catch (RuntimeException e) {
                 System.err.println("[WARN] 过滤引擎热重建失败，保持旧规则: " + e.getMessage());
+                RuntimeLogService log = runtimeLog;
+                if (log != null) {
+                    log.warn("FILTER_REBUILD_FAILED",
+                            "过滤引擎热重建失败，保持旧规则: " + e.getMessage());
+                }
             }
         } while (pending.get() && !closed.get());
     }

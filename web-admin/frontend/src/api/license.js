@@ -1,0 +1,46 @@
+import { request } from './http.js'
+
+/** 授权状态（本地绑定 + API-Server 查询结果）。 */
+export function fetchLicenseStatus() {
+  return request('/api/v1/license/status')
+}
+
+/** 保存 API Key（空串表示清除绑定）；保存前后端会先向授权服务器验证。 */
+export function saveApiKey(apiKey) {
+  return request('/api/v1/license/key', {
+    method: 'PUT',
+    body: JSON.stringify({ apiKey })
+  })
+}
+
+/** 遥测开关（默认关闭）。 */
+export function saveTelemetry(enabled) {
+  return request('/api/v1/license/telemetry', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled })
+  })
+}
+
+/** 立即执行一次遥测上报（需已绑定 API Key 且开启遥测）。 */
+export function reportTelemetryNow() {
+  return request('/api/v1/license/telemetry/report', { method: 'POST' })
+}
+
+/** 按 API Key 拉取源拦截列表（叠加本地加载状态）。 */
+export function fetchLicenseSources() {
+  return request('/api/v1/license/sources')
+}
+
+/** 开启并加载源（下载 → 解析 → 编译 → 热替换）。 */
+export function enableSource(sourceId) {
+  return request('/api/v1/license/sources/' + encodeURIComponent(sourceId) + '/enable', {
+    method: 'POST'
+  })
+}
+
+/** 关闭源（立即卸载规则，保留缓存）。 */
+export function disableSource(sourceId) {
+  return request('/api/v1/license/sources/' + encodeURIComponent(sourceId) + '/disable', {
+    method: 'POST'
+  })
+}

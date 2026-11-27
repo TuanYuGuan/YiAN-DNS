@@ -15,6 +15,7 @@ package com.example.dns.proxy.secure;
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
+import com.example.dns.proxy.ListenBinding;
 import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -61,6 +62,7 @@ import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.AttributeKey;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Base64;
 import java.util.List;
@@ -257,6 +259,12 @@ public final class DoHServer implements SecureDnsServer {
                                 });
                     }
                 });
+        // IPv6 监听（含 [::] 通配）：与 DoT 同一策略——Netty NIO 的 ChannelOption 不含 IPV6_V6ONLY，
+        // 改用子类 channel 在构造期（bind 之前）对底层 ServerSocket 设置 IPV6_V6ONLY=false；
+        // OpenJ9 等无该选项的 JDK 跳过，退回 OS 默认语义。
+        if (ListenBinding.isIpv6(bindAddress) && ListenBinding.isV6OnlyOptionSupported()) {
+            bootstrap.channelFactory(DualStackServerSocketChannel::new);
+        }
         ChannelFuture bindFuture = bootstrap.bind(bindAddress).awaitUninterruptibly();
         if (!bindFuture.isSuccess()) {
             shutdownResources();

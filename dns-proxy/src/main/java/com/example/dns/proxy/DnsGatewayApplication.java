@@ -18,7 +18,7 @@ import com.example.dns.cache.DnsCache;
 import com.example.dns.config.ConfigValidationException;
 import com.example.dns.config.DnsConfig;
 import com.example.dns.config.DnsConfigManager;
-import com.example.dns.config.RetentionFormatter;
+
 import com.example.dns.config.YiANLinkConfig;
 import com.example.dns.core.codec.DnsjavaCodec;
 import com.example.dns.filter.FilterEngine;
@@ -65,6 +65,17 @@ import com.example.dns.upstream.scheduler.WeightedUpstreamScheduling;
 import com.example.dns.upstream.state.UpstreamStateRegistry;
 import com.example.dns.web.RuleService;
 import com.example.dns.web.WebAdminServer;
+import com.example.dns.web.license.ApiLicenseClient;
+import com.example.dns.web.license.ApiRuleSourceManager;
+import com.example.dns.web.license.InstanceUuidManager;
+import com.example.dns.web.license.LicenseSettingsStore;
+import com.example.dns.web.license.TelemetryReporter;
+import com.example.dns.web.rulesource.SafeRuleDownloader;
+import com.example.dns.web.rulesource.SsrfProtector;
+import com.example.dns.zone.LocalZoneResolver;
+import com.example.dns.zone.ReloadableZoneManager;
+import com.example.dns.zone.ZoneManager;
+import com.example.dns.zone.ZoneSnapshot;
 
 import java.io.IOException;
 
@@ -106,7 +117,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     /**
      * 全局预测性闸门许可上限（公式中的 {@code MAX_VIRTUAL_THREADS}，装配常量，非配置项）。
      *
-     * <p><b>校准记录（版本基线 v1.0.4-Beta1，校准日期 2026-11-22，随 v1.0.4-Beta2 固化）：</b>
+     * <p><b>校准记录（版本基线 v1.0.4-Beta1，校准日期 2026-11-22，随 1.0.4 系列 Beta 固化）：</b>
      * 在 {@code -Xmx512m}（堆上限 536870912 B）、Eclipse OpenJ9 VM 21.0.13（{@code gcpolicy:gencon}）
      * 环境下用三组实测反推 {@code dM/dt = a·λ_miss(t) − r·M(t)}：</p>
      * <ul>
@@ -155,6 +166,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private MetricsRegistry metrics;
     /** 首页性能与质量指标（峰值 QPS / P 分位 / 解析失败），只做采集与展示，不参与调度。 */
     private PerformanceMetrics performanceMetrics;
+
+    /** SQLite 持久化门面（统计/解析日志/操作日志 + 保留期清理）；打开失败时为 null（降级内存）。 */
+    private com.example.dns.storage.SqlitePersistenceService sqliteStorage;
     private ConnectionsTracker connections;
     private PredictiveVirtualThreadGuard queryGuard;
     private QueryLogService queryLog;
@@ -163,6 +177,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private FilterReloadCoordinator filterReload;
     private DnsCache cache;
     private UpstreamForwarder forwarder;
+    /** 本地 Zone 权威解析管理器：volatile 快照，查询路径无锁。 */
+    private ZoneManager zoneManager;
     private WeightedUpstreamScheduling weightedScheduling;
     /** 最近一次成功应用的上游配置对象；用于跳过同一次保存的重复回调。 */
     private DnsConfig lastUpstreamConfig;
@@ -171,6 +187,16 @@ public final class DnsGatewayApplication implements AutoCloseable {
     /** 最近一次成功装配的节点身份序列；用于检测上游增删/重排并自动重置状态。 */
     private List<String> lastUpstreamIdentities = List.of();
     private RuleService ruleService;
+    /** 授权设置（API Key / 遥测开关），持久化在 data/license.json。 */
+    private LicenseSettingsStore licenseSettings;
+    /** 匿名客户端标识（社区版强制遥测去重用），持久化在 data/client-id.txt。 */
+    private InstanceUuidManager instanceUuid;
+    /** 官方 API-Server 客户端。 */
+    private ApiLicenseClient licenseClient;
+    /** API 源拦截列表管理器：开关、缓存与子树热替换。 */
+    private ApiRuleSourceManager apiRuleSources;
+    /** 客户端遥测上报器（15 分钟周期，默认关闭）。 */
+    private TelemetryReporter telemetryReporter;
     private DnsServerHandler handler;
     private DnsHandlerPipeline pipeline;
     private DnsConfig appliedConfig;
@@ -198,7 +224,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
      * 完整启动时序：
      * 1 配置加载校验 → 2 指标 → 3 查询日志 → 4 插件装载与启动 →
      * 5 动态规则服务 → 6 过滤引擎（静态名单+动态规则） → 7 缓存 →
-     * 8 上游转发器 → 9 查询流水线 → 10 UDP/TCP 监听 →
+     * 8 上游转发器 → 8.1 域名分流 → 8.2 本地 Zone → 9 查询流水线 → 10 UDP/TCP 监听 →
      * 11 安全传输（DoT/DoH/DoQ，按配置启用） → 12 Web 管理。
      * 任一环节失败：已启动组件按逆序回滚关闭后抛出。
      */
@@ -234,6 +260,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     PREDICTIVE_DEAD_BAND,
                     () -> 0);
 
+            // 2.5 SQLite 持久化：建库建表（WAL、自动 DDL）+ 重启统计恢复；失败仅降级不阻断
+            initSqlitePersistence(config);
+
             // 3. 查询日志：文件存储不可用时降级为内存模式，不阻断启动
             initQueryLog(config);
 
@@ -247,6 +276,36 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     .resolve("filters").resolve("user-rules.tsv");
             ruleService = new RuleService(rulesPath);
 
+            // 5.5 授权与 API 源：API Key 设置持久化 + 源拦截列表（下载/解析/子树热替换）
+            Path licenseDir = AppPaths.resolveDataDir(config.storage().dataDir());
+            licenseSettings = new LicenseSettingsStore(licenseDir);
+            // 设备码：优先硬件指纹 SHA-256，容器无 MAC 时随机 UUID 兜底，落盘 data/instance.uuid
+            instanceUuid = new InstanceUuidManager(licenseDir);
+            licenseClient = new ApiLicenseClient();
+            SafeRuleDownloader ruleDownloader = new SafeRuleDownloader(new SsrfProtector());
+            apiRuleSources = ApiRuleSourceManager.open(licenseDir.resolve("rules"),
+                    ruleDownloader::fetch);
+
+            // 5.6 遥测上报器：每 15 分钟周期上报；社区版（未绑定 API Key）强制匿名上报，
+            //     授权版需开启“允许遥测”。首次延迟一个周期；Web 管理端「立即上报」按钮同源快照。
+            //     指标口径与仪表盘一致：dns.query.total / dns.query.blocked 计数器 +
+            //     PerformanceSnapshot.lifetimePeakQps + 最近窗口延迟 P50/P95/P99/P999。
+            telemetryReporter = new TelemetryReporter(licenseClient, licenseSettings, instanceUuid,
+                    () -> {
+                        var perf = performanceMetrics == null ? null : performanceMetrics.snapshot();
+                        var overall = perf == null ? null : perf.latency().overall();
+                        return new TelemetryReporter.Snapshot(
+                                metrics.getCounterValue("dns.query.total"),
+                                metrics.getCounterValue("dns.query.blocked"),
+                                perf == null ? 0d : perf.lifetimePeakQps(),
+                                overall == null ? 0d : overall.p50Ms(),
+                                overall == null ? 0d : overall.p95Ms(),
+                                overall == null ? 0d : overall.p99Ms(),
+                                overall == null ? 0d : overall.p999Ms());
+                    },
+                    buildVersion());
+            telemetryReporter.start();
+
             // 6. 过滤引擎：全局/客户端名单 + 动态规则（本地文本 + 远程下载快照）；
             //    ReloadableFilterEngine 内部 AtomicReference，规则变更在旁路线程原子替换
             filterEngine = new ReloadableFilterEngine(buildFilterEngine(config, ruleService));
@@ -257,7 +316,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
             filterReload = new FilterReloadCoordinator(configManager, watchedConfigs,
                     ruleService, filterEngine, cfg -> buildFilterEngine(cfg, ruleService));
             filterReload.start();
+            if (sqliteStorage != null) {
+                filterReload.setRuntimeLog(sqliteStorage.runtimeLog());
+            }
             ruleService.onChange(() -> filterReload.requestRebuild("rules-changed"));
+            // API 源开关/下载完成后走旁路重建：查询线程始终读旧快照，原子 swap 生效
+            apiRuleSources.onChange(
+                    () -> filterReload.requestRebuild("api-rule-sources-changed"));
             // 覆盖 RuleService 构造期已完成的远程缓存加载/快速下载竞态
             filterReload.requestRebuild("startup");
 
@@ -279,18 +344,37 @@ public final class DnsGatewayApplication implements AutoCloseable {
             //     后台构建完成后 AtomicReference 原子切换，查询路径无锁
             applyDomainRouting(config);
 
+            // 8.2 本地 Zone 权威解析：扫描 <dataDir>/zones 下的 default 与网段视图；
+            //     启动时同步构建快照，运行期由 dns-zone-watcher 旁路重载，
+            //     查询路径仅一次 volatile 读，命中后不再进入分流/上游。
+            zoneManager = new ReloadableZoneManager(
+                    AppPaths.resolveDataDir(config.storage().dataDir()).resolve("zones"));
+            zoneManager.reload();
+            zoneManager.startWatching();
+
             // 9. 查询流水线 + 编解码 + 消息处理器
             pipeline = new DnsHandlerPipeline(filterEngine, cache, forwarder,
                     PluginLoader.ofType(plugins, DnsRequestFilter.class),
                     PluginLoader.ofType(plugins, DnsResponseFilter.class),
                     queryLog, metrics);
+            pipeline.setZoneResolver(new LocalZoneResolver(zoneManager));
+            // 慢日志/错误日志：SQLite 启用时注入；热路径只做阈值判断 + 非阻塞入队
+            if (sqliteStorage != null) {
+                pipeline.setSlowLogService(sqliteStorage.slowLog());
+                pipeline.setErrorLogService(sqliteStorage.errorLog());
+            }
             handler = new DnsServerHandler(new DnsjavaCodec(), pipeline, performanceMetrics);
+            if (sqliteStorage != null) {
+                handler.setErrorLogService(sqliteStorage.errorLog());
+            }
 
-            // 10. UDP/TCP 监听：端口占用快速失败并给出指引
+            // 10. UDP/TCP 监听：端口占用快速失败并给出指引；
+            //     ipv6Enabled 时统一走 ServerConfig.listenBindAddress() 换算实际监听地址
             DnsConfig.ServerConfig server = config.server();
+            warnIpv6BindMismatch(server);
             if (server.udpEnabled()) {
                 udpServer = new UdpDnsProxyServer(
-                        new InetSocketAddress(server.bindAddress(), server.udpPort()), handler,
+                        serverListenAddress(server, server.udpPort()), handler,
                         queryGuard);
                 try {
                     udpServer.start();
@@ -300,7 +384,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             }
             if (server.tcpPort() > 0) {
                 tcpServer = new TcpDnsProxyServer(
-                        new InetSocketAddress(server.bindAddress(), server.tcpPort()),
+                        serverListenAddress(server, server.tcpPort()),
                         handler, connections);
                 try {
                     tcpServer.start();
@@ -329,10 +413,12 @@ public final class DnsGatewayApplication implements AutoCloseable {
             });
 
             // 12. Web 管理面：独立端口独立线程池，enabled=false 时不启动
-            initWebAdmin(config.web());
+            initWebAdmin(config);
 
             started.set(true);
             printBanner(config);
+            // 运行日志：记录一次启动轨迹（监听端口 + Zone 热更新状态）
+            recordStartupTrace(config);
         } catch (ConfigValidationException | RuntimeException e) {
             close();
             throw e;
@@ -340,6 +426,29 @@ public final class DnsGatewayApplication implements AutoCloseable {
             close();
             throw new GatewayStartupException("启动失败（配置读取错误）: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 记录一条启动运行日志：监听端口 + Zone 热更新状态，供「综合日志 → 运行日志」追溯。
+     * 只包含标量文本，经有界队列异步落盘，不影响启动耗时。
+     *
+     * @param config 已生效配置
+     */
+    private void recordStartupTrace(DnsConfig config) {
+        if (sqliteStorage == null) {
+            return;
+        }
+        DnsConfig.ServerConfig server = config.server();
+        String ports = "udp=" + (server.udpEnabled() ? server.udpPort() : "off")
+                + ", tcp=" + (server.tcpPort() > 0 ? server.tcpPort() : "off")
+                + ", dot=" + (server.dot().enabled() ? server.dot().port() : "off")
+                + ", doh=" + (server.doh().enabled() ? server.doh().port() : "off")
+                + ", doq=" + (server.doq().enabled() ? server.doq().port() : "off")
+                + ", web=" + (config.web().enabled() ? config.web().port() : "off");
+        String zoneState = zoneManager != null && zoneManager.watching()
+                ? "热更新已启用" : "热更新未启用";
+        sqliteStorage.runtimeLog().info("SERVICE_STARTED",
+                "DNS 网关启动完成；监听 " + ports + "；Zone " + zoneState);
     }
 
     /**
@@ -351,6 +460,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
     public synchronized void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
+        }
+        if (sqliteStorage != null) {
+            sqliteStorage.runtimeLog().info("SERVICE_STOPPING", "收到关闭请求，开始优雅停止");
         }
         if (webAdmin != null) {
             try {
@@ -366,6 +478,22 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 System.err.println("[WARN] 关闭过滤热更新协调器失败: " + e.getMessage());
             }
             filterReload = null;
+        }
+        if (telemetryReporter != null) {
+            try {
+                telemetryReporter.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭遥测上报器失败: " + e.getMessage());
+            }
+            telemetryReporter = null;
+        }
+        if (apiRuleSources != null) {
+            try {
+                apiRuleSources.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 API 源管理器失败: " + e.getMessage());
+            }
+            apiRuleSources = null;
         }
         if (ruleService != null) {
             try {
@@ -426,6 +554,15 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 System.err.println("[WARN] 关闭预测性虚拟线程闸门失败: " + e.getMessage());
             }
         }
+        if (zoneManager != null) {
+            try {
+                // 只停止目录监听；快照仍可供 grace 期内的在途查询读取
+                zoneManager.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭本地 Zone 管理器失败: " + e.getMessage());
+            }
+            zoneManager = null;
+        }
         if (gracePeriodMs > 0 && started.get()) {
             try {
                 Thread.sleep(gracePeriodMs);
@@ -459,6 +596,15 @@ public final class DnsGatewayApplication implements AutoCloseable {
             } catch (Exception e) {
                 System.err.println("[WARN] 关闭查询日志失败: " + e.getMessage());
             }
+        }
+        if (sqliteStorage != null) {
+            try {
+                // 有序排空：queryLog 队列（幂等重入）→ 操作日志队列 → 最终统计快照 → 断连
+                sqliteStorage.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 SQLite 持久化失败: " + e.getMessage());
+            }
+            sqliteStorage = null;
         }
         if (started.get()) {
             System.out.println("DNS 服务已优雅关闭");
@@ -593,23 +739,142 @@ public final class DnsGatewayApplication implements AutoCloseable {
     }
 
     /**
-     * 查询日志装配：路径以 storage.dataDir 为基准（相对 jar 目录，绝对路径直接用），
-     * 保留时长统一按小时传递；文件存储不可用时降级为内存模式。
+     * 查询日志装配（v1.1.0-Beta3 起 SQLite 为唯一持久化通道）。
+     * <p>
+     * <b>配置弃用逻辑：</b>旧 JSONL 通道字段（{@code logging.queryLogPath}、
+     * {@code logging.storageType}、{@code logging.retentionHours}、
+     * {@code logging.retentionDays}）已从内存模型删除——残留于配置文件时
+     * 映射层静默忽略、校验不报错；本方法检测到残留后输出
+     * {@code [INFO] 已弃用 JSONL 日志通道，统一使用 SQLite 持久化}
+     * 并列明被忽略的键，供用户手工清理。
+     * <p>
+     * 解析日志保留时长统一来自 {@code storage.queryLogRetention}（SQLite 生效）。
+     * SQLite 未启用（打开失败）时降级为纯内存模式：环形缓冲仅供查看，重启即清空。
+     * DNS 查询热路径依旧零 SQLite 接触——所有写入由 querylog-writer 后台线程完成；
+     * 启动时 {@code bootstrap} 从 query_logs 表回填最近日志保证页面连续。
      */
     private void initQueryLog(DnsConfig config) {
         DnsConfig.LoggingConfig logging = config.logging();
+        List<String> deprecated = configManager == null
+                ? List.of() : configManager.deprecatedLoggingKeys();
+        if (deprecated.isEmpty()) {
+            System.out.println("[INFO] 已弃用 JSONL 日志通道，统一使用 SQLite 持久化");
+        } else {
+            System.out.println("[INFO] 已弃用 JSONL 日志通道，统一使用 SQLite 持久化"
+                    + "（检测到残留配置已静默忽略: " + String.join(", ", deprecated) + "）");
+        }
         if (!logging.queryLogEnabled()) {
             return;
         }
-        Path logDir = AppPaths.resolveQueryLogDir(
-                AppPaths.resolveDataDir(config.storage().dataDir()), logging.queryLogPath());
-        try {
-            queryLog = QueryLogService.create(new QueryLogConfig(true, logDir.toString(),
-                    logging.retentionHours(), logging.maxEntries(), logging.bufferSize(),
-                    logging.storageType(), logging.statsRetentionHours()));
-        } catch (IOException e) {
-            System.err.println("[WARN] 查询日志文件存储不可用，降级为内存模式: " + e.getMessage());
+        QueryLogConfig queryLogConfig = new QueryLogConfig(true,
+                logging.maxEntries(), logging.bufferSize(), logging.statsRetentionHours());
+        if (sqliteStorage != null) {
+            queryLog = QueryLogService.create(queryLogConfig, sqliteStorage.queryLogStore());
+            sqliteStorage.attachQueryLog(queryLog);
+            try {
+                queryLog.bootstrap(sqliteStorage.queryLogStore()
+                        .loadRecent(logging.maxEntries()));
+            } catch (IOException e) {
+                System.err.println("[WARN] 查询日志重启回填失败（不影响启动）: " + e.getMessage());
+            }
+        } else {
+            System.err.println("[WARN] SQLite 持久化不可用，查询日志为纯内存模式（重启即清空）");
             queryLog = QueryLogService.inMemory(logging.maxEntries());
+        }
+    }
+
+    /**
+     * SQLite 持久化装配（start 第 2.5 步）：打开 {@code <dataDir>/yiandns.db}
+     * （不存在则自动创建 + WAL + 建表建索引），三张表保留时长分别来自
+     * {@code storage.statisticsRetention / queryLogRetention / auditLogRetention}；
+     * 统计快照采集与恢复回调绑定到本进程的指标组件。
+     * 任何失败仅告警并置 null——系统退化为纯内存行为（重启即清空），不阻断启动。
+     */
+    private void initSqlitePersistence(DnsConfig config) {
+        DnsConfig.StorageConfig storage = config.storage();
+        Path dbFile = AppPaths.resolveDataDir(storage.dataDir()).resolve("yiandns.db");
+        try {
+            sqliteStorage = com.example.dns.storage.SqlitePersistenceService.builder()
+                    .dbFile(dbFile)
+                    .statisticsRetentionMillis(com.example.dns.config.RetentionMillis
+                            .parseOrDefault(storage.statisticsRetention(),
+                                    DnsConfig.StorageConfig.DEFAULT_STATISTICS_RETENTION))
+                    .queryLogRetentionMillis(com.example.dns.config.RetentionMillis
+                            .parseOrDefault(storage.queryLogRetention(),
+                                    DnsConfig.StorageConfig.DEFAULT_QUERY_LOG_RETENTION))
+                    .auditLogRetentionMillis(com.example.dns.config.RetentionMillis
+                            .parseOrDefault(storage.auditLogRetention(),
+                                    DnsConfig.StorageConfig.DEFAULT_AUDIT_LOG_RETENTION))
+                    .statsCollector(this::collectStatsSnapshot)
+                    .statsRestorer(this::applyStatsSnapshot)
+                    .open();
+        } catch (IOException | java.sql.SQLException e) {
+            System.err.println("[WARN] SQLite 持久化未启用（查询日志降级为纯内存）: " + e.getMessage());
+            sqliteStorage = null;
+            return;
+        }
+        try {
+            int restored = sqliteStorage.restoreStatistics();
+            if (restored > 0) {
+                System.out.println("已从 SQLite 恢复 " + restored + " 项持久化统计数据: " + dbFile);
+            }
+        } catch (java.sql.SQLException e) {
+            System.err.println("[WARN] SQLite 统计恢复失败（新进程从零累计）: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 统计快照采集（后台刷盘线程每 5 秒调用；只读内存计数器，热路径零参与）。
+     * 键约定见 {@code SqlitePersistenceService.KEY_*}。
+     */
+    private Map<String, Double> collectStatsSnapshot() {
+        Map<String, Double> values = new LinkedHashMap<>();
+        if (metrics instanceof InMemoryMetricsRegistry registry) {
+            registry.counterSnapshot().forEach((name, count) ->
+                    values.put(com.example.dns.storage.SqlitePersistenceService.KEY_COUNTER_PREFIX
+                            + name, (double) count));
+        }
+        if (performanceMetrics != null) {
+            // 0 值不落库：管理端「清除统计数据」后 statistics 表保持真正为空
+            //（否则下一轮快照会把 0 值行写回，看似"清除不彻底"）；有实际累计量时照常持久化
+            long failures = performanceMetrics.lifetimeFailuresValue();
+            if (failures > 0) {
+                values.put(com.example.dns.storage.SqlitePersistenceService.KEY_LIFETIME_FAILURES,
+                        (double) failures);
+            }
+            long peakCount = performanceMetrics.lifetimePeakCountRaw();
+            if (peakCount > 0) {
+                values.put(com.example.dns.storage.SqlitePersistenceService.KEY_LIFETIME_PEAK_COUNT,
+                        (double) peakCount);
+            }
+        }
+        return values;
+    }
+
+    /**
+     * 重启恢复：把 SQLite statistics 表的累计值 seed 回内存（必须在流水线启动前执行，
+     * 与热路径无竞态；峰值按 max 恢复不会回退）。
+     */
+    private void applyStatsSnapshot(Map<String, Double> persisted) {
+        long failures = 0L;
+        long peakCount = 0L;
+        for (Map.Entry<String, Double> entry : persisted.entrySet()) {
+            String key = entry.getKey();
+            long value = Math.round(entry.getValue());
+            if (key.startsWith(com.example.dns.storage.SqlitePersistenceService.KEY_COUNTER_PREFIX)) {
+                if (metrics instanceof InMemoryMetricsRegistry registry) {
+                    registry.seedCounter(
+                            key.substring(com.example.dns.storage
+                                    .SqlitePersistenceService.KEY_COUNTER_PREFIX.length()), value);
+                }
+            } else if (com.example.dns.storage.SqlitePersistenceService.KEY_LIFETIME_FAILURES.equals(key)) {
+                failures = value;
+            } else if (com.example.dns.storage.SqlitePersistenceService.KEY_LIFETIME_PEAK_COUNT.equals(key)) {
+                peakCount = value;
+            }
+        }
+        if (performanceMetrics != null && (failures > 0 || peakCount > 0)) {
+            performanceMetrics.seedLifetime(failures, peakCount);
         }
     }
 
@@ -792,7 +1057,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             } catch (IOException e) {
                 throw new PortInUseException("UDP", server.udpPort(), e);
             }
-            System.out.println("  DNS UDP  : /" + server.bindAddress() + ":" + server.udpPort());
+            System.out.println("  DNS UDP  : " + ListenBinding.describe(udpServer.localAddress()));
         }
         if (server.tcpPort() > 0) {
             try {
@@ -800,7 +1065,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             } catch (IOException e) {
                 throw new PortInUseException("TCP", server.tcpPort(), e);
             }
-            System.out.println("  DNS TCP  : /" + server.bindAddress() + ":" + server.tcpPort());
+            System.out.println("  DNS TCP  : " + ListenBinding.describe(tcpServer.localAddress()));
         }
         initSecureTransports(config, handler);
     }
@@ -810,7 +1075,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         IOException last = null;
         for (int i = 0; i < 10; i++) {
             UdpDnsProxyServer udp = new UdpDnsProxyServer(
-                    new InetSocketAddress(server.bindAddress(), server.udpPort()), handler,
+                    serverListenAddress(server, server.udpPort()), handler,
                     queryGuard);
             try {
                 udp.start();
@@ -827,7 +1092,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         IOException last = null;
         for (int i = 0; i < 10; i++) {
             TcpDnsProxyServer tcp = new TcpDnsProxyServer(
-                    new InetSocketAddress(server.bindAddress(), server.tcpPort()), handler, connections);
+                    serverListenAddress(server, server.tcpPort()), handler, connections);
             try {
                 tcp.start();
                 return tcp;
@@ -845,6 +1110,40 @@ public final class DnsGatewayApplication implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /**
+     * DNS 数据面统一监听地址换算：ipv6Enabled 语义由 {@link DnsConfig.ServerConfig#listenBindAddress()}
+     * 解析（IPv4 通配 → {@code ::}），六个协议入口共用，杜绝各监听器各算各的。
+     */
+    private static InetSocketAddress serverListenAddress(DnsConfig.ServerConfig server, int port) {
+        return new InetSocketAddress(server.listenBindAddress(), port);
+    }
+
+    /** ipv6Enabled=true 但 bindAddress 显式指定非通配 IPv4/主机名时开关被忽略，启动给出一次 WARN。 */
+    private static void warnIpv6BindMismatch(DnsConfig.ServerConfig server) {
+        if (server.ipv6Enabled() && !server.isIpv6ListenEffective()) {
+            System.err.println("[WARN] server.ipv6Enabled=true 但 bindAddress 显式指定了 "
+                    + server.bindAddress() + "（非 IPv4 通配），IPv6 监听不会生效；"
+                    + "如需 IPv6 请将 bindAddress 设为 0.0.0.0（双栈）或显式 IPv6 地址");
+        }
+    }
+
+    /**
+     * Web 管理面监听地址：ipv6Enabled=true 且 web.bindAddress 为 IPv4 通配 0.0.0.0 时跟随改绑 {@code ::}；
+     * 具体 IPv4（默认 127.0.0.1 形态）与显式 IPv6 保持原语义——JDK HttpServer 无 socket option 通道，
+     * 绑定 {@code ::} 后 IPv4 可达性取决于操作系统 IPV6_V6ONLY 默认值，故给出一次性提示。
+     */
+    private static String webListenBind(DnsConfig config) {
+        DnsConfig.WebConfig web = config.web();
+        String bind = web.bindAddress();
+        if (config.server().ipv6Enabled() && "0.0.0.0".equals(bind)) {
+            System.out.println("[INFO] Web 管理面随 server.ipv6Enabled 改绑 [::]；"
+                    + "JDK HttpServer 无法设置 IPV6_V6ONLY，IPv4 可达性随操作系统默认——"
+                    + "需保留 127.0.0.1 本机管理访问时请将 web.bindAddress 保持为具体 IPv4 地址");
+            return "::";
+        }
+        return bind;
     }
 
     private void stopTransportServers() {
@@ -1018,21 +1317,21 @@ public final class DnsGatewayApplication implements AutoCloseable {
         String minTlsVersion = server.tls().minVersion();
         if (dot.enabled()) {
             dotServer = new DoTServer(
-                    new InetSocketAddress(server.bindAddress(), dot.port()),
+                    serverListenAddress(server, dot.port()),
                     handler, tlsMaterial, connections, minTlsVersion,
                     queryGuard);
             dotServer.start();
         }
         if (doh.enabled()) {
             dohServer = new DoHServer(
-                    new InetSocketAddress(server.bindAddress(), doh.port()),
+                    serverListenAddress(server, doh.port()),
                     handler, tlsMaterial, doh.path(), connections, minTlsVersion,
                     queryGuard);
             dohServer.start();
         }
         if (doq.enabled()) {
             doqServer = new DoQServer(
-                    new InetSocketAddress(server.bindAddress(), doq.port()), handler, tlsMaterial,
+                    serverListenAddress(server, doq.port()), handler, tlsMaterial,
                     queryGuard);
             doqServer.start();
         }
@@ -1049,7 +1348,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         }
         byte[] psk = YiANLinkCrypto.presharedKey(link.psk());
         YiANLinkServer server = new YiANLinkServer(
-                new InetSocketAddress(config.server().bindAddress(), link.port()),
+                serverListenAddress(config.server(), link.port()),
                 psk,
                 (payload, clientIp) -> handler.process(payload, clientIp, "YIANLINK"),
                 connections);
@@ -1062,23 +1361,28 @@ public final class DnsGatewayApplication implements AutoCloseable {
     }
 
 
-    private void initWebAdmin(DnsConfig.WebConfig webConfig) {
+    private void initWebAdmin(DnsConfig config) {
+        DnsConfig.WebConfig webConfig = config.web();
         if (!webConfig.enabled()) {
             return;
         }
         webAdmin = WebAdminServer.builder(
-                        new InetSocketAddress(webConfig.bindAddress(), webConfig.port()))
+                        new InetSocketAddress(webListenBind(config), webConfig.port()))
                 .configManager(configManager)
                 .metrics(metrics)
                 .performanceMetrics(performanceMetrics)
                 .queryLog(queryLog)
                 .plugins(plugins)
                 .ruleService(ruleService)
+                .zoneManager(zoneManager)
+                .license(new WebAdminServer.LicenseComponents(
+                        licenseSettings, licenseClient, apiRuleSources, telemetryReporter))
                 .cache(cache)
                 .connectionTracker(connections)
                 .restartHandler(this::requestRestart)
                 .shutdownHandler(this::requestShutdown)
                 .upstreamStateResetter(this::resetUpstreamState)
+                .sqlitePersistence(sqliteStorage)
                 .build();
         try {
             webAdmin.start();
@@ -1106,6 +1410,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
         List<FilterRule> dynamicRewrites = addGlobalGroups(builder, filter, snapshot.rewriteRules());
         addClientGroups(builder, filter.clients());
         addDynamicGroups(builder, snapshot, dynamicRewrites);
+        // API 源子树：按 sourceId 分别编译；组 priority=-1 为纯增量，
+        // 仅在既有组全部未命中时生效，不改变既有匹配语义
+        if (apiRuleSources != null) {
+            for (FilterRuleGroup sourceGroup : apiRuleSources.compiledGroups()) {
+                builder.addGroup(sourceGroup);
+            }
+        }
         return builder.build();
     }
 
@@ -1264,19 +1575,19 @@ public final class DnsGatewayApplication implements AutoCloseable {
         if (codenameTagline != null) {
             System.out.println("----" + codenameTagline + "----");
         }
-        System.out.println("  DNS UDP  : " + (udpServer == null ? "已禁用" : udpServer.localAddress()));
-        System.out.println("  DNS TCP  : " + (tcpServer == null ? "已禁用" : tcpServer.localAddress().toString()));
+        // 横幅统一打印各协议实际监听地址（IPv6 双栈时形如 "[::]:53 (IPv6 双栈)"，见 ListenBinding.describe）。
+        System.out.println("  DNS UDP  : " + (udpServer == null ? "已禁用" : ListenBinding.describe(udpServer.localAddress())));
+        System.out.println("  DNS TCP  : " + (tcpServer == null ? "已禁用" : ListenBinding.describe(tcpServer.localAddress())));
         System.out.println("  DoT      : " + (dotServer == null ? "已禁用"
-                : dotServer.localAddress() + secureClientHint(config, "dot", config.server().dot().port())));
+                : ListenBinding.describe(dotServer.localAddress()) + secureClientHint(config, "dot", config.server().dot().port())));
         System.out.println("  DoH      : " + (dohServer == null ? "已禁用"
-                : dohServer.localAddress() + " " + config.server().doh().path()
+                : ListenBinding.describe(dohServer.localAddress()) + " " + config.server().doh().path()
                 + dohClientUrl(config)));
         System.out.println("  DoQ      : " + (doqServer == null ? "已禁用"
-                : doqServer.localAddress() + secureClientHint(config, "doq", config.server().doq().port())));
+                : ListenBinding.describe(doqServer.localAddress()) + secureClientHint(config, "doq", config.server().doq().port())));
         System.out.println("  YiANLink : " + (yianLinkServer == null ? "已禁用"
-                : yianLinkServer.localAddress()));
-        System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用"
-                : config.web().bindAddress() + ":" + webAdmin.port()));
+                : ListenBinding.describe(yianLinkServer.localAddress())));
+        System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用" : ListenBinding.describe(webAdmin.localAddress())));
         System.out.println("  预测闸门 : " + (queryGuard == null ? "未启用"
                 : PREDICTIVE_MAX_VIRTUAL_THREADS + " (最小安全 " + PREDICTIVE_MIN_SAFETY_THRESHOLD
                 + ", jerk上限 " + PREDICTIVE_MAX_JERK_LIMIT + ")"));
@@ -1287,10 +1598,28 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 ? "启用[" + cacheEngineLabel() + "](" + config.cache().maxEntries() + " 条)" : "禁用"));
         System.out.println("  域名分流 : " + config.domainRouting().size()
                 + " 条规则（精确/通配符 → 指定上游）");
-        System.out.println("  查询日志 : " + (queryLog == null ? "禁用" : config.logging().storageType()
-                + " @" + AppPaths.resolveQueryLogDir(
-                AppPaths.resolveDataDir(config.storage().dataDir()), config.logging().queryLogPath())
-                + "，保留 " + RetentionFormatter.format(config.logging().retentionHours())));
+        System.out.println("  本地Zone : " + describeLocalZone());
+        // v1.1.0-Beta3：JSONL 通道移除后查询日志统一 SQLite 落盘（query_logs 表）
+        System.out.println("  查询日志 : " + (queryLog == null ? "禁用"
+                : sqliteStorage != null
+                    ? "SQLite <dataDir>/yiandns.db:query_logs，保留 "
+                        + config.storage().queryLogRetention()
+                    : "纯内存（SQLite 不可用，重启即清空）"));
+    }
+
+    /** 启动横幅：本地 Zone 加载概况与热更新状态。 */
+    private String describeLocalZone() {
+        ZoneManager manager = zoneManager;
+        if (manager == null) {
+            return "未启用";
+        }
+        ZoneSnapshot snapshot = manager.snapshot();
+        if (snapshot.zoneCount() == 0) {
+            return "未加载（" + manager.zonesDirectory() + "）";
+        }
+        return snapshot.zoneCount() + " 个区 / " + snapshot.recordCount() + " 条记录 / "
+                + snapshot.viewCount() + " 个视图"
+                + (manager.watching() ? "（热更新已启用）" : "（热更新未启用）");
     }
 
     /** 安全传输客户端提示：配置了对外域名时输出 " → 域名:端口"，便于运维直接复制给客户端。 */

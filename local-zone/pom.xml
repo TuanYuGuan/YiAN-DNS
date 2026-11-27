@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.example.dns</groupId>
+        <artifactId>dns-parent</artifactId>
+        <version>1.1.0-Beta3</version>
+    </parent>
+    <artifactId>local-zone</artifactId>
+    <name>Local Zone</name>
+    <description>本地 Zone 权威解析：BIND .zone 导入、View 目录隔离、LPM 网段匹配、无锁快照</description>
+    <dependencies>
+        <dependency>
+            <groupId>com.example.dns</groupId>
+            <artifactId>dns-server-api</artifactId>
+        </dependency>
+        <!-- 必须使用 dnsjava 官方 Master/Record/ReverseMap，禁止手写 zone 文本切分 -->
+        <dependency>
+            <groupId>dnsjava</groupId>
+            <artifactId>dnsjava</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

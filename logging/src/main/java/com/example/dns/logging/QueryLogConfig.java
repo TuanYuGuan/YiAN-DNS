@@ -12,74 +12,56 @@
 
 package com.example.dns.logging;
 
-import java.util.Locale;
-import java.util.Objects;
 
 /**
- * 查询日志运行配置：开关、落盘路径、保留时长（小时）、内存最大条目、缓冲大小、存储类型、统计窗口（小时）。
- * 保留时长统一以小时为单位存储（如 168 = 7 天、720 = 30 天、2160 = 90 天）。
- * 存储类型：JSONL（按天轮转的 JSON Lines 文件，默认）或 MEMORY（仅内存队列，不落盘）。
- * statsRetentionHours：统计小时桶滚动窗口，默认 24。
+ * 查询日志运行配置：开关、内存环形缓冲容量、异步队列容量、统计小时桶窗口。
+ * <p>
+ * <b>v1.1.0-Beta3 配置弃用说明：</b>JSONL 文件通道已整体移除，本配置不再携带
+ * {@code path}（原 {@code logging.queryLogPath}）与 {@code storageType}
+ * （原 {@code logging.storageType}）与 {@code retentionHours}
+ * （原 {@code logging.retentionHours}）——解析日志唯一持久化通道为
+ * SQLite {@code query_logs} 表，保留时长由 {@code storage.queryLogRetention}
+ * 独立控制；旧字段若残留在配置文件中会被配置映射静默忽略（不报错）。
+ * <p>
+ * 非法值（≤0 / null）在紧凑构造器中归一为内置默认，保证内存参数永远合法。
  */
 public record QueryLogConfig(
         boolean enabled,
-        String path,
-        int retentionHours,
         int maxEntries,
         int bufferSize,
-        String storageType,
         int statsRetentionHours
 ) {
-    public static final String STORAGE_JSONL = "JSONL";
-    public static final String STORAGE_MEMORY = "MEMORY";
-    public static final int DEFAULT_RETENTION_HOURS = 168;
+    public static final int DEFAULT_MAX_ENTRIES = 100_000;
+    public static final int DEFAULT_BUFFER_SIZE = 8_192;
     public static final int DEFAULT_STATS_RETENTION_HOURS = 24;
 
     public QueryLogConfig {
-        path = path == null || path.isBlank() ? "data/querylog" : path.trim();
-        if (retentionHours <= 0) {
-            retentionHours = DEFAULT_RETENTION_HOURS;
-        }
         if (maxEntries <= 0) {
-            maxEntries = 100_000;
+            maxEntries = DEFAULT_MAX_ENTRIES;
         }
         if (bufferSize <= 0) {
-            bufferSize = 8_192;
-        }
-        storageType = storageType == null || storageType.isBlank()
-                ? STORAGE_JSONL : storageType.trim().toUpperCase(Locale.ROOT);
-        if (!STORAGE_JSONL.equals(storageType) && !STORAGE_MEMORY.equals(storageType)) {
-            storageType = STORAGE_JSONL;
+            bufferSize = DEFAULT_BUFFER_SIZE;
         }
         if (statsRetentionHours <= 0) {
             statsRetentionHours = DEFAULT_STATS_RETENTION_HOURS;
         }
+
     }
 
-    /** 旧 6 参构造器：统计窗口默认 24 小时。 */
-    public QueryLogConfig(boolean enabled, String path, int retentionHours, int maxEntries,
-                          int bufferSize, String storageType) {
-        this(enabled, path, retentionHours, maxEntries, bufferSize, storageType,
-                DEFAULT_STATS_RETENTION_HOURS);
-    }
-
-    /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
-    public QueryLogConfig(boolean enabled, String path, int retentionDays) {
-        this(enabled, path, retentionDays * 24, 100_000, 8_192, STORAGE_JSONL,
-                DEFAULT_STATS_RETENTION_HOURS);
-    }
-
-    public boolean fileBacked() {
-        return STORAGE_JSONL.equals(storageType);
-    }
-
+    /** 默认配置：启用、10 万条环形缓冲、8192 队列、24 小时统计窗口。 */
     public static QueryLogConfig defaults() {
-        return new QueryLogConfig(true, "data/querylog", DEFAULT_RETENTION_HOURS,
-                100_000, 8_192, STORAGE_JSONL, DEFAULT_STATS_RETENTION_HOURS);
+        return new QueryLogConfig(true, DEFAULT_MAX_ENTRIES, DEFAULT_BUFFER_SIZE,
+                DEFAULT_STATS_RETENTION_HOURS);
     }
 
+    /**
+     * 仅内存模式（SQLite 不可用时的降级通道）：数据保留在环形缓冲，进程退出即清空。
+     *
+     * @param maxEntries 环形缓冲容量
+     * @return 启用但无持久化 store 的配置
+     */
     public static QueryLogConfig memoryOnly(int maxEntries) {
-        return new QueryLogConfig(true, "data/querylog", DEFAULT_RETENTION_HOURS,
-                maxEntries, 8_192, STORAGE_MEMORY, DEFAULT_STATS_RETENTION_HOURS);
+        return new QueryLogConfig(true, maxEntries, DEFAULT_BUFFER_SIZE,
+                DEFAULT_STATS_RETENTION_HOURS);
     }
 }

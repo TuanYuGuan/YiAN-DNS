@@ -82,20 +82,7 @@
           <div class="section-divider"></div>
 
           <section class="settings-section">
-            <div class="section-title">数据存储</div>
-            <el-form-item label="数据目录">
-              <el-input v-model="basic.dataDir" placeholder="data（相对 Jar 目录）" class="system-input" />
-              <div class="form-tip">数据库、规则缓存等运行数据根目录；相对路径以 Jar 目录为基准，也可填绝对路径</div>
-            </el-form-item>
-            <el-form-item>
-              <el-button type="primary" :loading="saving.system" @click="saveSystem">保存系统设置</el-button>
-              <el-button @click="loadAll">重置</el-button>
-            </el-form-item>
-          </section>
 
-          <div class="section-divider"></div>
-
-          <section class="settings-section">
             <div class="section-title">系统操作</div>
             <el-form-item label="服务控制">
               <el-button type="warning" :loading="restarting" @click="confirmRestart">重启服务</el-button>
@@ -108,22 +95,59 @@
         </el-tab-pane>
 
         <el-tab-pane label="日志设置" name="log">
-          <el-form-item label="查询日志子目录">
-            <el-input v-model="basic.queryLogPath" placeholder="querylog（相对数据目录）" class="system-input" />
-            <div class="form-tip">相对路径以数据目录为基准，也可填绝对路径</div>
-          </el-form-item>
-          <el-form-item label="日志保存时间">
-            <el-select v-model="basic.retentionChoice" class="time-select">
-              <el-option v-for="o in LOG_RETENTION_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
-              <el-option label="自定义" value="custom" />
-            </el-select>
-            <el-input-number
-              v-if="basic.retentionChoice === 'custom'"
-              v-model="basic.customRetentionHours"
-              :min="1" :max="8760" controls-position="right" class="time-input"
-            />
-            <span class="time-hint">{{ formatRetention(retentionHoursOf(basic)) }}</span>
-          </el-form-item>
+          <section class="settings-section">
+            <div class="section-title">数据存储</div>
+            <el-form-item label="数据目录">
+              <el-input v-model="basic.dataDir" placeholder="data（相对 Jar 目录）" class="system-input" />
+              <div class="form-tip">数据库、规则缓存等运行数据根目录；相对路径以 Jar 目录为基准，也可填绝对路径</div>
+            </el-form-item>
+            <el-form-item label="统计数据保留">
+              <el-select v-model="basic.statisticsRetentionChoice" class="time-select">
+                <el-option v-for="o in STORAGE_RETENTION_OPTIONS" :key="'st:' + o.value" :label="o.label" :value="o.value" />
+                <el-option label="自定义" value="custom" />
+              </el-select>
+              <el-input-number
+                v-if="basic.statisticsRetentionChoice === 'custom'"
+                v-model="basic.customStatisticsHours"
+                :min="1" :max="8760" controls-position="right" class="time-input"
+              />
+              <span class="time-hint">{{ storageRetentionLabel(storageRetentionOf('statistics')) }}</span>
+            </el-form-item>
+            <el-form-item label="解析日志保留">
+              <el-select v-model="basic.queryLogRetentionChoice" class="time-select">
+                <el-option v-for="o in STORAGE_RETENTION_OPTIONS" :key="'ql:' + o.value" :label="o.label" :value="o.value" />
+                <el-option label="自定义" value="custom" />
+              </el-select>
+              <el-input-number
+                v-if="basic.queryLogRetentionChoice === 'custom'"
+                v-model="basic.customQueryLogHours"
+                :min="1" :max="8760" controls-position="right" class="time-input"
+              />
+              <span class="time-hint">{{ storageRetentionLabel(storageRetentionOf('queryLog')) }}</span>
+            </el-form-item>
+            <el-form-item label="操作日志保留">
+              <el-select v-model="basic.auditLogRetentionChoice" class="time-select">
+                <el-option v-for="o in STORAGE_RETENTION_OPTIONS" :key="'au:' + o.value" :label="o.label" :value="o.value" />
+                <el-option label="自定义" value="custom" />
+              </el-select>
+              <el-input-number
+                v-if="basic.auditLogRetentionChoice === 'custom'"
+                v-model="basic.customAuditLogHours"
+                :min="1" :max="8760" controls-position="right" class="time-input"
+              />
+              <span class="time-hint">{{ storageRetentionLabel(storageRetentionOf('auditLog')) }}</span>
+            </el-form-item>
+            <div class="form-tip">
+              统计/解析/操作日志持久化于 SQLite（dataDir/yiandns.db），重启不丢失；三项保留时长独立生效，每小时自动清理过期数据。
+            </div>
+            <el-form-item>
+              <el-button type="primary" :loading="saving.system" @click="saveSystem">保存存储设置</el-button>
+              <el-button @click="loadAll">重置</el-button>
+            </el-form-item>
+          </section>
+
+          <div class="section-divider"></div>
+
           <el-form-item label="统计保存时间">
             <el-select v-model="basic.statsChoice" class="time-select">
               <el-option v-for="o in STATS_RETENTION_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
@@ -147,9 +171,12 @@
             <el-button class="danger-outline" :loading="clearing" @click="confirmClear('stats')">
               清除统计数据
             </el-button>
+            <div class="form-tip">
+              清除保存数据 = 解析日志（query_logs）+ 操作日志（audit_logs）；清除统计数据 = statistics 表与内存计数。三张 SQLite 表均有对应清理入口。
+            </div>
           </el-form-item>
           <div class="form-tip notes">
-            日志位置与保留时长在服务重启后完全生效；清除操作不可恢复。
+            统计保存时间为内存小时桶滚动窗口，重启后由 SQLite 持久化统计自动恢复累计值；清除操作不可恢复。
           </div>
         </el-tab-pane>
       </el-tabs>
@@ -161,7 +188,7 @@
         <el-form-item label="上游 DNS 服务器">
           <div class="upstream-block">
             <div class="upstream-toolbar">
-              <span class="form-tip">支持 UDP / TCP / DOT / DOH / HTTP；保存后立即生效，无需重启</span>
+              <span class="form-tip">支持 UDP / TCP / DOT / DOH；保存后立即生效，无需重启</span>
               <div class="upstream-actions">
                 <el-button size="small" :loading="resettingUpstreams" @click="resetUpstreams">
                   重置上游状态
@@ -560,12 +587,18 @@ const RULE_UPDATE_OPTIONS = [
   { label: '3 天', value: 259200 },
   { label: '7 天', value: 604800 }
 ]
-const LOG_RETENTION_OPTIONS = [
-  { label: '1 天', value: 24 },
-  { label: '7 天', value: 168 },
-  { label: '30 天', value: 720 },
-  { label: '90 天', value: 2160 }
+// storage.*Retention 下拉预设（value 直接落库 RetentionMillis 语法字符串，全局唯一键为前缀+value）
+const STORAGE_RETENTION_OPTIONS = [
+  { label: '1 小时', value: '1h' },
+  { label: '6 小时', value: '6h' },
+  { label: '12 小时', value: '12h' },
+  { label: '1 天', value: '1d' },
+  { label: '7 天', value: '7d' },
+  { label: '30 天', value: '30d' },
+  { label: '90 天', value: '90d' },
+  { label: '180 天', value: '180d' }
 ]
+
 const STATS_RETENTION_OPTIONS = [
   { label: '1 天（24 小时）', value: 24 },
   { label: '7 天（168 小时）', value: 168 },
@@ -598,11 +631,15 @@ const shuttingDown = ref(false)
 
 const basic = reactive({
   dataDir: 'data',
-  queryLogPath: 'querylog',
-  retentionChoice: 168,
-  customRetentionHours: 24,
+
   statsChoice: 24,
-  customStatsHours: 24
+  customStatsHours: 24,
+  statisticsRetentionChoice: '30d',
+  customStatisticsHours: 24,
+  queryLogRetentionChoice: '7d',
+  customQueryLogHours: 24,
+  auditLogRetentionChoice: '90d',
+  customAuditLogHours: 24
 })
 
 const sysInfo = reactive({
@@ -788,11 +825,45 @@ const rules = reactive({
   custom: ruleTemplate()
 })
 
-function retentionHoursOf(form) {
-  return form.retentionChoice === 'custom'
-    ? Math.max(1, Math.round(form.customRetentionHours || 1))
-    : form.retentionChoice
+/**
+ * 取某项 storage 保留时长（RetentionMillis 语法字符串，如 '7d'、'36h'）。
+ * @param {'statistics'|'queryLog'|'auditLog'} kind 配置类别
+ */
+function storageRetentionOf(kind) {
+  const map = {
+    statistics: ['statisticsRetentionChoice', 'customStatisticsHours'],
+    queryLog: ['queryLogRetentionChoice', 'customQueryLogHours'],
+    auditLog: ['auditLogRetentionChoice', 'customAuditLogHours']
+  }
+  const [choiceKey, hoursKey] = map[kind]
+  const choice = basic[choiceKey]
+  if (choice !== 'custom') return choice
+  return `${Math.max(1, Math.round(basic[hoursKey] || 1))}h`
 }
+
+/** 把配置值（'7d'/'36h' 等）同步进下拉与自定义小时数状态。 */
+function applyStorageRetention(raw, choiceKey, hoursKey) {
+  const value = String(raw || '')
+  if (STORAGE_RETENTION_OPTIONS.some(o => o.value === value)) {
+    basic[choiceKey] = value
+  } else {
+    basic[choiceKey] = 'custom'
+    const hours = /^(\d+)h$/.exec(value)
+    const days = /^(\d+)d$/.exec(value)
+    if (hours) basic[hoursKey] = Number(hours[1])
+    else if (days) basic[hoursKey] = Number(days[1]) * 24
+  }
+}
+
+/** 保留时长中文提示。 */
+function storageRetentionLabel(value) {
+  const days = /^(\d+)d$/.exec(value)
+  const hours = /^(\d+)h$/.exec(value)
+  if (days) return `${days[1]} 天（${Number(days[1]) * 24} 小时）`
+  if (hours) return `${hours[1]} 小时`
+  return value
+}
+
 
 function statsHoursOf(form) {
   return form.statsChoice === 'custom'
@@ -823,15 +894,14 @@ async function loadAll() {
   try {
     const cfg = await fetchConfig()
     basic.dataDir = cfg.storage?.dataDir ?? 'data'
-    basic.queryLogPath = cfg.logging?.queryLogPath ?? 'querylog'
-    const hours = Number(cfg.logging?.retentionHours ?? 168)
-    const preset = LOG_RETENTION_OPTIONS.find(o => o.value === hours)
-    if (preset) {
-      basic.retentionChoice = preset.value
-    } else {
-      basic.retentionChoice = 'custom'
-      basic.customRetentionHours = hours
-    }
+
+    applyStorageRetention(cfg.storage?.statisticsRetention ?? '30d',
+      'statisticsRetentionChoice', 'customStatisticsHours')
+    applyStorageRetention(cfg.storage?.queryLogRetention ?? '7d',
+      'queryLogRetentionChoice', 'customQueryLogHours')
+    applyStorageRetention(cfg.storage?.auditLogRetention ?? '90d',
+      'auditLogRetentionChoice', 'customAuditLogHours')
+
     const statsHours = Number(cfg.logging?.statsRetentionHours ?? 24)
     const statsPreset = STATS_RETENTION_OPTIONS.find(o => o.value === statsHours)
     if (statsPreset) {
@@ -887,7 +957,12 @@ async function saveSystem() {
   saving.system = true
   try {
     await saveConfig({
-      storage: { dataDir: basic.dataDir.trim() || 'data' }
+      storage: {
+        dataDir: basic.dataDir.trim() || 'data',
+        statisticsRetention: storageRetentionOf('statistics'),
+        queryLogRetention: storageRetentionOf('queryLog'),
+        auditLogRetention: storageRetentionOf('auditLog')
+      }
     })
     ElMessage.success('系统设置已保存到配置文件')
   } catch (e) {
@@ -899,18 +974,15 @@ async function saveSystem() {
 }
 
 async function saveLog() {
-  const hours = retentionHoursOf(basic)
   const statsHours = statsHoursOf(basic)
   saving.log = true
   try {
     await saveConfig({
       logging: {
-        queryLogPath: basic.queryLogPath.trim() || 'querylog',
-        retentionHours: hours,
         statsRetentionHours: statsHours
       }
     })
-    ElMessage.success('日志设置已保存到配置文件' + (hours < 24 || statsHours < 24 ? '（不足 1 天按 1 天执行）' : ''))
+    ElMessage.success('日志设置已保存到配置文件' + (statsHours < 24 ? '（不足 1 天按 1 天执行）' : ''))
   } catch (e) {
     console.error('[DNS控制台] 保存日志设置失败:', e)
     ElMessage.error('保存失败：' + e.message)
@@ -1111,8 +1183,8 @@ async function confirmClear(kind) {
   try {
     await ElMessageBox.confirm(
       isLog
-        ? '将清空内存中的查询记录并删除磁盘 JSONL 日志文件，且不可恢复。确定继续？'
-        : '将清零统计小时桶、累计计数与排行，并重置仪表盘指标计数器。确定继续？',
+        ? '将清空内存中的查询记录，并删除 SQLite 中的解析日志（query_logs）与操作日志（audit_logs），且不可恢复。确定继续？'
+        : '将清零统计小时桶、累计计数与排行，重置仪表盘指标计数器，并清空 SQLite 统计数据（statistics）。确定继续？',
       '确认清除',
       { type: 'warning', confirmButtonText: '确定清除', cancelButtonText: '取消' }
     )

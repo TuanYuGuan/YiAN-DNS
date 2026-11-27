@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 预测闸门常量校准（v1.0.4-Beta1 实测 / v1.0.4-Beta2 固化）后的回归断言：
+ * 预测闸门常量校准（v1.0.4-Beta1 实测 / v1.1.0-Beta1 固化）后的回归断言：
  * 许可上限、防抖死区、洪峰快速拒绝、拉格朗日 safety 公式边界、装配常量与 Javadoc 一致。
  */
 class PredictiveVirtualThreadGuardCalibrationTest {
@@ -191,10 +191,16 @@ class PredictiveVirtualThreadGuardCalibrationTest {
 
     @Test
     void releaseCodenameCoversBeta2Line() {
-        // 版本口径：1.0.4-Beta2 落在 1.0.0→1.2.20 代号区间，横幅代号必须仍为 Marhaba。
-        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.0.4-Beta2"));
+        // 版本口径：1.1.0-Beta1 落在 1.0.0→1.2.20 代号区间，横幅代号必须仍为 Marhaba。
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.0-Beta1"));
         assertEquals("Your name lit up my world.",
-                DnsGatewayApplication.releaseTagline("1.0.4-Beta2"));
+                DnsGatewayApplication.releaseTagline("1.1.0-Beta1"));
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.0-Beta2"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.1.0-Beta2"));
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.0-Beta3"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.1.0-Beta3"));
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.0.4-Beta1"));
     }
 }

@@ -23,19 +23,27 @@ import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.controller.AuthController;
 import com.example.dns.web.controller.ConfigController;
 import com.example.dns.web.controller.ConnectionsController;
+import com.example.dns.web.controller.LogQueryController;
 import com.example.dns.web.controller.MaintenanceController;
 import com.example.dns.web.controller.MetricsController;
 import com.example.dns.web.controller.PerformanceMetricsController;
 import com.example.dns.web.controller.PluginController;
 import com.example.dns.web.controller.QueryLogController;
 import com.example.dns.web.controller.RuleController;
+import com.example.dns.web.controller.LicenseController;
 import com.example.dns.web.controller.StatusController;
 import com.example.dns.web.controller.SystemController;
 import com.example.dns.web.controller.SystemInfoController;
 import com.example.dns.web.controller.UpstreamController;
+import com.example.dns.web.controller.ZoneController;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
+import com.example.dns.web.license.ApiLicenseClient;
+import com.example.dns.web.license.ApiRuleSourceManager;
+import com.example.dns.web.license.LicenseSettingsStore;
+import com.example.dns.web.license.TelemetryReporter;
+import com.example.dns.zone.ZoneManager;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
@@ -62,11 +70,14 @@ public final class WebAdminServer implements AdminServer {
     private final List<DnsPlugin> plugins;
     private final AuthService auth;
     private final RuleService ruleService;
+    private final ZoneManager zoneManager;
+    private final LicenseComponents license;
     private final DnsCache cache;
     private final ConnectionsTracker connectionTracker;
     private final Runnable restartHandler;
     private final Runnable shutdownHandler;
     private final UpstreamStateResetter upstreamStateResetter;
+    private final com.example.dns.storage.SqlitePersistenceService sqlitePersistence;
     private final Executor executor;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
@@ -80,11 +91,14 @@ public final class WebAdminServer implements AdminServer {
         this.plugins = builder.plugins == null ? List.of() : List.copyOf(builder.plugins);
         this.auth = builder.auth;
         this.ruleService = builder.ruleService;
+        this.zoneManager = builder.zoneManager;
+        this.license = builder.license;
         this.cache = builder.cache;
         this.connectionTracker = builder.connectionTracker;
         this.restartHandler = builder.restartHandler;
         this.shutdownHandler = builder.shutdownHandler;
         this.upstreamStateResetter = builder.upstreamStateResetter;
+        this.sqlitePersistence = builder.sqlitePersistence;
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
@@ -98,21 +112,35 @@ public final class WebAdminServer implements AdminServer {
     public void start() throws IOException {
         server = HttpServer.create(bindAddress, 0);
         server.setExecutor(executor);
+        // SQLite 持久化服务（可为 null：未启用时审计注入自动跳过、查询接口 503）
+        final com.example.dns.storage.AuditLogService auditLog =
+                sqlitePersistence == null ? null : sqlitePersistence.auditLog();
         HttpRouter router = new HttpRouter(auth);
-        new AuthController(auth).register(router);
+        new AuthController(auth, auditLog).register(router);
         new StatusController(configManager, auth, startedAtEpochMs,
                 true, bindAddress.getAddress().getHostAddress(), portOrNull(), cache).register(router);
         new QueryLogController(queryLog).register(router);
         new RuleController(ruleService).register(router);
+        if (license != null) {
+            // v1 授权状态 + API 源拦截列表（组件由网关装配注入；缺省不挂载）
+            new LicenseController(license.settings(), license.client(), license.sources(),
+                    license.reporter())
+                    .register(router);
+        }
         new PluginController(plugins).register(router);
-        new ConfigController(configManager).register(router);
+        new ConfigController(configManager, auth, auditLog).register(router);
         new MetricsController(metrics, queryLog).register(router);
         new PerformanceMetricsController(performanceMetrics).register(router);
         new ConnectionsController(connectionTracker).register(router);
-        new MaintenanceController(queryLog, metrics, performanceMetrics).register(router);
-        new SystemController(restartHandler, shutdownHandler).register(router);
+        new MaintenanceController(queryLog, metrics, performanceMetrics,
+                sqlitePersistence, auth, auditLog).register(router);
+        new SystemController(restartHandler, shutdownHandler, auth, auditLog).register(router);
         new SystemInfoController().register(router);
         new UpstreamController(upstreamStateResetter).register(router);
+        // 本地 Zone：状态查询 + .zone 文件上传（ZoneManager 为空时接口返回 503）
+        new ZoneController(zoneManager).register(router);
+        // 综合日志：操作/错误/运行/慢日志查询 + 运行时阈值设置（持久化未启用时 503）
+        new LogQueryController(sqlitePersistence, auth).register(router);
         router.anonymous("GET", "/", this::dashboard);
         router.anonymous("GET", "/index.html", this::dashboard);
         server.createContext("/assets/", this::staticAsset);
@@ -126,6 +154,7 @@ public final class WebAdminServer implements AdminServer {
 
     @Override
     public void stop() {
+
         if (server != null) {
             server.stop(0);
         }
@@ -133,6 +162,11 @@ public final class WebAdminServer implements AdminServer {
 
     public int port() {
         return server == null ? bindAddress.getPort() : server.getAddress().getPort();
+    }
+
+    /** 实际绑定地址（启动后取 HttpServer 绑定结果，含 IPv6；未启动时回退配置值）。 */
+    public InetSocketAddress localAddress() {
+        return server == null ? bindAddress : server.getAddress();
     }
 
     public AuthService auth() {
@@ -181,6 +215,25 @@ public final class WebAdminServer implements AdminServer {
         }
     }
 
+    /**
+     * 授权与 API 源组件组（网关装配注入）。
+     *
+     * @param settings 授权设置存储（API Key / 遥测开关）
+     * @param client   API-Server 客户端（授权查询 / 目录拉取 / 遥测）
+     * @param sources  API 源拦截列表管理器（开关 / 缓存 / 热替换）
+     * @param reporter 遥测上报器（“立即上报”端点用）；为空时该端点返回 503
+     */
+    public record LicenseComponents(LicenseSettingsStore settings, ApiLicenseClient client,
+                                    ApiRuleSourceManager sources,
+                                    TelemetryReporter reporter) {
+
+        /** 兼容构造：无遥测上报器。 */
+        public LicenseComponents(LicenseSettingsStore settings, ApiLicenseClient client,
+                                 ApiRuleSourceManager sources) {
+            this(settings, client, sources, null);
+        }
+    }
+
     public static final class Builder {
 
         private final InetSocketAddress bindAddress;
@@ -191,6 +244,8 @@ public final class WebAdminServer implements AdminServer {
         private List<DnsPlugin> plugins;
         private AuthService auth;
         private RuleService ruleService;
+        private ZoneManager zoneManager;
+        private LicenseComponents license;
         private DnsCache cache;
         private ConnectionsTracker connectionTracker;
         private Executor executor;
@@ -198,9 +253,19 @@ public final class WebAdminServer implements AdminServer {
         private Runnable restartHandler;
         private Runnable shutdownHandler;
         private UpstreamStateResetter upstreamStateResetter;
+        private com.example.dns.storage.SqlitePersistenceService sqlitePersistence;
 
         private Builder(InetSocketAddress bindAddress) {
             this.bindAddress = bindAddress;
+        }
+
+        /**
+         * SQLite 持久化服务（统计数据/解析日志/操作日志）。
+         * 为 null 时相关接口 503、审计注入自动跳过，行为与未启用持久化完全一致。
+         */
+        public Builder sqlitePersistence(com.example.dns.storage.SqlitePersistenceService value) {
+            this.sqlitePersistence = value;
+            return this;
         }
 
         public Builder configManager(DnsConfigManager configManager) {
@@ -236,6 +301,18 @@ public final class WebAdminServer implements AdminServer {
 
         public Builder ruleService(RuleService ruleService) {
             this.ruleService = ruleService;
+            return this;
+        }
+
+        /** 本地 Zone 管理器；为空时 /api/v1/zones/* 返回 503（DNS 端未启用）。 */
+        public Builder zoneManager(ZoneManager zoneManager) {
+            this.zoneManager = zoneManager;
+            return this;
+        }
+
+        /** 授权与 API 源组件（设置存储 + API 客户端 + 源管理器）；为空时不挂载 /api/v1/license/*。 */
+        public Builder license(LicenseComponents license) {
+            this.license = license;
             return this;
         }
 

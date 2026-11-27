@@ -12,6 +12,8 @@
 
 package com.example.dns.web.controller;
 
+import com.example.dns.storage.AuditLogService;
+import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.SystemActionResponse;
 import com.example.dns.web.http.HttpRouter;
@@ -26,15 +28,33 @@ import java.util.Map;
  *   <li>POST /api/system/shutdown：异步关闭服务（main 启动时退出 JVM）。</li>
  * </ul>
  * 指令采用延迟执行，保证 HTTP 202 响应先返回客户端。
+ * 重启/关机指令经可选的 {@link AuditLogService} 记入操作日志。
  */
 public final class SystemController {
 
     private final Runnable restartHandler;
     private final Runnable shutdownHandler;
+    private final AuthService auth;
+    private final AuditLogService auditLog;
 
     public SystemController(Runnable restartHandler, Runnable shutdownHandler) {
+        this(restartHandler, shutdownHandler, null, null);
+    }
+
+    /**
+     * 带审计注入的构造器。
+     *
+     * @param restartHandler  重启动作
+     * @param shutdownHandler 关机动作
+     * @param auth            认证服务（解析操作用户），可为 null
+     * @param auditLog        操作日志服务，可为 null
+     */
+    public SystemController(Runnable restartHandler, Runnable shutdownHandler,
+                            AuthService auth, AuditLogService auditLog) {
         this.restartHandler = restartHandler;
         this.shutdownHandler = shutdownHandler;
+        this.auth = auth;
+        this.auditLog = auditLog;
     }
 
     public void register(HttpRouter router) {
@@ -48,6 +68,7 @@ public final class SystemController {
                     ApiError.of("SYSTEM_CONTROL_DISABLED", "当前运行模式不支持重启"));
             return;
         }
+        record(exchange, "SYSTEM_RESTART");
         HttpRouter.respondJson(exchange, 202,
                 new SystemActionResponse(true, "服务将在约 300ms 后重启，请稍候重新登录"));
         restartHandler.run();
@@ -59,8 +80,30 @@ public final class SystemController {
                     ApiError.of("SYSTEM_CONTROL_DISABLED", "当前运行模式不支持关闭"));
             return;
         }
+        record(exchange, "SYSTEM_SHUTDOWN");
         HttpRouter.respondJson(exchange, 202,
                 new SystemActionResponse(true, "服务将在约 300ms 后关闭"));
         shutdownHandler.run();
+    }
+
+    /** 记一条操作日志（服务未注入时静默）。 */
+    private void record(HttpExchange exchange, String action) {
+        if (auditLog == null) {
+            return;
+        }
+        String username = "anonymous";
+        if (auth != null) {
+            AuthService.Session session = auth.validate(HttpRouter.bearerToken(exchange));
+            if (session != null) {
+                username = session.username();
+            }
+        }
+        auditLog.record(username, remoteIp(exchange), action, "system", "");
+    }
+
+    /** 管理面客户端 IP。 */
+    private static String remoteIp(HttpExchange exchange) {
+        return exchange.getRemoteAddress() == null
+                ? "" : exchange.getRemoteAddress().getAddress().getHostAddress();
     }
 }

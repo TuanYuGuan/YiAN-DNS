@@ -1,17 +1,17 @@
 简体中文 | [English](README_en.md) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki)
 
 
-# 易安云网联DNS网关系统(YiANDNS)（v1.0.4-Beta2 Marhaba）
+# 易安云网联DNS网关系统(YiANDNS)（v1.1.0-Beta3 Marhaba）
 
 企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 与 YiAN-Link 加密传输、广告/追踪域名过滤、客户端分组策略与域名分流（Split DNS）、频率感知动态 TTL 缓存、多上游负载均衡/趋势预测/并行请求与熔断降级、查询日志与首页性能监控、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：v1.0.4-Beta2 Marhaba
+- **版本**：v1.1.0-Beta3 Marhaba
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
 ## 发行版代号
 
-- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **Marhaba**；当前版本 `v1.0.4-Beta2 Marhaba`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.0.4-Beta2`（语义版本规范不允许空格与引号）。
+- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **Marhaba**；当前版本 `v1.1.0-Beta3 Marhaba`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.1.0-Beta3`（语义版本规范不允许空格与引号）。
 
 ---
 
@@ -22,7 +22,7 @@
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.0.4-Beta2.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.1.0-Beta3.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -31,7 +31,7 @@
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta2.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.1.0-Beta3.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -49,9 +49,32 @@ nslookup baidu.com 127.0.0.1
 | DNS 数据面 | `0.0.0.0:53`（UDP + TCP） | 示例配置默认端口，可改为任意未占用端口 |
 | 安全传输 | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | 按需启用（见配置 `server.dot/doh/doq`、`yianlink`），证书放运行目录 `TLS/`；DoT/DoH 最低 TLS 版本可配（默认 TLSv1.3，老客户端过渡可降 TLSv1.2），DoT 不协商 ALPN，任何版本下仅下发现代 ECDHE/AEAD 套件；不修改 JDK 安全属性（SSLv3/TLSv1/TLSv1.1 始终封杀）；`server.hostname` 配置对外域名后启动时校验证书覆盖该域名，并在横幅输出客户端连接提示；YiAN-Link 为私有加密传输（AES-256-GCM + PSK），按协议前缀 `YIANLINK` 计入监控面板 |
 | Web 管理 | http://127.0.0.1:8080 | 默认账号 `admin` / `admin`，登录页 `/index.html` |
-| 查询日志 | `data/querylog/` | JSONL 按天轮转文件 |
+| 综合日志 | `data/yiandns.db`（query_logs / audit_logs / error_logs / runtime_logs / slow_logs） | SQLite 异步批量落盘；时间保留 + error/slow 行数硬上限 |
 
-### 4. 优雅关闭
+### 4. Docker / 容器部署（设备码持久化）
+
+社区版匿名遥测使用**实例设备码**（`data/instance.uuid`）标识设备：首次启动优先用
+物理网卡 MAC + 操作系统特征做 SHA-256，取前 32 位；容器内拿不到 MAC 时自动降级为
+`UUID.randomUUID()`。设备码只含哈希，不含 MAC、主机名或客户端 IP；上报时置于 JSON
+Body 的 `uuidCode` 与请求头 `X-Client-UUID`，不再依赖 `Authorization: Bearer <API Key>`。
+
+> ⚠️ **如果在 Docker 部署，若希望保持设备唯一性，请务必挂载 `data/` 目录。**
+> 不挂载时容器重建/升级会丢失 `instance.uuid`，设备码被重新生成，API-Server 管理端
+> 会把同一台主机识别为多个「设备_xxxxxx」。
+
+```bash
+docker run -d --name yiandns \
+  -p 53:53/udp -p 53:53/tcp -p 8080:8080 \
+  -v /opt/yiandns/data:/app/data \
+  -v /opt/yiandns/config:/app/config \
+  -v /opt/yiandns/TLS:/app/TLS \
+  yiandns/dns-proxy:1.1.0-Beta3
+```
+
+`data/` 下同时保存 `yiandns.db`、`license.json`、`instance.uuid` 等运行期状态，挂载后
+重启、掉电与容器重建均保持设备码与统计/日志数据不变。
+
+### 5. 优雅关闭
 
 前台运行时按 `Ctrl+C` 触发 shutdown hook：依次停止 Web 管理 → DoQ/DoH/DoT 安全传输 → UDP/TCP 监听 → 排空在途请求（默认 500ms）→ 停止插件 → 关闭上游连接池 → 落盘查询日志缓冲。
 
@@ -60,7 +83,7 @@ nslookup baidu.com 127.0.0.1
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.0.4-Beta2.jar [配置文件路径]
+java -jar dns-proxy-1.1.0-Beta3.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -81,6 +104,7 @@ java -jar dns-proxy-1.0.4-Beta2.jar [配置文件路径]
 ```yaml
 server:              # DNS 监听
   bindAddress: 0.0.0.0
+  ipv6Enabled: false # IPv6 监听开关（默认 false；true 时通配改绑 [::] 双栈，详见 config.example.yaml）
   udpPort: 53        # 0 不允许；tcpPort: 0 表示禁用 TCP
   tcpPort: 53
   hostname: ""        # 对外服务域名（可选，如 dns.example.com）：启动时校验证书 SAN/CN 覆盖该域名，
@@ -136,15 +160,16 @@ cache:
   negativeTtlSeconds: 60            # NXDOMAIN 负缓存
   minTtlSeconds: 0                  # 最小缓存 TTL（0 = 不限制；频率感知引擎 min=0 或 ≥30 才启用浮动）
   maxTtlSeconds: 0                  # 最大缓存 TTL（0 = 不限制；频率感知引擎 max=0 或 ≤86400）
-storage:                            # 数据存储根目录（查询日志等落盘基准；相对路径以 Jar 所在目录解析）
+storage:                            # 数据存储根目录（查询日志/SQLite 库落盘基准；相对路径以 Jar 所在目录解析）
   dataDir: data
-logging:
+  statisticsRetention: 30d          # 统计数据保留：1h/6h/12h/1d/7d/30d/90d/180d 或自定义（如 36h）
+  queryLogRetention: 7d             # 解析日志（SQLite query_logs 表）保留时长
+  auditLogRetention: 90d            # 操作日志（SQLite audit_logs 表）保留时长
+logging:                            # v1.1.0-Beta3：queryLogPath / retentionHours / storageType
+                                    # 已随 JSONL 通道移除，旧值残留时静默忽略（不报错）
   queryLogEnabled: true
-  queryLogPath: querylog            # 相对 storage.dataDir 的子目录（绝对路径则直接使用）
-  retentionHours: 168               # 查询日志保留：24=1天 / 168=7天 / 720=30天（或任意小时数）
   statsRetentionHours: 24           # 统计数据窗口（小时）
   maxEntries: 100000                # 内存环形缓冲最大条目
-  storageType: JSONL                # JSONL / MEMORY
 web:                                # Web 管理面（与 DNS 数据面分离，不影响查询路径）
   enabled: true
   bindAddress: 127.0.0.1
@@ -157,6 +182,13 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 ```
 
 > **配置持久化**：Web 管理端保存的设置先做整体校验，通过后按扩展名（YAML/JSON）原子写回启动时使用的配置文件，再切换运行期配置；写盘失败则本次保存整体不生效，不会出现"重启后设置丢失"。多配置文件合并启动时，写回第一个源文件。
+
+> **数据持久化（SQLite）**：统计数据（总查询量/拦截量/协议计数/峰值/失败累计）、解析日志、操作日志、错误日志、运行日志与慢日志统一持久化在 `<dataDir>/yiandns.db`（WAL 模式，首次启动自动建库建表建索引，5 张日志表均带时间戳索引），服务重启后累计值与历史日志自动恢复，不再丢失。Zone 区配置不受影响，仍按 BIND 文件目录结构持久化。日志写入全部走**有界内存队列 + 单虚拟线程批量落盘**（DNS 查询热路径零 SQLite I/O；队列满直接丢弃并累加丢弃计数，绝不背压 DNS 主线程），并按 `storage.statisticsRetention / queryLogRetention / auditLogRetention` 三档独立保留时长每小时自动清理（过期 DELETE + incremental_vacuum 空间回收）。三张扩展日志表沿用 `storage.queryLogRetention` 做时间清理，其中 `error_logs` 额外限制 20000 行、`slow_logs` 额外限制 50000 行（`ORDER BY timestamp DESC LIMIT 1 OFFSET N` 子查询定位边界后单条 DELETE），与时间清理构成**双重防膨胀**机制。综合日志通过 `GET /api/v1/logs/{audit|error|runtime|slow}?from=&to=&keyword=&limit=&offset=` 分页查询；错误等级阈值与慢日志耗时阈值在「综合日志」页动态调整（`PUT /api/v1/logs/settings`，后端 `AtomicReference` 立即生效并写入 `log-settings.properties`，不重载 Logback、不重启服务）。SQLite 打开失败时系统自动降级为纯内存模式（查询日志重启即清空），不影响 DNS 服务。
+>
+> **JSONL 通道移除（v1.1.0-Beta3）**：查询日志不再写任何 JSONL 文件；
+> `logging.queryLogPath`、`logging.storageType`、`logging.retentionHours`（及 `retentionDays`）
+> 已弃用，残留在配置文件中会被静默忽略（不报错），启动日志打印
+> `[INFO] 已弃用 JSONL 日志通道，统一使用 SQLite 持久化`。
 
 ### TLS 版本与老设备兼容
 
@@ -187,6 +219,9 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | POST | /api/rules/sources | 添加远程规则源（name + url + group + intervalSeconds + enabled），按间隔并发拉取并自动识别 Adblock/hosts/纯域名/混合格式 |
 | PUT | /api/rules/sources | 按列表整体同步上游列表项（group + sources[{name,url}] + intervalSeconds + enabled；intervalSeconds=0 表示关闭自动更新；兼容旧 urls 数组） |
 | DELETE | /api/rules/sources?id= | 删除远程规则源并清除其缓存 |
+| GET | /api/v1/logs/{type}?from=&to=&keyword=&limit=&offset= | 综合日志分页查询（type=audit/error/runtime/slow；时间范围 epoch 毫秒、关键字匹配；默认 50 条、硬上限 500，返回 items/total） |
+| GET | /api/v1/logs/settings | 读取错误等级阈值、慢日志耗时阈值与 error/slow 行数硬上限 |
+| PUT | /api/v1/logs/settings | 动态调整日志阈值（body: errorLogThreshold/slowLogThresholdMs），立即生效并写入 `log-settings.properties` |
 | POST | /api/rules/sources/refresh[?id=或?group=] | 立即刷新一个、某个列表组或全部远程规则源 |
 | GET | /api/plugins | 已加载插件列表 |
 | GET | /api/config | 配置树（敏感字段脱敏） |
@@ -195,7 +230,7 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | POST | /api/system/shutdown | 异步关闭服务并退出进程（设置-基本设置-系统设置） |
 | GET | /api/system/info | 系统状态：运行时间、线程数、Load、内存占用/GC、当前系统与 Java 版本 |
 | POST | /api/upstream/reset | 清零全部上游熔断计数与趋势预测 RTT 积分（上游配置本身不变） |
-| POST | /api/maintenance/clear-query-log | 清空查询日志内存缓冲并删除落盘 JSONL（不影响统计） |
+| POST | /api/maintenance/clear-query-log | 清空查询日志内存缓冲并删除 SQLite query_logs 表（不影响统计） |
 | POST | /api/maintenance/clear-stats | 清除统计数据：指标计数器、24h 日志统计与排行、首页全部性能指标（含 lifetime 累计与 12 小时历史曲线） |
 | GET | /api/connections | 各协议活跃连接数（TCP / DoT / DoH / YiANLink / 总数） |
 | GET | /api/metrics | 指标计数器、平均延迟、实时 QPS、缓存命中率、协议占比与上游统计 |
@@ -212,6 +247,19 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 - **清除统计数据**：一次清空指标计数器、24h 日志统计与排行以及首页全部性能指标（QPS 缓冲、峰值/失败 lifetime、延迟直方图、小时历史桶、实时序列），清除后从零重新统计。详细字段语义见 `docs/performance-metrics.md`。
 
 ---
+
+## 系统要求与已知限制
+
+- **主要支持平台**：**Windows 11**（本项目的 IPv6 双栈实跑验收、全量回归与冒烟均在该平台完成），
+  同时支持主流 **Linux** 发行版（使用等价的 Maven / `java -jar` 命令，见下文）。
+- **IPv6 监听兼容（v1.1.0-Beta2 起）**：默认 `server.ipv6Enabled: false`，行为与升级前完全一致；
+  开启后 IPv4 通配 `0.0.0.0` 改绑 `[::]`，各监听器在 bind 前对 JDK 提供的 socket 显式尝试
+  `IPV6_V6ONLY=false`（HotSpot 支持该选项；IBM Semeru/OpenJ9 未提供，将退回系统默认并输出一次
+  WARN）。**在 Windows 11 环境下，绑定 `[::]` 的 IPv6 双栈行为符合操作系统预期（实测 IPv4 与
+  IPv6 客户端同时可达）；macOS 等其它系统请按需验证。**
+- **Web 管理面限制**：基于 JDK `HttpServer`，无 socket option 通道。`server.ipv6Enabled=true` 且
+  `web.bindAddress: 0.0.0.0` 时管理面同样改绑 `[::]`；若需保留 `127.0.0.1` 本机管理访问，
+  请明确将 `web.bindAddress` 设为 `127.0.0.1`（默认值即如此）。
 
 ## 从源码构建
 
@@ -253,7 +301,7 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.4-Beta2
+Implementation-Version: 1.1.0-Beta3
 ```
 ---
 
@@ -267,13 +315,14 @@ Maven reactor 共 12 个项目 = 1 个父 POM（`pom.xml`，仅聚合与依赖�
 | dns-core | dnsjava 编解码落地、应答工厂（NOERROR/NXDOMAIN/REFUSED/CNAME/A/AAAA） |
 | plugin-api | 插件扩展点（DnsPlugin、请求/响应过滤器、上游/缓存/配置/指标 Provider） |
 | config | YAML 分层配置加载与字段级校验（ConfigError 列表） |
-| logging | 查询日志（JSONL 按天轮转 / 内存环形缓冲，异步刷盘） |
+| logging | 解析日志（SQLite query_logs 持久化 + 内存环形缓冲，异步刷盘；v1.1.0-Beta3 起 JSONL 通道已移除） |
+| storage-sqlite | SQLite 持久化：statistics/query_logs/audit_logs/error_logs/runtime_logs/slow_logs 自动建表，有界队列异步落盘、时间保留 + 行数硬上限清理、重启恢复 |
 | metrics | 内存指标注册表（计数器/延迟/仪表）+ 首页性能指标门面（QPS 环形缓冲、峰值与 lifetime、延迟分位直方图、失败分类、12 小时小时桶） |
 | filter-engine | AdGuard 风格规则解析、黑名单/白名单/重写匹配、按客户端分组的过滤引擎 |
 | upstream-resolver | UDP/TCP/DoT/DoH 上游传输、负载均衡/趋势预测（RTT 代价能量 + SWRR）/并行请求、熔断健康检查 |
 | cache | 频率感知动态 TTL 缓存（访问频次浮动 TTL、负缓存、统计；`-Ddns.cache.engine=caffeine` 回退 Caffeine W-TinyLFU） |
 | dns-proxy | UDP/TCP/DoT/DoH/DoQ/YiAN-Link 代理服务器、查询流水线（过滤 → 缓存 → 域名分流 → 上游）、整体启动入口 |
-| web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话），含首页监控、查询日志、管控规则、DNS 协议与系统设置 |
+| web-admin | Web 管理 REST API（JDK HttpServer + 虚拟线程、PBKDF2 口令、Bearer 会话），含首页监控、综合日志（操作/错误/运行/慢）、管控规则、DNS 协议与系统设置 |
 
 启动入口 `com.example.dns.proxy.DnsGatewayApplication` 按 12 步装配：配置加载 → 指标 → 查询日志 → 插件装载 → 动态规则服务 → 过滤引擎 → 缓存 → 上游转发器 → 查询流水线 → UDP/TCP 监听 → 安全传输（DoT/DoH/DoQ） → Web 管理。
 

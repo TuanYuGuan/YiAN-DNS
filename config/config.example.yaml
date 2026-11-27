@@ -3,7 +3,17 @@
 # 插件配置位于 plugins 段，插件经 DnsConfigProvider.subset("plugins.<name>") 访问。
 
 server:
-  bindAddress: 0.0.0.0      # DNS 监听地址
+  bindAddress: 0.0.0.0      # DNS 监听地址（IPv4/IPv6 字面量或主机名）
+  ipv6Enabled: false        # IPv6 监听兼容开关（默认 false=行为与升级前完全一致）：
+                            # true 且 bindAddress 为 0.0.0.0 时改绑 [::]（监听器在 bind 前显式尝试
+                            #   IPV6_V6ONLY=false；JDK 的 DatagramSocket 构造即绑定，须走
+                            #   unbound→setOption→bind 两步，ServerSocket/Netty 各自在绑定前完成设置）；
+                            # bindAddress 已是显式 IPv6 时直接按其绑定；显式非通配 IPv4/主机名时开关被忽略并 WARN。
+                            # 在 Windows 11 环境下，绑定 [::] 的 IPv6 双栈行为符合操作系统预期
+                            # （实测 IPv4 与 IPv6 客户端同时可达）；macOS 等其它系统请按需验证。
+                            # 显式提醒：Web 管理面基于 JDK HttpServer，无 socket option 通道；
+                            # 若需保留 127.0.0.1 管理访问，请明确将 web.bindAddress 设为 127.0.0.1
+                            # （web.bindAddress=0.0.0.0 且本开关为 true 时管理面同样改绑 [::]）。
   udpPort: 53               # UDP 监听端口
   udpEnabled: true          # UDP 监听开关（false 时不启动 UDP；TCP/DoT/DoH 至少启用一种）
   tcpPort: 53               # TCP 监听端口（0 = 禁用 TCP）

@@ -1,0 +1,544 @@
+/*
+ * Copyright (c) 2026 TunaYuGuan(王冠捷)
+ * 易安云网联DNS网关系统(YiANDNS) is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+package com.example.dns.storage;
+
+import com.example.dns.logging.QueryLogService;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/**
+ * SQLite 持久化总门面：一行 {@code builder().open()} 完成
+ * 连接/建表 → 解析日志 store → 操作日志刷盘服务 → 统计快照任务 → 保留期清理任务 → ShutdownHook。
+ * <p>
+ * 三条数据通道与热路径关系：
+ * <ul>
+ *   <li><b>解析日志</b>：querylog-writer 后台虚拟线程攒批 → {@link SqliteQueryLogStore}
+ *       批量事务落盘 + 按 {@code queryLogRetentionMillis} purge；DNS 查询线程零触碰；</li>
+ *   <li><b>统计数据</b>：{@code statsCollector}（由 dns-proxy 以内存 LongAdder 快照提供）
+ *       每 {@code statsIntervalMillis}（默认 5 秒）被后台虚拟线程读取一次，
+ *       UPSERT 进 statistics 表——热路径只加内存计数器；</li>
+ *   <li><b>操作日志</b>：管理面线程 {@code offer} 进有界队列，
+ *       {@link AuditLogService} 后台线程批量落盘。</li>
+ * </ul>
+ * 雷区覆盖：
+ * <ul>
+ *   <li>并发写：全部写经由 {@link SqliteStorage} 的 ReentrantLock+事务串行化（单连接）；</li>
+ *   <li>丢数据：{@link #close()} 与进程 {@code ShutdownHook} 均按
+ *       queryLog drain → audit drain → 最终统计快照 → 断连 的顺序排空；</li>
+ *   <li>空间回收：{@link #cleanupOnce()} 每小时执行（三表各自 DELETE + incremental_vacuum）。</li>
+ * </ul>
+ */
+public final class SqlitePersistenceService implements AutoCloseable {
+
+    /** 统计表指标键：普通计数器（后接限定名，如 {@code counter:dns.protocol{DOT}}）。 */
+    public static final String KEY_COUNTER_PREFIX = "counter:";
+    /** 统计表指标键：启动至今解析失败累计（PerformanceMetrics.lifetimeFailures）。 */
+    public static final String KEY_LIFETIME_FAILURES = "lifetime.failures";
+    /** 统计表指标键：启动至今峰值的 60 秒窗口计数（SlidingQpsWindow.lifetimePeakCount）。 */
+    public static final String KEY_LIFETIME_PEAK_COUNT = "lifetime.peakCount";
+
+    /** 统计快照刷盘周期（毫秒）。 */
+    public static final long DEFAULT_STATS_INTERVAL_MS = 5_000L;
+    /** 保留期清理周期（毫秒，每小时一次）。 */
+    public static final long DEFAULT_CLEANUP_INTERVAL_MS = 3_600_000L;
+    /** ShutdownHook 让位时长：dns-proxy 主钩子先行完成有序 close 的等待窗口。 */
+    private static final long SHUTDOWN_YIELD_MS = 1_500L;
+
+    private final SqliteStorage storage;
+    private final StatisticsDao statisticsDao;
+    private final QueryLogDao queryLogDao;
+    private final AuditLogDao auditLogDao;
+    private final ErrorLogDao errorLogDao;
+    private final RuntimeLogDao runtimeLogDao;
+    private final SlowLogDao slowLogDao;
+    private final AuditLogService auditLog;
+    private final ErrorLogService errorLog;
+    private final RuntimeLogService runtimeLog;
+    private final SlowLogService slowLog;
+    private final LogRuntimeSettings logSettings;
+    private final SqliteQueryLogStore queryLogStore;
+    private final long statisticsRetentionMillis;
+    private final long queryLogRetentionMillis;
+    private final long auditLogRetentionMillis;
+    private final int errorLogMaxRows;
+    private final int slowLogMaxRows;
+    private final Supplier<Map<String, Double>> statsCollector;
+    private final Consumer<Map<String, Double>> statsRestorer;
+
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicBoolean running = new AtomicBoolean(true);
+    private final AtomicLong statsErrors = new AtomicLong();
+    private final Thread statsLoop;
+    private final Thread cleanerLoop;
+    private final Thread shutdownHook;
+    private volatile QueryLogService attachedQueryLog;
+
+    private SqlitePersistenceService(Builder builder) throws IOException, SQLException {
+        this.storage = SqliteStorage.open(builder.dbFile);
+        this.statisticsDao = new StatisticsDao();
+        this.queryLogDao = new QueryLogDao();
+        this.auditLogDao = new AuditLogDao();
+        this.errorLogDao = new ErrorLogDao();
+        this.runtimeLogDao = new RuntimeLogDao();
+        this.slowLogDao = new SlowLogDao();
+        this.statisticsRetentionMillis = builder.statisticsRetentionMillis;
+        this.queryLogRetentionMillis = builder.queryLogRetentionMillis;
+        this.auditLogRetentionMillis = builder.auditLogRetentionMillis;
+        this.errorLogMaxRows = builder.errorLogMaxRows;
+        this.slowLogMaxRows = builder.slowLogMaxRows;
+        this.statsCollector = builder.statsCollector;
+        this.statsRestorer = builder.statsRestorer;
+        this.logSettings = new LogRuntimeSettings(resolveLogSettingsFile(builder));
+        this.queryLogStore = new SqliteQueryLogStore(storage, queryLogDao, queryLogRetentionMillis);
+        this.auditLog = new AuditLogService(storage, auditLogDao, AuditLogService.DEFAULT_QUEUE_CAPACITY);
+        this.errorLog = new ErrorLogService(storage, errorLogDao, logSettings,
+                builder.errorLogQueueCapacity);
+        this.runtimeLog = new RuntimeLogService(storage, runtimeLogDao,
+                builder.runtimeLogQueueCapacity);
+        this.slowLog = new SlowLogService(storage, slowLogDao, logSettings,
+                builder.slowLogQueueCapacity);
+        this.statsLoop = statsCollector == null ? null
+                : Thread.ofVirtual().name("sqlite-stats-flusher").start(this::statsLoopBody);
+        this.cleanerLoop = Thread.ofVirtual().name("sqlite-retention-cleaner")
+                .start(this::cleanerLoopBody);
+        this.shutdownHook = new Thread(this::shutdownHookBody, "sqlite-storage-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+    }
+
+    /**
+     * 日志运行时设置文件默认为数据库同目录的 {@code log-settings.properties}。
+     * 独立文件而非写入 config.yaml：阈值调整只改 AtomicReference + 一个属性文件，
+     * 不触发配置监听器、不重启任何组件。
+     */
+    private static Path resolveLogSettingsFile(Builder builder) {
+        if (builder.logSettingsFile != null) {
+            return builder.logSettingsFile;
+        }
+        Path parent = builder.dbFile.toAbsolutePath().getParent();
+        return parent == null
+                ? Path.of("log-settings.properties")
+                : parent.resolve("log-settings.properties");
+    }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    /**
+     * 重启恢复：读取 statistics 表全部累计值交给 {@code statsRestorer}（dns-proxy 用它
+     * seed 回内存计数器；峰值按 max seed 不会回退）。
+     *
+     * @return 恢复的行数；未配置 restorer 时返回已持久化行数但不回调
+     * @throws SQLException 读取失败
+     */
+    public int restoreStatistics() throws SQLException {
+        Map<String, Double> snapshot = storage.executeRead(statisticsDao::selectAll);
+        if (statsRestorer != null && !snapshot.isEmpty()) {
+            statsRestorer.accept(snapshot);
+        }
+        return snapshot.size();
+    }
+
+    /**
+     * 按三张表各自保留时长执行一次清理并回收空间。
+     *
+     * @return 各表删除行数与回收方式（供日志/测试断言）
+     * @throws SQLException SQL 失败
+     */
+    public Map<String, Object> cleanupOnce() throws SQLException {
+        long now = System.currentTimeMillis();
+        long logCutoff = now - queryLogRetentionMillis;
+        int queryDeleted = storage.executeWrite(
+                connection -> queryLogDao.deleteBefore(connection, now - queryLogRetentionMillis));
+        int auditDeleted = storage.executeWrite(
+                connection -> auditLogDao.deleteBefore(connection, now - auditLogRetentionMillis));
+        int statsDeleted = storage.executeWrite(
+                connection -> statisticsDao.deleteBefore(connection, now - statisticsRetentionMillis));
+        // 三类扩展日志沿用「解析日志保留时长」作为时间清理口径
+        int errorDeleted = storage.executeWrite(
+                connection -> errorLogDao.deleteBefore(connection, logCutoff));
+        int runtimeDeleted = storage.executeWrite(
+                connection -> runtimeLogDao.deleteBefore(connection, logCutoff));
+        int slowDeleted = storage.executeWrite(
+                connection -> slowLogDao.deleteBefore(connection, logCutoff));
+        // 行数硬上限：防止死循环报错/慢查询在保留期内就撑爆磁盘
+        int errorTrimmed = storage.executeWrite(
+                connection -> errorLogDao.trimToMaxRows(connection, errorLogMaxRows));
+        int slowTrimmed = storage.executeWrite(
+                connection -> slowLogDao.trimToMaxRows(connection, slowLogMaxRows));
+        String vacuumMode = storage.vacuumOrIncremental();
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("queryLogsDeleted", queryDeleted);
+        report.put("auditLogsDeleted", auditDeleted);
+        report.put("statisticsDeleted", statsDeleted);
+        report.put("errorLogsDeleted", errorDeleted);
+        report.put("runtimeLogsDeleted", runtimeDeleted);
+        report.put("slowLogsDeleted", slowDeleted);
+        report.put("errorLogsTrimmed", errorTrimmed);
+        report.put("slowLogsTrimmed", slowTrimmed);
+        report.put("vacuum", vacuumMode);
+        return report;
+    }
+
+    /** 立即把当前统计快照刷入 SQLite（测试/退出前排空用）。 */
+    public void flushStatisticsNow() {
+        writeStatsSnapshot();
+    }
+
+    /** 清空 statistics 表（管理端"清除统计数据"联动，避免旧累计值重启后再混入）。 */
+    public void clearStatistics() throws SQLException {
+        storage.executeWrite(statisticsDao::clear);
+    }
+
+    /**
+     * 清空操作日志（audit_logs 表 + 内存待落盘队列），管理端「清除保存数据」联动——
+     * 与 query_logs 一并清除，使三张 SQLite 表都有明确的用户清理入口。
+     *
+     * @throws SQLException 删除失败
+     */
+    public void clearAuditLogs() throws SQLException {
+        auditLog.clearAll();
+    }
+
+    /** 解析日志 SQLite store（v1.1.0-Beta3 起为 QueryLogService 的唯一持久化通道）。 */
+    public SqliteQueryLogStore queryLogStore() {
+        return queryLogStore;
+    }
+
+    /** 操作日志异步刷盘服务。 */
+    public AuditLogService auditLog() {
+        return auditLog;
+    }
+
+    /** 错误日志异步刷盘服务（阈值由 {@link #logSettings()} 动态控制）。 */
+    public ErrorLogService errorLog() {
+        return errorLog;
+    }
+
+    /** 运行日志异步刷盘服务。 */
+    public RuntimeLogService runtimeLog() {
+        return runtimeLog;
+    }
+
+    /** 慢日志异步刷盘服务（阈值由 {@link #logSettings()} 动态控制）。 */
+    public SlowLogService slowLog() {
+        return slowLog;
+    }
+
+    /** 日志运行时设置（错误等级阈值 / 慢日志耗时阈值）。 */
+    public LogRuntimeSettings logSettings() {
+        return logSettings;
+    }
+
+    /** error_logs 行数硬上限。 */
+    public int errorLogMaxRows() {
+        return errorLogMaxRows;
+    }
+
+    /** slow_logs 行数硬上限。 */
+    public int slowLogMaxRows() {
+        return slowLogMaxRows;
+    }
+
+    /** 底层存储（高级操作/测试）。 */
+    public SqliteStorage storage() {
+        return storage;
+    }
+
+    /** 操作日志计数（测试/诊断）。 */
+    public long auditCount() throws SQLException {
+        return storage.executeRead(auditLogDao::count);
+    }
+
+    /** 解析日志计数（测试/诊断）。 */
+    public long queryLogCount() throws SQLException {
+        return storage.executeRead(queryLogDao::count);
+    }
+
+    /** 统计刷盘累计失败次数（诊断）。 */
+    public long statsErrorCount() {
+        return statsErrors.get();
+    }
+
+    /** 三表保留时长（毫秒）只读访问，供状态接口展示。 */
+    public Map<String, Long> retentionMillisSnapshot() {
+        Map<String, Long> map = new LinkedHashMap<>();
+        map.put("statistics", statisticsRetentionMillis);
+        map.put("queryLogs", queryLogRetentionMillis);
+        map.put("auditLogs", auditLogRetentionMillis);
+        return Map.copyOf(map);
+    }
+
+    /**
+     * 挂接查询日志服务：ShutdownHook 独立触发 close() 时先排空 queryLog 写队列，
+     * 保证缓冲尾部条目落进 SQLite。
+     *
+     * @param queryLogService 已装配的查询日志服务（dns-proxy 在创建后调用）
+     */
+    public void attachQueryLog(QueryLogService queryLogService) {
+        this.attachedQueryLog = queryLogService;
+    }
+
+    private void statsLoopBody() {
+        while (running.get()) {
+            try {
+                Thread.sleep(statsIntervalMillis());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (!running.get()) {
+                return;
+            }
+            writeStatsSnapshot();
+        }
+    }
+
+    private long statsIntervalMillis() {
+        return DEFAULT_STATS_INTERVAL_MS;
+    }
+
+    /**
+     * 读一次统计快照并批量 UPSERT。
+     * 注意：不能用 {@code closed} 做入口守卫——close 序列中"最终统计快照"必须
+     * 在释放连接之前完成落盘；连接已关闭后再调用会以 SQLException 形式计入
+     * {@link #statsErrorCount()}，不影响正确性。
+     */
+    private void writeStatsSnapshot() {
+        if (statsCollector == null) {
+            return;
+        }
+        try {
+            Map<String, Double> values = statsCollector.get();
+            if (values != null && !values.isEmpty()) {
+                storage.executeWrite(connection ->
+                        statisticsDao.bulkUpsert(connection, values, System.currentTimeMillis()));
+            }
+        } catch (SQLException | RuntimeException e) {
+            statsErrors.incrementAndGet();
+        }
+    }
+
+    private void cleanerLoopBody() {
+        // 启动即清一次：上次停机后遗留的过期数据立刻回收
+        tryCleanup("startup");
+        while (running.get()) {
+            try {
+                Thread.sleep(DEFAULT_CLEANUP_INTERVAL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (!running.get()) {
+                return;
+            }
+            tryCleanup("periodic");
+        }
+    }
+
+    private void tryCleanup(String reason) {
+        try {
+            cleanupOnce();
+        } catch (SQLException | RuntimeException e) {
+            System.err.println("[WARN] SQLite 保留期清理失败（" + reason + "）: " + e.getMessage());
+        }
+    }
+
+    /**
+     * ShutdownHook 主体：先让位 {@value #SHUTDOWN_YIELD_MS} 毫秒——
+     * dns-proxy 的主钩子（app::close）会在其中调用本服务 {@link #close()} 完成有序排空；
+     * 若主钩子缺位（独立嵌入场景），超时后自行 close() 兜底排空。
+     */
+    private void shutdownHookBody() {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS
+                .toNanos(SHUTDOWN_YIELD_MS);
+        while (!closed.get() && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (!closed.get()) {
+            close();
+        }
+    }
+
+    /**
+     * 有序关闭（幂等）：
+     * queryLog 排空（尾部条目写入 SQLite）→ 操作日志队列排空 → 停统计/清理循环 →
+     * 最终统计快照 → 释放 store 攒批缓冲 → 关连接 → 移除钩子。
+     */
+    @Override
+    public synchronized void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        running.set(false);
+        QueryLogService queryLog = attachedQueryLog;
+        if (queryLog != null) {
+            try {
+                queryLog.close();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        auditLog.close();
+        // 三类扩展日志：停止各自刷盘线程并排空尾部条目（平缓重启不丢数据）
+        slowLog.close();
+        errorLog.close();
+        runtimeLog.close();
+        if (statsLoop != null) {
+            statsLoop.interrupt();
+            joinQuietly(statsLoop);
+        }
+        if (cleanerLoop != null) {
+            cleanerLoop.interrupt();
+            joinQuietly(cleanerLoop);
+        }
+        writeStatsSnapshot();
+        try {
+            queryLogStore.close();
+        } catch (IOException ignored) {
+        }
+        storage.close();
+        try {
+            Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        } catch (IllegalStateException ignored) {
+            // JVM already shutting down
+        }
+    }
+
+    private static void joinQuietly(Thread thread) {
+        try {
+            thread.join(3_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** 装配构建器。 */
+    public static final class Builder {
+        private Path dbFile;
+        private Path logSettingsFile;
+        private long statisticsRetentionMillis = 30L * 24 * 3_600_000L;
+        private long queryLogRetentionMillis = 7L * 24 * 3_600_000L;
+        private long auditLogRetentionMillis = 90L * 24 * 3_600_000L;
+        private int errorLogQueueCapacity = ErrorLogService.DEFAULT_QUEUE_CAPACITY;
+        private int runtimeLogQueueCapacity = RuntimeLogService.DEFAULT_QUEUE_CAPACITY;
+        private int slowLogQueueCapacity = SlowLogService.DEFAULT_QUEUE_CAPACITY;
+        private int errorLogMaxRows = ErrorLogService.DEFAULT_MAX_ROWS;
+        private int slowLogMaxRows = SlowLogService.DEFAULT_MAX_ROWS;
+        private Supplier<Map<String, Double>> statsCollector;
+        private Consumer<Map<String, Double>> statsRestorer;
+
+        /** 数据库文件路径（如 {@code <dataDir>/yiandns.db}），必填。 */
+        public Builder dbFile(Path value) {
+            this.dbFile = value;
+            return this;
+        }
+
+        /** statistics 表保留时长（毫秒）。 */
+        public Builder statisticsRetentionMillis(long value) {
+            this.statisticsRetentionMillis = Math.max(1L, value);
+            return this;
+        }
+
+        /** query_logs 表保留时长（毫秒）。 */
+        public Builder queryLogRetentionMillis(long value) {
+            this.queryLogRetentionMillis = Math.max(1L, value);
+            return this;
+        }
+
+        /** audit_logs 表保留时长（毫秒）。 */
+        public Builder auditLogRetentionMillis(long value) {
+            this.auditLogRetentionMillis = Math.max(1L, value);
+            return this;
+        }
+
+        /** 日志运行时设置属性文件；默认与数据库同目录的 {@code log-settings.properties}。 */
+        public Builder logSettingsFile(Path value) {
+            this.logSettingsFile = value;
+            return this;
+        }
+
+        /** 错误日志有界队列容量（热路径最多占用条数）。 */
+        public Builder errorLogQueueCapacity(int value) {
+            this.errorLogQueueCapacity = Math.max(64, value);
+            return this;
+        }
+
+        /** 运行日志有界队列容量。 */
+        public Builder runtimeLogQueueCapacity(int value) {
+            this.runtimeLogQueueCapacity = Math.max(64, value);
+            return this;
+        }
+
+        /** 慢日志有界队列容量。 */
+        public Builder slowLogQueueCapacity(int value) {
+            this.slowLogQueueCapacity = Math.max(64, value);
+            return this;
+        }
+
+        /**
+         * error_logs 行数硬上限（默认 {@value ErrorLogService#DEFAULT_MAX_ROWS}）。
+         * 定时清理任务执行，与时间保留共同防止磁盘膨胀。
+         */
+        public Builder errorLogMaxRows(int value) {
+            this.errorLogMaxRows = value <= 0 ? ErrorLogService.DEFAULT_MAX_ROWS : value;
+            return this;
+        }
+
+        /**
+         * slow_logs 行数硬上限（默认 {@value SlowLogService#DEFAULT_MAX_ROWS}）。
+         */
+        public Builder slowLogMaxRows(int value) {
+            this.slowLogMaxRows = value <= 0 ? SlowLogService.DEFAULT_MAX_ROWS : value;
+            return this;
+        }
+
+        /** 统计快照采集器（返回 指标名→当前累计值）；null 时不启动统计刷盘循环。 */
+        public Builder statsCollector(Supplier<Map<String, Double>> value) {
+            this.statsCollector = value;
+            return this;
+        }
+
+        /** 重启恢复回调（把持久化统计 seed 回内存组件）；null 时仅跳过恢复。 */
+        public Builder statsRestorer(Consumer<Map<String, Double>> value) {
+            this.statsRestorer = value;
+            return this;
+        }
+
+        /**
+         * 打开数据库并启动全部后台通道。
+         *
+         * @return 就绪的持久化服务
+         * @throws IOException  文件/目录错误
+         * @throws SQLException 连接、PRAGMA 或建表失败
+         */
+        public SqlitePersistenceService open() throws IOException, SQLException {
+            if (dbFile == null) {
+                throw new IllegalStateException("dbFile is required");
+            }
+            return new SqlitePersistenceService(this);
+        }
+    }
+}

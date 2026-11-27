@@ -20,13 +20,18 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 轻量路由：方法+路径精确匹配，统一处理 Bearer 鉴权、CORS、JSON 错误封装与异常兜底。
  * 处理器在虚拟线程上执行（HttpServer executor 由装配方指定 Thread.ofVirtual）。
+ * 另支持路径模板（形如 /a/{id}/b）：精确路由未命中时回退模板匹配，
+ * 路径参数并入 query map（同名时覆盖 query 参数）。
  */
 public final class HttpRouter {
 
@@ -41,7 +46,14 @@ public final class HttpRouter {
     private record Route(boolean requiresAuth, Handler handler) {
     }
 
+    private record TemplateRoute(String method, String[] segments, Route route) {
+    }
+
+    private record TemplateMatch(Route route, Map<String, String> pathParams) {
+    }
+
     private final Map<RouteKey, Route> routes = new ConcurrentHashMap<>();
+    private final List<TemplateRoute> templateRoutes = new CopyOnWriteArrayList<>();
     private final AuthService auth;
     private final boolean devCors;
 
@@ -75,6 +87,50 @@ public final class HttpRouter {
         return this;
     }
 
+    /**
+     * 注册路径模板路由（如 {@code /api/v1/rules/sources/{sourceId}/refresh}）。
+     * {@code {name}} 段捕获的值并入 handler 的 query map（覆盖同名 query 参数）。
+     */
+    public HttpRouter template(String method, String pattern, Handler handler) {
+        String normalized = pattern.startsWith("/") ? pattern.substring(1) : pattern;
+        templateRoutes.add(new TemplateRoute(method, normalized.split("/"),
+                new Route(true, handler)));
+        return this;
+    }
+
+    private TemplateMatch matchTemplate(String method, String path) {
+        if (templateRoutes.isEmpty()) {
+            return null;
+        }
+        String[] actual = path.startsWith("/") ? path.substring(1).split("/") : path.split("/");
+        for (TemplateRoute candidate : templateRoutes) {
+            if (!candidate.method().equals(method)
+                    || candidate.segments().length != actual.length) {
+                continue;
+            }
+            Map<String, String> params = new HashMap<>();
+            boolean matched = true;
+            for (int i = 0; i < actual.length; i++) {
+                String segment = candidate.segments()[i];
+                if (segment.length() > 2 && segment.charAt(0) == '{'
+                        && segment.charAt(segment.length() - 1) == '}') {
+                    if (actual[i].isEmpty()) {
+                        matched = false;
+                        break;
+                    }
+                    params.put(segment.substring(1, segment.length() - 1), actual[i]);
+                } else if (!segment.equals(actual[i])) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) {
+                return new TemplateMatch(candidate.route(), params);
+            }
+        }
+        return null;
+    }
+
     public void dispatch(HttpExchange exchange) throws IOException {
         try {
             if (devCors) {
@@ -82,7 +138,7 @@ public final class HttpRouter {
                 exchange.getResponseHeaders().add("Access-Control-Allow-Headers",
                         "Authorization, Content-Type");
                 exchange.getResponseHeaders().add("Access-Control-Allow-Methods",
-                        "GET, POST, PUT, OPTIONS");
+                        "GET, POST, PUT, DELETE, OPTIONS");
             }
             if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
                 respond(exchange, 204, "");
@@ -93,6 +149,14 @@ public final class HttpRouter {
                 path = path.substring(0, path.length() - 1);
             }
             Route route = routes.get(new RouteKey(exchange.getRequestMethod(), path));
+            Map<String, String> pathParams = null;
+            if (route == null) {
+                TemplateMatch match = matchTemplate(exchange.getRequestMethod(), path);
+                if (match != null) {
+                    route = match.route();
+                    pathParams = match.pathParams();
+                }
+            }
             if (route == null) {
                 respondJson(exchange, 404, ApiError.of("NOT_FOUND",
                         "未知接口: " + exchange.getRequestMethod() + " " + path));
@@ -103,7 +167,11 @@ public final class HttpRouter {
                         "未登录或 token 已过期"));
                 return;
             }
-            route.handler().handle(exchange, parseQuery(exchange.getRequestURI().getRawQuery()));
+            Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+            if (pathParams != null) {
+                params.putAll(pathParams); // 路径参数优先，覆盖同名 query 参数
+            }
+            route.handler().handle(exchange, params);
         } catch (Exception e) {
             respondJson(exchange, 500, ApiError.of("INTERNAL_ERROR", e.getClass().getSimpleName() + ": " + e.getMessage()));
         } finally {

@@ -13,6 +13,7 @@
 package com.example.dns.proxy.yianlink;
 
 import com.example.dns.metrics.ConnectionsTracker;
+import com.example.dns.proxy.ListenBinding;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -98,6 +99,8 @@ public final class YiANLinkServer implements AutoCloseable {
         ServerSocket socket = new ServerSocket();
         try {
             socket.setReuseAddress(true);
+            // IPv6 绑定时 bind 前开启双栈（与 TCP/UDP 口径一致），IPv4 不设置任何选项
+            ListenBinding.prepareServerSocket(socket, bindAddress);
             socket.bind(bindAddress);
         } catch (IOException e) {
             running.set(false);

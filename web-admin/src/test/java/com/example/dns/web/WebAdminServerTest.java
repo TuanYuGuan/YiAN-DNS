@@ -129,6 +129,12 @@ class WebAdminServerTest {
     }
 
     @Test
+    void zoneEndpointsReturn503WhenDisabled() throws Exception {
+        assertEquals(503, get("/api/v1/zones/status").statusCode(),
+                "未注入 ZoneManager 时应明确返回 503，而不是空数据");
+    }
+
+    @Test
     void protectedEndpointsRejectRequestsWithoutToken() throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/status"))
                 .GET().build();

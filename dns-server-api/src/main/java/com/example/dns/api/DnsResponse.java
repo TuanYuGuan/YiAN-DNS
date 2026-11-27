@@ -15,18 +15,31 @@ package com.example.dns.api;
 import java.util.List;
 import java.util.Objects;
 
+/**
+ * DNS 应答。
+ *
+ * <p>{@code authoritative} 对应 DNS 头的 AA 位：本地 Zone 权威应答必须为 true，
+ * 缓存/上游透传应答为 false。为保持既有调用点兼容，保留 6 参构造器并默认 false。</p>
+ */
 public record DnsResponse(
         String requestId,
         DnsErrorCode rcode,
         List<ResolvedRecord> answers,
         boolean fromCache,
         String upstreamAddress,
-        long elapsedMs
+        long elapsedMs,
+        boolean authoritative
 ) {
     public DnsResponse {
         Objects.requireNonNull(requestId, "requestId");
         Objects.requireNonNull(rcode, "rcode");
         answers = answers == null ? List.of() : List.copyOf(answers);
+    }
+
+    /** 兼容既有调用点的 6 参构造器：AA=0（非权威）。 */
+    public DnsResponse(String requestId, DnsErrorCode rcode, List<ResolvedRecord> answers,
+                       boolean fromCache, String upstreamAddress, long elapsedMs) {
+        this(requestId, rcode, answers, fromCache, upstreamAddress, elapsedMs, false);
     }
 
     public static DnsResponse blocked(String requestId) {

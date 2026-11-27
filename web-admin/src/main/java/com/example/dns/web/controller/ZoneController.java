@@ -1,0 +1,742 @@
+/*
+ * Copyright (c) 2026 TunaYuGuan(王冠捷)
+ * 易安云网联DNS网关系统(YiANDNS) is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+package com.example.dns.web.controller;
+
+import com.example.dns.api.RecordType;
+import com.example.dns.web.dto.ApiError;
+import com.example.dns.web.dto.ZoneCreateRequest;
+import com.example.dns.web.dto.ZoneRecordCreateRequest;
+import com.example.dns.web.dto.ZoneRecordsDto;
+import com.example.dns.web.dto.ZoneStatusDto;
+import com.example.dns.web.dto.ZoneUploadResultDto;
+import com.example.dns.web.dto.ZoneViewCreateRequest;
+import com.example.dns.web.dto.ZoneViewRenameRequest;
+import com.example.dns.web.http.HttpRouter;
+import com.example.dns.web.http.JsonSupport;
+import com.example.dns.web.http.MultipartParser;
+import com.example.dns.web.zone.ViewDisplayNames;
+import com.example.dns.web.zone.ZoneFileEditor;
+import com.example.dns.zone.ViewDirectoryName;
+import com.example.dns.zone.ZoneData;
+import com.example.dns.zone.ZoneManager;
+import com.example.dns.zone.ZoneSnapshot;
+import com.example.dns.zone.ZoneView;
+import com.sun.net.httpserver.HttpExchange;
+import org.xbill.DNS.Name;
+import org.xbill.DNS.Record;
+import org.xbill.DNS.TextParseException;
+
+import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Stream;
+
+/**
+ * 本地 Zone 管理接口（状态 / 上传 / 增删改）。
+ *
+ * <p>端点：</p>
+ * <ul>
+ *   <li>{@code GET  /api/v1/zones/status}</li>
+ *   <li>{@code POST /api/v1/zones/upload?view=...}（multipart）</li>
+ *   <li>{@code POST /api/v1/zones}（新建空区）</li>
+ *   <li>{@code DELETE /api/v1/zones/{view}/{zoneName}}</li>
+ *   <li>{@code GET  /api/v1/zones/{view}/{zoneName}/records}</li>
+ *   <li>{@code POST /api/v1/zones/{view}/{zoneName}/records}</li>
+ *   <li>{@code DELETE /api/v1/zones/{view}/{zoneName}/records?name=&amp;type=}</li>
+ *   <li>{@code POST /api/v1/zones/views}（新建网段视图）</li>
+ *   <li>{@code DELETE /api/v1/zones/views/{view}}（删除视图下所有 Zone）</li>
+ * </ul>
+ *
+ * <p><b>并发防护：</b>所有写操作（上传、新建/删除区、增删记录、建/删视图）共用
+ * 一个 {@link ReentrantLock}，锁只覆盖文件 IO 与 {@link ZoneManager#reload()}；
+ * 查询热路径不经过本 Controller，不加锁。文件写入一律由
+ * {@link ZoneFileEditor#writeAtomically(Path, String)} 完成（tmp + ATOMIC_MOVE）。</p>
+ */
+public final class ZoneController {
+
+    /** 单个 zone 文件上传上限：8 MiB。 */
+    public static final int MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+    private static final String ZONE_SUFFIX = ".zone";
+
+    private final ZoneManager zoneManager;
+    private final ReentrantLock writeLock = new ReentrantLock();
+
+    /**
+     * @param zoneManager 本地 Zone 管理器；null 表示功能未启用，接口返回 503
+     */
+    public ZoneController(ZoneManager zoneManager) {
+        this.zoneManager = zoneManager;
+    }
+
+    /** 注册路由（Bearer 鉴权由 HttpRouter 统一处理）。 */
+    public void register(HttpRouter router) {
+        router.get("/api/v1/zones/status", this::status);
+        router.post("/api/v1/zones/upload", this::upload);
+        router.post("/api/v1/zones", this::createZone);
+        router.post("/api/v1/zones/views", this::createView);
+        // 具体路径先注册，避免 /zones/{view}/{zoneName} 吞掉 /zones/views/{view}
+        router.template("PUT", "/api/v1/zones/views/{view}/name", this::renameView);
+        router.template("DELETE", "/api/v1/zones/views/{view}", this::deleteViewZones);
+        router.template("GET", "/api/v1/zones/{view}/{zoneName}/records", this::listRecords);
+        router.template("POST", "/api/v1/zones/{view}/{zoneName}/records", this::addRecord);
+        router.template("DELETE", "/api/v1/zones/{view}/{zoneName}/records", this::deleteRecord);
+        router.template("DELETE", "/api/v1/zones/{view}/{zoneName}", this::deleteZone);
+    }
+
+    private void status(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, buildStatus());
+    }
+
+    private void upload(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        try {
+            view = normalizeView(query.get("view"));
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_VIEW", e.getMessage());
+            return;
+        }
+        MultipartParser.FilePart part;
+        try {
+            part = MultipartParser.parseFile(exchange.getRequestBody(),
+                    exchange.getRequestHeaders().getFirst("Content-Type"),
+                    MAX_UPLOAD_BYTES);
+        } catch (MultipartParser.PayloadTooLargeException e) {
+            respondError(exchange, 413, "PAYLOAD_TOO_LARGE", e.getMessage());
+            return;
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_UPLOAD", e.getMessage());
+            return;
+        } catch (IOException e) {
+            respondError(exchange, 500, "UPLOAD_FAILED", "读取上传内容失败: " + e.getMessage());
+            return;
+        }
+
+        String fileName;
+        try {
+            fileName = safeFileName(part.filename());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_FILENAME", e.getMessage());
+            return;
+        }
+
+        Path root = zonesRoot();
+        Path directory = root.resolve(view).normalize();
+        Path target = directory.resolve(fileName).normalize();
+        if (!directory.startsWith(root) || !target.startsWith(directory)) {
+            respondError(exchange, 400, "INVALID_PATH", "目标路径越界");
+            return;
+        }
+        Path temp = directory.resolve(fileName + ".upload-" + UUID.randomUUID() + ".tmp");
+        try {
+            withWriteLock(() -> {
+                Files.createDirectories(directory);
+                Files.write(temp, part.content());
+                moveAtomically(temp, target);
+                zoneManager.reload();
+                return null;
+            });
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException ignored) {
+            }
+            respondError(exchange, 500, "UPLOAD_FAILED", "写入 Zone 文件失败: " + e.getMessage());
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200,
+                new ZoneUploadResultDto(true, view, fileName, buildStatus()));
+    }
+
+    private void createZone(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        ZoneCreateRequest request;
+        try {
+            request = readBody(exchange, ZoneCreateRequest.class);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_BODY", e.getMessage());
+            return;
+        }
+        String view;
+        String zoneName;
+        String type;
+        try {
+            view = normalizeView(request.view());
+            zoneName = ZoneFileEditor.normalizeZoneName(request.zoneName());
+            type = normalizeZoneType(request.type());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
+            return;
+        }
+        Path file = zoneFile(view, zoneName);
+        try {
+            boolean created = withWriteLock(() -> {
+                if (Files.exists(file)) {
+                    return false;
+                }
+                ZoneFileEditor.createEmpty(file, zoneName);
+                zoneManager.reload();
+                return true;
+            });
+            if (!created) {
+                respondError(exchange, 409, "ZONE_EXISTS", "Zone 已存在: " + zoneName);
+                return;
+            }
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
+            return;
+        } catch (IOException e) {
+            respondError(exchange, 500, "ZONE_WRITE_FAILED", "创建 Zone 失败: " + e.getMessage());
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, Map.of(
+                "ok", true, "zoneName", zoneName, "view", view, "type", type));
+    }
+
+    private void deleteZone(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        String zoneName;
+        try {
+            view = normalizeView(query.get("view"));
+            zoneName = ZoneFileEditor.normalizeZoneName(query.get("zoneName"));
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
+            return;
+        }
+        Path file = zoneFile(view, zoneName);
+        try {
+            boolean deleted = withWriteLock(() -> {
+                if (!Files.exists(file)) {
+                    return false;
+                }
+                Files.delete(file);
+                zoneManager.reload();
+                return true;
+            });
+            if (!deleted) {
+                respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 不存在: " + zoneName);
+                return;
+            }
+        } catch (IOException e) {
+            respondError(exchange, 500, "ZONE_DELETE_FAILED", "删除 Zone 失败: " + e.getMessage());
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, Map.of(
+                "ok", true, "zoneName", zoneName, "view", view));
+    }
+
+    private void listRecords(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        String zoneName;
+        try {
+            view = normalizeView(query.get("view"));
+            zoneName = ZoneFileEditor.normalizeZoneName(query.get("zoneName"));
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
+            return;
+        }
+        Path file = zoneFile(view, zoneName);
+        if (!Files.isRegularFile(file)) {
+            respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 不存在: " + zoneName);
+            return;
+        }
+        try {
+            ZoneRecordsDto records = readRecords(file, zoneName, view);
+            HttpRouter.respondJson(exchange, 200, records);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
+        } catch (IOException e) {
+            respondError(exchange, 500, "ZONE_READ_FAILED", "读取 Zone 失败: " + e.getMessage());
+        }
+    }
+
+    private void addRecord(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        ZoneRecordCreateRequest request;
+        try {
+            request = readBody(exchange, ZoneRecordCreateRequest.class);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_BODY", e.getMessage());
+            return;
+        }
+        String view;
+        String zoneName;
+        Name origin;
+        Name owner;
+        Record record;
+        try {
+            view = normalizeView(query.get("view"));
+            zoneName = ZoneFileEditor.normalizeZoneName(query.get("zoneName"));
+            origin = origin(zoneName);
+            owner = ZoneFileEditor.toOwnerName(request.name(), origin);
+            if ("MX".equalsIgnoreCase(request.type())) {
+                // Controller 前置校验 MX 格式（Editor 内部仍会再次严格校验）
+                ZoneFileEditor.validateMx(request.value());
+            }
+            record = ZoneFileEditor.newRecord(owner, request.type(), request.ttl(),
+                    request.value(), origin);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_RECORD", e.getMessage());
+            return;
+        } catch (IOException e) {
+            respondError(exchange, 400, "INVALID_RECORD", "记录名称非法: " + e.getMessage());
+            return;
+        }
+        Path file = zoneFile(view, zoneName);
+        try {
+            ZoneRecordsDto records = withWriteLock(() -> {
+                if (!Files.isRegularFile(file)) {
+                    throw new NoSuchElementException("Zone 不存在: " + zoneName);
+                }
+                ZoneFileEditor.add(file, origin, record);
+                zoneManager.reload();
+                return readRecords(file, zoneName, view);
+            });
+            HttpRouter.respondJson(exchange, 200, records);
+        } catch (NoSuchElementException e) {
+            respondError(exchange, 404, "ZONE_NOT_FOUND", e.getMessage());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 409, "RECORD_CONFLICT", e.getMessage());
+        } catch (IOException e) {
+            respondError(exchange, 500, "RECORD_WRITE_FAILED", "写入记录失败: " + e.getMessage());
+        }
+    }
+
+    private void deleteRecord(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        String zoneName;
+        Name origin;
+        Name owner;
+        RecordType type;
+        String value;
+        try {
+            view = normalizeView(query.get("view"));
+            zoneName = ZoneFileEditor.normalizeZoneName(query.get("zoneName"));
+            origin = origin(zoneName);
+            owner = ZoneFileEditor.toOwnerName(query.get("name"), origin);
+            type = parseRecordType(query.get("type"));
+            value = query.get("value");
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_RECORD", e.getMessage());
+            return;
+        } catch (IOException e) {
+            respondError(exchange, 400, "INVALID_RECORD", "记录名称非法: " + e.getMessage());
+            return;
+        }
+        if (type == RecordType.SOA || type == RecordType.NS) {
+            respondError(exchange, 400, "PROTECTED_RECORD", "SOA/NS 为区骨架记录，不允许删除");
+            return;
+        }
+        Path file = zoneFile(view, zoneName);
+        try {
+            ZoneRecordsDto records = withWriteLock(() -> {
+                if (!Files.isRegularFile(file)) {
+                    throw new NoSuchElementException("Zone 不存在: " + zoneName);
+                }
+                ZoneFileEditor.delete(file, origin, owner, type.code(), value);
+                zoneManager.reload();
+                return readRecords(file, zoneName, view);
+            });
+            HttpRouter.respondJson(exchange, 200, records);
+        } catch (NoSuchElementException e) {
+            respondError(exchange, 404, "RECORD_NOT_FOUND", e.getMessage());
+        } catch (IOException e) {
+            respondError(exchange, 500, "RECORD_DELETE_FAILED", "删除记录失败: " + e.getMessage());
+        }
+    }
+
+    private void createView(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        ZoneViewCreateRequest request;
+        try {
+            request = readBody(exchange, ZoneViewCreateRequest.class);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_BODY", e.getMessage());
+            return;
+        }
+        String view;
+        try {
+            view = ZoneFileEditor.viewNameFromCidr(request.cidr());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_CIDR", e.getMessage());
+            return;
+        }
+        String displayName;
+        try {
+            displayName = ViewDisplayNames.normalize(request.displayName());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_DISPLAY_NAME", e.getMessage());
+            return;
+        }
+        Path root = zonesRoot();
+        Path directory = root.resolve(view).normalize();
+        if (!directory.startsWith(root)) {
+            respondError(exchange, 400, "INVALID_VIEW", "视图路径越界");
+            return;
+        }
+        try {
+            String finalDisplayName = displayName;
+            boolean created = withWriteLock(() -> {
+                if (Files.exists(directory)) {
+                    return false;
+                }
+                Files.createDirectories(directory);
+                if (finalDisplayName != null) {
+                    ViewDisplayNames.update(root, view, finalDisplayName);
+                }
+                zoneManager.reload();
+                return true;
+            });
+            if (!created) {
+                respondError(exchange, 409, "VIEW_EXISTS", "视图已存在: " + view);
+                return;
+            }
+        } catch (IOException e) {
+            respondError(exchange, 500, "VIEW_CREATE_FAILED", "创建视图失败: " + e.getMessage());
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, Map.of(
+                "ok", true, "view", view,
+                "displayName", displayName == null ? view : displayName));
+    }
+
+    /**
+     * 修改视图展示名：只更新 views.json，绝不重命名物理目录。
+     *
+     * <p>物理 ID 保持为 {view}，因此 Zone 文件路径、ZoneManager watcher 与其他配置引用均不失效。
+     * default 允许改展示名，但物理 ID 永远是 default 且不可删除。</p>
+     */
+    private void renameView(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        try {
+            view = normalizeView(query.get("view"));
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_VIEW", e.getMessage());
+            return;
+        }
+        ZoneViewRenameRequest request;
+        try {
+            request = readBody(exchange, ZoneViewRenameRequest.class);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_BODY", e.getMessage());
+            return;
+        }
+        String displayName;
+        try {
+            displayName = ViewDisplayNames.normalize(request.displayName());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_DISPLAY_NAME", e.getMessage());
+            return;
+        }
+        Path root = zonesRoot();
+        Path directory = root.resolve(view).normalize();
+        if (!directory.startsWith(root)) {
+            respondError(exchange, 400, "INVALID_VIEW", "视图路径越界");
+            return;
+        }
+        try {
+            boolean updated = withWriteLock(() -> {
+                boolean exists = ViewDirectoryName.DEFAULT.equals(view)
+                        || Files.isDirectory(directory);
+                if (!exists) {
+                    return false;
+                }
+                // 只更新 views.json，物理目录名保持不变
+                ViewDisplayNames.update(root, view, displayName);
+                zoneManager.reload();
+                return true;
+            });
+            if (!updated) {
+                respondError(exchange, 404, "VIEW_NOT_FOUND", "视图不存在: " + view);
+                return;
+            }
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_DISPLAY_NAME", e.getMessage());
+            return;
+        } catch (IOException e) {
+            respondError(exchange, 500, "VIEW_RENAME_FAILED", "重命名视图失败: " + e.getMessage());
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, Map.of(
+                "ok", true, "view", view,
+                "displayName", ViewDisplayNames.displayName(root, view)));
+    }
+
+    private void deleteViewZones(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        try {
+            view = normalizeView(query.get("view"));
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_VIEW", e.getMessage());
+            return;
+        }
+        if (ViewDirectoryName.DEFAULT.equals(view)) {
+            respondError(exchange, 400, "INVALID_VIEW", "不允许在分网段页删除 default 基线视图");
+            return;
+        }
+        Path root = zonesRoot();
+        Path directory = root.resolve(view).normalize();
+        if (!directory.startsWith(root)) {
+            respondError(exchange, 400, "INVALID_VIEW", "视图路径越界");
+            return;
+        }
+        try {
+            ViewDeleteResult result = withWriteLock(() -> {
+                if (!Files.isDirectory(directory)) {
+                    return new ViewDeleteResult(-1, false);
+                }
+                int count = 0;
+                try (Stream<Path> stream = Files.list(directory)) {
+                    for (Path path : stream.toList()) {
+                        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+                        if (Files.isRegularFile(path) && name.endsWith(ZONE_SUFFIX)) {
+                            Files.delete(path);
+                            count++;
+                        }
+                    }
+                }
+                boolean viewDeleted = false;
+                // 防御：default 基线目录绝不删除（前面已 400 拒绝，这里再兜底一次）
+                String dirName = directory.getFileName() == null
+                        ? "" : directory.getFileName().toString();
+                if (!ViewDirectoryName.DEFAULT.equalsIgnoreCase(dirName)) {
+                    try (Stream<Path> remaining = Files.list(directory)) {
+                        if (remaining.findAny().isEmpty()) {
+                            Files.delete(directory);
+                            viewDeleted = true;
+                        }
+                    }
+                }
+                if (viewDeleted) {
+                    // 目录已删除，清理 views.json 中残留的展示名映射
+                    ViewDisplayNames.remove(root, view);
+                }
+                zoneManager.reload();
+                return new ViewDeleteResult(count, viewDeleted);
+            });
+            if (result.deleted() < 0) {
+                respondError(exchange, 404, "VIEW_NOT_FOUND", "视图不存在: " + view);
+                return;
+            }
+            HttpRouter.respondJson(exchange, 200, Map.of(
+                    "ok", true, "view", view,
+                    "deleted", result.deleted(), "viewDeleted", result.viewDeleted()));
+        } catch (IOException e) {
+            respondError(exchange, 500, "VIEW_DELETE_FAILED", "删除视图 Zone 失败: " + e.getMessage());
+        }
+    }
+
+    private ZoneRecordsDto readRecords(Path file, String zoneName, String view) throws IOException {
+        Name origin = origin(zoneName);
+        List<Record> records = ZoneFileEditor.read(file, origin);
+        return new ZoneRecordsDto(zoneName, view, ZoneFileEditor.toDtos(records, origin));
+    }
+
+    private ZoneStatusDto buildStatus() {
+        ZoneSnapshot snapshot = zoneManager.snapshot();
+        Map<String, String> displayNames = ViewDisplayNames.load(zonesRoot());
+        List<ZoneStatusDto.ViewItem> views = new ArrayList<>(snapshot.allViews().size());
+        List<ZoneStatusDto.ZoneItem> zones = new ArrayList<>();
+        for (ZoneView view : snapshot.allViews()) {
+            String id = view.name();
+            // default 始终返回；网段视图必须有 Zone（双保险，防旧快照含空视图）
+            if (!ViewDirectoryName.DEFAULT.equals(id) && view.zoneCount() == 0) {
+                continue;
+            }
+            views.add(new ZoneStatusDto.ViewItem(id,
+                    ViewDisplayNames.displayName(displayNames, id)));
+            for (ZoneData zone : view.zones()) {
+                long updated = zone.lastModifiedEpochMs() > 0
+                        ? zone.lastModifiedEpochMs() : snapshot.loadedAtEpochMs();
+                zones.add(new ZoneStatusDto.ZoneItem(zone.origin(), id,
+                        zone.recordCount(), updated));
+            }
+        }
+        return new ZoneStatusDto(views, zones, zoneManager.watching());
+    }
+
+    private Path zonesRoot() {
+        return zoneManager.zonesDirectory().toAbsolutePath().normalize();
+    }
+
+    private Path zoneFile(String view, String zoneName) {
+        Path root = zonesRoot();
+        Path directory = root.resolve(view).normalize();
+        Path file = directory.resolve(zoneName + ZONE_SUFFIX).normalize();
+        if (!directory.startsWith(root) || !file.startsWith(directory)) {
+            throw new IllegalArgumentException("目标路径越界");
+        }
+        return file;
+    }
+
+    private static String normalizeView(String raw) {
+        String view = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        if (ViewDirectoryName.DEFAULT.equals(view)) {
+            return ViewDirectoryName.DEFAULT;
+        }
+        if (ViewDirectoryName.parse(view) == null) {
+            throw new IllegalArgumentException(
+                    "视图目录必须为 default 或 v4_<cidr> / v6_<cidr>");
+        }
+        return view;
+    }
+
+    private static String normalizeZoneType(String raw) {
+        String type = raw == null || raw.isBlank()
+                ? "FORWARD" : raw.trim().toUpperCase(Locale.ROOT);
+        if (!"FORWARD".equals(type) && !"REVERSE".equals(type)) {
+            throw new IllegalArgumentException("Zone 类型必须为 FORWARD 或 REVERSE");
+        }
+        return type;
+    }
+
+    private static RecordType parseRecordType(String raw) {
+        String type = raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT);
+        if (type.isEmpty()) {
+            throw new IllegalArgumentException("缺少记录类型");
+        }
+        try {
+            return RecordType.valueOf(type);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("不支持的记录类型: " + raw, e);
+        }
+    }
+
+    private static Name origin(String zoneName) {
+        try {
+            return Name.fromString(zoneName + ".");
+        } catch (TextParseException e) {
+            throw new IllegalArgumentException("Zone 名称非法: " + zoneName, e);
+        }
+    }
+
+    private <T> T withWriteLock(WriteAction<T> action) throws IOException {
+        writeLock.lock();
+        try {
+            return action.run();
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private static void moveAtomically(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private boolean ensureEnabled(HttpExchange exchange) throws IOException {
+        if (zoneManager != null) {
+            return true;
+        }
+        respondError(exchange, 503, "ZONE_DISABLED", "本地 Zone 功能未启用");
+        return false;
+    }
+
+    private static <T> T readBody(HttpExchange exchange, Class<T> type) throws IOException {
+        try {
+            return JsonSupport.read(exchange.getRequestBody(), type);
+        } catch (IOException e) {
+            throw new IllegalArgumentException("请求体 JSON 非法: " + e.getMessage(), e);
+        }
+    }
+
+    private static void respondError(HttpExchange exchange, int status,
+                                     String code, String message) throws IOException {
+        HttpRouter.respondJson(exchange, status, ApiError.of(code, message));
+    }
+
+    /**
+     * 文件名校验：取 basename、强制 .zone、仅允许 DNS 常用文件名字符。
+     * 拒绝 {@code ..} 与隐藏文件，防止路径穿越/误写。
+     */
+    private static String safeFileName(String raw) {
+        if (raw == null) {
+            throw new IllegalArgumentException("缺少文件名");
+        }
+        String normalized = raw.replace('\\', '/');
+        if (normalized.equals("..") || normalized.startsWith("../")
+                || normalized.contains("/../") || normalized.endsWith("/..")) {
+            throw new IllegalArgumentException("文件名包含非法路径片段");
+        }
+        int slash = normalized.lastIndexOf('/');
+        String name = (slash >= 0 ? normalized.substring(slash + 1) : normalized).trim();
+        if (name.isEmpty() || name.length() > 200) {
+            throw new IllegalArgumentException("文件名长度非法");
+        }
+        if (name.startsWith(".") || name.contains("..")) {
+            throw new IllegalArgumentException("文件名包含非法路径片段");
+        }
+        if (!name.toLowerCase(Locale.ROOT).endsWith(ZONE_SUFFIX)) {
+            throw new IllegalArgumentException("仅支持 .zone 文件");
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+            if (!allowed) {
+                throw new IllegalArgumentException("文件名包含非法字符: " + c);
+            }
+        }
+        return name;
+    }
+
+    /** 删除视图结果：删除的 Zone 数 + 目录是否被一并删除。 */
+    private record ViewDeleteResult(int deleted, boolean viewDeleted) {
+    }
+
+    /** 写锁内执行的文件操作。 */
+    @FunctionalInterface
+    private interface WriteAction<T> {
+        T run() throws IOException;
+    }
+}

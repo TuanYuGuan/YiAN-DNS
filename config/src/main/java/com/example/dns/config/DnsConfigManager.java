@@ -104,6 +104,31 @@ public final class DnsConfigManager implements DnsConfigProvider {
         load();
     }
 
+    /** v1.1.0-Beta3 JSONL 通道移除后的弃用字段清单（残留时静默忽略，仅供启动提示）。 */
+    private static final List<String> DEPRECATED_LOGGING_KEYS =
+            List.of("queryLogPath", "storageType", "retentionHours", "retentionDays");
+
+    /**
+     * 检测用户侧配置文件（不含内置默认值）中残留的已弃用 JSONL 配置项：
+     * {@code logging.queryLogPath / storageType / retentionHours / retentionDays}。
+     * <p>
+     * 这些字段自 v1.1.0-Beta3 起已从内存模型删除：加载时静默忽略、校验不报错，
+     * dns-proxy 依据本检测结果打一条 INFO 弃用提示；Web 保存写回的也是精简后的
+     * 新结构，用户手工清理残留字段后本列表即为空。
+     *
+     * @return 残留的完整字段路径列表（如 {@code logging.storageType}）；无残留时为空
+     */
+    public List<String> deprecatedLoggingKeys() {
+        ConfigNode logging = rawUserMerged.node("logging");
+        List<String> found = new ArrayList<>();
+        for (String key : DEPRECATED_LOGGING_KEYS) {
+            if (logging.has(key)) {
+                found.add("logging." + key);
+            }
+        }
+        return List.copyOf(found);
+    }
+
     /**
      * 指定 Web 保存的写回目标文件（YAML/JSON 按扩展名），未指定时不落盘。
      */

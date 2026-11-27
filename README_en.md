@@ -1,16 +1,16 @@
 English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki)
 
-# 易安云网联DNS网关系统(YiANDNS) (v1.0.4-Beta2 Marhaba)
+# 易安云网联DNS网关系统(YiANDNS) (v1.1.0-Beta3 Marhaba)
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus YiAN-Link encrypted transport, ad/tracker filtering, per-client group policies with Split DNS, frequency-aware dynamic-TTL caching, multi-upstream load balancing / trend prediction / parallel requests with circuit breaking and fail-safe degradation, query logging and home-page performance monitoring, a Web admin REST API, and ServiceLoader plugin extensions.
 
-- **Version**: v1.0.4-Beta2 Marhaba
+- **Version**: v1.1.0-Beta3 Marhaba
 - **Runtime**: JDK 21+ (built with `--release 21`)
 - **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
 
 ## Release Codename
 
-- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.0.4-Beta2 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.0.4-Beta2` (spaces and quotes are not permitted in semantic versions).
+- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.1.0-Beta3 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.1.0-Beta3` (spaces and quotes are not permitted in semantic versions).
 
 ---
 
@@ -21,7 +21,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus Yi
 
 ### 1. Get the Release
 
-- If a Release is published: grab the prebuilt `dns-proxy-1.0.4-Beta2.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If a Release is published: grab the prebuilt `dns-proxy-1.1.0-Beta3.jar` from the **Releases** page on the project host (Gitee) — no local build required.
 - If no Release is out yet, or you need a custom build: follow "Building from Source" below.
 
 > `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.
@@ -30,7 +30,7 @@ A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus Yi
 
 ```powershell
 # Start with the sample config (DNS on 0.0.0.0:53, Web admin on 127.0.0.1:8080)
-java -jar "dns-proxy\target\dns-proxy-1.0.4-Beta2.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.1.0-Beta3.jar" "config\config.example.yaml"
 
 # With no arguments, the launcher auto-detects config.yaml / config.yml / config.json
 # in the working directory; if none exist, it falls back to built-in defaults.
@@ -48,9 +48,35 @@ nslookup baidu.com 127.0.0.1
 | DNS data plane | `0.0.0.0:53` (UDP + TCP) | Sample-config default; change to any free port |
 | Secure transport | DoT `853` / DoH `443` / DoQ `853` / YiAN-Link `6833` | Opt-in (see config `server.dot/doh/doq`, `yianlink`); drop certs into `TLS/` under the working directory. DoT/DoH minimum TLS is configurable (default TLSv1.3; drop to TLSv1.2 only as a legacy-client transition), DoT never negotiates ALPN, and only modern ECDHE/AEAD suites are offered at any version. JDK security properties stay untouched (SSLv3/TLSv1/TLSv1.1 blocked forever). With `server.hostname` set, startup validates that the certificate covers that domain and prints client connection hints in the banner. YiAN-Link is a private encrypted transport (AES-256-GCM + PSK) counted under the `YIANLINK` protocol key |
 | Web admin | http://127.0.0.1:8080 | Default `admin` / `admin`, login page at `/index.html` |
-| Query logs | `data/querylog/` | JSONL, daily rotation |
+| Comprehensive logs | `data/yiandns.db` (query_logs / audit_logs / error_logs / runtime_logs / slow_logs) | SQLite async batch flush; time retention + hard row caps for error/slow logs |
 
-### 4. Graceful Shutdown
+### 4. Docker / Container Deployment (device identity persistence)
+
+Community-edition telemetry identifies an instance by `data/instance.uuid`: on first start it
+hashes the physical NIC MAC addresses plus `os.arch` / `os.name` with SHA-256 and keeps the
+first 32 hex chars; when no MAC is reachable (containers), it falls back to
+`UUID.randomUUID()`. The file and payload contain only the hash — never the MAC, hostname,
+or client IP. Reports carry `uuidCode` in the JSON body and `X-Client-UUID` in the header,
+so `Authorization: Bearer <API Key>` is no longer required for the community edition.
+
+> ⚠️ **If deployed with Docker, mount the `data/` directory if you want the device identity
+> to stay stable.** Without it, recreating/upgrading the container loses `instance.uuid`,
+> a new device code is generated, and the API-Server console will show one host as multiple
+> `设备_xxxxxx` entries.
+
+```bash
+docker run -d --name yiandns \
+  -p 53:53/udp -p 53:53/tcp -p 8080:8080 \
+  -v /opt/yiandns/data:/app/data \
+  -v /opt/yiandns/config:/app/config \
+  -v /opt/yiandns/TLS:/app/TLS \
+  yiandns/dns-proxy:1.1.0-Beta3
+```
+
+`data/` also holds `yiandns.db`, `license.json`, and other runtime state, so mounting it
+keeps device identity, statistics, and logs across restarts, power loss, and container rebuilds.
+
+### 5. Graceful Shutdown
 
 Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → DoQ/DoH/DoT secure transport → UDP/TCP listeners → drain in-flight queries (default 500ms) → stop plugins → close upstream connection pools → flush query-log buffers.
 
@@ -59,7 +85,7 @@ Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → D
 ## CLI & Exit Codes
 
 ```
-java -jar dns-proxy-1.0.4-Beta2.jar [path/to/config]
+java -jar dns-proxy-1.1.0-Beta3.jar [path/to/config]
 ```
 
 | Exit code | Constant | Meaning |
@@ -80,6 +106,7 @@ Full example in `config/config.example.yaml` (layered model: any field you omit 
 ```yaml
 server:              # DNS listeners
   bindAddress: 0.0.0.0
+  ipv6Enabled: false # IPv6 listening switch (default false; true binds the wildcard as [::] dual-stack, see config.example.yaml)
   udpPort: 53        # 0 not allowed; tcpPort: 0 disables TCP
   tcpPort: 53
   hostname: ""        # Public service name (optional, e.g. dns.example.com): startup validates
@@ -137,15 +164,16 @@ cache:
   negativeTtlSeconds: 60            # NXDOMAIN negative cache
   minTtlSeconds: 0                  # minimum cache TTL (0 = unlimited; frequency-aware needs min=0 or >=30 to float)
   maxTtlSeconds: 0                  # maximum cache TTL (0 = unlimited; frequency-aware needs max=0 or <=86400)
-storage:                            # data root (query logs etc.; relative paths resolve against the jar directory)
+storage:                            # data root (query logs / SQLite db; relative paths resolve against the jar directory)
   dataDir: data
-logging:
+  statisticsRetention: 30d          # statistics retention: 1h/6h/12h/1d/7d/30d/90d/180d or custom (e.g. 36h)
+  queryLogRetention: 7d             # resolution logs (SQLite query_logs table) retention
+  auditLogRetention: 90d            # operation logs (SQLite audit_logs table) retention
+logging:                            # v1.1.0-Beta3: queryLogPath / retentionHours / storageType were
+                                    # removed with the JSONL channel; leftover values are ignored silently
   queryLogEnabled: true
-  queryLogPath: querylog            # sub-directory under storage.dataDir (absolute paths used as-is)
-  retentionHours: 168               # query-log retention: 24=1d / 168=7d / 720=30d (or any hour count)
   statsRetentionHours: 24           # statistics window (hours)
   maxEntries: 100000                # in-memory ring buffer capacity
-  storageType: JSONL                # JSONL / MEMORY
 web:                                # Web admin plane (isolated from the DNS data plane; never on the query path)
   enabled: true
   bindAddress: 127.0.0.1
@@ -158,6 +186,13 @@ plugins:                            # Plugin-private config (read via DnsConfigP
 ```
 
 > **Config persistence**: settings saved from the Web admin are validated as a whole first; on success they are atomically written back to the config file used at startup (YAML/JSON by extension), then applied to the runtime config. If the write fails, the entire save is rejected — "settings lost after restart" cannot happen. With multiple config files merged at startup, the first source file is written back.
+
+> **Data persistence (SQLite)**: statistics (total queries / blocks / per-protocol counters / peak QPS / cumulative failures), query logs, audit logs, error logs, runtime logs and slow logs are persisted to `<dataDir>/yiandns.db` (WAL mode; the database, all five log tables and their timestamp indexes are created automatically on first start). Counters and historical logs survive restarts. Zone configuration is unaffected and continues to use the BIND-file directory layout. Every log channel writes through a **bounded in-memory queue + a single virtual-thread batch flusher** (zero SQLite I/O on the DNS hot path; when a queue is full the entry is dropped and counted — the DNS thread is never back-pressured), and three independent retention windows — `storage.statisticsRetention / queryLogRetention / auditLogRetention` — drive hourly cleanup (DELETE plus incremental_vacuum space reclaim). The three extended log tables reuse `storage.queryLogRetention` for time-based cleanup; additionally `error_logs` is capped at 20,000 rows and `slow_logs` at 50,000 rows via an `ORDER BY timestamp DESC LIMIT 1 OFFSET N` boundary subquery followed by a single DELETE, forming a **dual anti-bloat** mechanism. Comprehensive logs are paged through `GET /api/v1/logs/{audit|error|runtime|slow}?from=&to=&keyword=&limit=&offset=`; the error-level threshold and slow-query threshold are adjustable in the “Comprehensive logs” page (`PUT /api/v1/logs/settings`), applied immediately through an `AtomicReference` and persisted to `log-settings.properties` without reloading Logback or restarting the service. If the SQLite database cannot be opened, the gateway degrades to pure in-memory behavior (query logs lost on restart) without affecting DNS service.
+>
+> **JSONL channel removed (v1.1.0-Beta3)**: query logs no longer write any JSONL files;
+> `logging.queryLogPath`, `logging.storageType`, `logging.retentionHours` (and `retentionDays`)
+> are deprecated — leftovers in existing config files are silently ignored (no error) and startup
+> prints `[INFO] 已弃用 JSONL 日志通道，统一使用 SQLite 持久化` (JSONL log channel deprecated; SQLite persistence only).
 
 ### TLS versions and legacy clients
 
@@ -185,6 +220,9 @@ Everything except login and static pages requires the header `Authorization: Bea
 | POST | /api/rules | Append rule text (body: content + group=blocklist/allowlist/rewrite/custom); persists to `data/filters/user-rules.tsv` and hot-rebuilds the filter engine asynchronously |
 | PUT | /api/rules | Replace an entire rule group with text (group=blocklist/allowlist/rewrite/custom) |
 | GET | /api/rules/sources | HTTP(S) remote rule sources and their download status |
+| GET | /api/v1/logs/{type}?from=&to=&keyword=&limit=&offset= | Comprehensive log paging (type=audit/error/runtime/slow; epoch-millisecond range + keyword match; 50 rows by default, hard cap 500; returns items/total) |
+| GET | /api/v1/logs/settings | Read the error-level threshold, slow-query threshold and hard row caps |
+| PUT | /api/v1/logs/settings | Update log thresholds dynamically (body: errorLogThreshold/slowLogThresholdMs); applied immediately and persisted to `log-settings.properties` |
 | POST | /api/rules/sources | Add a remote source (name + url + group + intervalSeconds + enabled); fetched concurrently on schedule, with automatic Adblock/hosts/plain-domain/mixed format detection |
 | PUT | /api/rules/sources | Bulk-sync upstream list items per group (group + sources[{name,url}] + intervalSeconds + enabled; intervalSeconds=0 disables auto-update; legacy urls arrays accepted) |
 | DELETE | /api/rules/sources?id= | Delete a remote source and clear its cache |
@@ -196,7 +234,7 @@ Everything except login and static pages requires the header `Authorization: Bea
 | POST | /api/system/shutdown | Async shutdown and process exit (Settings → General → System) |
 | GET | /api/system/info | System status: uptime, thread count, load, memory/GC, OS and Java versions |
 | POST | /api/upstream/reset | Reset circuit-breaker counters and Trend-Prediction RTT integrals for all upstreams (config unchanged) |
-| POST | /api/maintenance/clear-query-log | Clear the in-memory query-log buffer and delete persisted JSONL (statistics untouched) |
+| POST | /api/maintenance/clear-query-log | Clear the in-memory query-log buffer and truncate the SQLite query_logs table (statistics untouched) |
 | POST | /api/maintenance/clear-stats | Clear statistics: metric counters, 24h log stats & rankings, and all home-page performance metrics (lifetime totals and 12h history included) |
 | GET | /api/connections | Active connections per protocol (TCP / DoT / DoH / YiANLink / total) |
 | GET | /api/metrics | Metric counters, average latency, live QPS, cache hit rate, protocol share, upstream stats |
@@ -213,6 +251,22 @@ Everything except login and static pages requires the header `Authorization: Bea
 - **Clear statistics**: one click wipes metric counters, 24h log stats & rankings, and every home-page performance metric (QPS buffers, peak/failure lifetime, latency histograms, hourly history buckets, realtime series); counting restarts from zero. Field-level details: `docs/performance-metrics.md`.
 
 ---
+
+## Runtime Requirements & Known Limits
+
+- **Primary supported platform**: **Windows 11** (full regression, smoke and the IPv6 dual-stack
+  acceptance run were completed on it); mainstream **Linux** distributions are also supported via the
+  equivalent Maven / `java -jar` commands below.
+- **IPv6 listening (since v1.1.0-Beta2)**: `server.ipv6Enabled` defaults to `false`, keeping behaviour
+  identical to earlier releases. When enabled, the IPv4 wildcard `0.0.0.0` switches to `[::]` and each
+  listener tries `IPV6_V6ONLY=false` before bind where the JDK offers the option (HotSpot does;
+  IBM Semeru/OpenJ9 lacks it and falls back to OS defaults with a one-time WARN).
+  **On Windows 11 the IPv6 dual-stack behaviour of `[::]` matches the operating-system expectation
+  (measured: IPv4 and IPv6 clients are both served); verify other systems such as macOS as needed.**
+- **Web admin limit**: built on JDK `HttpServer`, which exposes no socket-option channel. With
+  `server.ipv6Enabled=true` and `web.bindAddress: 0.0.0.0` the admin face also binds `[::]`;
+  set `web.bindAddress` explicitly to `127.0.0.1` to keep local IPv4-only management access
+  (that is already the default).
 
 ## Building from Source
 
@@ -254,7 +308,7 @@ The `package` phase uses maven-shade-plugin in the `dns-proxy` module to produce
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.0.4-Beta2
+Implementation-Version: 1.1.0-Beta3
 ```
 
 ---
@@ -269,13 +323,14 @@ Implementation-Version: 1.0.4-Beta2
 | dns-core | dnsjava codec implementation, response factories (NOERROR/NXDOMAIN/REFUSED/CNAME/A/AAAA) |
 | plugin-api | Plugin extension points (DnsPlugin, request/response filters, upstream/cache/config/metrics Providers) |
 | config | Layered YAML config loading with field-level validation (ConfigError list) |
-| logging | Query logging (JSONL daily rotation / in-memory ring buffer, async flush) |
+| logging | Query log collection (SQLite query_logs persistence + in-memory ring buffer, async flush; JSONL channel removed since v1.1.0-Beta3) |
+| storage-sqlite | SQLite persistence: auto-DDL for statistics/query_logs/audit_logs/error_logs/runtime_logs/slow_logs, bounded-queue async flush, time retention + hard row caps, restart recovery |
 | metrics | In-memory metrics registry (counters/latency/gauges) + home-page performance facade (QPS ring buffer, peak & lifetime, latency percentile histograms, failure classification, 12h hourly buckets) |
 | filter-engine | AdGuard-style rule parsing, blocklist/allowlist/rewrite matching, per-client-group filtering engine |
 | upstream-resolver | UDP/TCP/DoT/DoH upstream transports, load balancing / Trend Prediction (RTT cost-energy + SWRR) / parallel requests, circuit-breaker health checks |
 | cache | Frequency-aware dynamic TTL cache (access-frequency TTL scaling, negative caching, stats; `-Ddns.cache.engine=caffeine` falls back to Caffeine W-TinyLFU) |
 | dns-proxy | UDP/TCP/DoT/DoH/DoQ/YiAN-Link proxy servers, query pipeline (filter → cache → Split DNS → upstream), main entry point |
-| web-admin | Web admin REST API (JDK HttpServer + virtual threads, PBKDF2 passwords, Bearer sessions), including home monitoring, query logs, rule management, DNS protocol and system settings |
+| web-admin | Web admin REST API (JDK HttpServer + virtual threads, PBKDF2 passwords, Bearer sessions), including home monitoring, comprehensive logs (audit/error/runtime/slow), rule management, DNS protocol and system settings |
 
 Boot entry `com.example.dns.proxy.DnsGatewayApplication` wires 12 steps in order: config load → metrics → query log → plugin loading → dynamic rule service → filter engine → cache → upstream forwarder → query pipeline → UDP/TCP listeners → secure transport (DoT/DoH/DoQ) → Web admin.
 

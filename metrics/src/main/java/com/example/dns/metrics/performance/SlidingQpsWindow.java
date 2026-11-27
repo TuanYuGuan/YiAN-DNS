@@ -221,6 +221,32 @@ public final class SlidingQpsWindow {
         return result;
     }
 
+    /** 当前保存的启动至今峰值窗口计数（60 秒窗口总查询数），供持久化快照读取。 */
+    public long lifetimePeakCountRaw() {
+        return lifetimePeakCount.get();
+    }
+
+    /**
+     * 重启回填：把持久化的峰值窗口计数 seed 回 {@link #lifetimePeakCount}。
+     * <p>
+     * 用 CAS 取 max 而不是直接 set——即便装配期之后误调用也不会让峰值下降，
+     * 与"启动至今峰值单调不减"的口径一致。
+     *
+     * @param peakCount 历史峰值窗口计数（60 秒窗口总查询数），负数忽略
+     */
+    public void seedLifetimePeakCount(long peakCount) {
+        if (peakCount <= 0) {
+            return;
+        }
+        long previous;
+        do {
+            previous = lifetimePeakCount.get();
+            if (peakCount <= previous) {
+                return;
+            }
+        } while (!lifetimePeakCount.compareAndSet(previous, peakCount));
+    }
+
     /** 清空 12 小时秒级缓冲与启动至今峰值（管理端"清除统计数据"）。 */
     public void clear() {
         long staleSecond = Long.MIN_VALUE;

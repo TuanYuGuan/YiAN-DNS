@@ -60,9 +60,15 @@ public final class UdpDnsProxyServer implements DnsProxyServer {
         this.guard = guard;
     }
 
+    /**
+     * 打开 UDP 套接字：IPv6（含 {@code ::} 通配）时由 {@link ListenBinding}
+     * 拆为“unbound 创建 → IPV6_V6ONLY=false → bind”三步（DatagramSocket 构造即绑定，
+     * 双栈选项必须先进 socket 再 bind 才对 Windows 生效）；IPv4 路径保持原有
+     * {@code new DatagramSocket(bindAddress)} 行为零变化。
+     */
     @Override
     public void start() throws IOException {
-        socket = new DatagramSocket(bindAddress);
+        socket = ListenBinding.openDatagramSocket(bindAddress);
         running = true;
         acceptThread = Thread.ofVirtual().name("dns-udp-accept").start(this::acceptLoop);
     }

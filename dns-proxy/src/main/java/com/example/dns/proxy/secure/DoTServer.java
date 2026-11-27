@@ -14,6 +14,7 @@ package com.example.dns.proxy.secure;
 
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.proxy.DnsGatewayApplication;
+import com.example.dns.proxy.ListenBinding;
 import com.example.dns.proxy.DnsServerHandler;
 import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
 import io.netty.bootstrap.ServerBootstrap;
@@ -37,6 +38,7 @@ import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -166,6 +168,13 @@ public final class DoTServer implements SecureDnsServer {
                                 rejectedQueries));
                     }
                 });
+        // IPv6 监听（含 [::] 通配）：Netty NIO 的 ChannelOption 不含 IPV6_V6ONLY
+        // （仅 epoll-native 提供，零 native 红线不可用），改用子类 channel 在构造期
+        // （bind 之前）对底层 ServerSocket 设置 IPV6_V6ONLY=false 显式达成双栈；
+        // OpenJ9 等无该选项的 JDK 跳过，退回 OS 默认语义（Windows/Linux 默认即双栈）。
+        if (ListenBinding.isIpv6(bindAddress) && ListenBinding.isV6OnlyOptionSupported()) {
+            bootstrap.channelFactory(DualStackServerSocketChannel::new);
+        }
         ChannelFuture bindFuture = bootstrap.bind(bindAddress).awaitUninterruptibly();
         if (!bindFuture.isSuccess()) {
             shutdownResources();

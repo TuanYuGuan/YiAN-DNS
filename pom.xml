@@ -6,7 +6,7 @@
 
     <groupId>com.example.dns</groupId>
     <artifactId>dns-parent</artifactId>
-    <version>1.0.4-Beta2</version>
+    <version>1.1.0-Beta3</version>
     <packaging>pom</packaging>
     <name>易安云网联DNS网关系统(YiANDNS) Parent</name>
     <description>类 AdGuard Home 的企业级 DNS 服务系统 - 多模块父工程</description>
@@ -21,6 +21,8 @@
         <module>filter-engine</module>
         <module>upstream-resolver</module>
         <module>cache</module>
+        <module>local-zone</module>
+        <module>storage-sqlite</module>
         <module>dns-proxy</module>
         <module>web-admin</module>
     </modules>
@@ -42,6 +44,7 @@
         <jackson.version>2.18.2</jackson.version>
         <kwik.version>0.8.6</kwik.version>
         <bouncycastle.version>1.78.1</bouncycastle.version>
+        <sqlite.version>3.45.3.0</sqlite.version>
     </properties>
 
     <dependencyManagement>
@@ -89,6 +92,16 @@
             <dependency>
                 <groupId>com.example.dns</groupId>
                 <artifactId>cache</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.example.dns</groupId>
+                <artifactId>local-zone</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.example.dns</groupId>
+                <artifactId>storage-sqlite</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -145,6 +158,13 @@
                 <groupId>tech.kwik</groupId>
                 <artifactId>kwik</artifactId>
                 <version>${kwik.version}</version>
+            </dependency>
+            <!-- SQLite JDBC：唯一新增第三方依赖，统计数据/解析日志/操作日志的本地持久化。
+                 xerial 官方构建已内嵌 native 库（win/linux/macos，x86_64/arm64，零 musl 外依赖）。 -->
+            <dependency>
+                <groupId>org.xerial</groupId>
+                <artifactId>sqlite-jdbc</artifactId>
+                <version>${sqlite.version}</version>
             </dependency>
             <!-- PEM 证书/私钥解析（PKCS#8 + PKCS#1 兼容）；仅引入 bcpkix，由其传递 bcprov/bcutil，不引入全量 BouncyCastle -->
             <dependency>

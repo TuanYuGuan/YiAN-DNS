@@ -99,9 +99,29 @@ public record DnsConfig(
                 WebConfig.defaults(), YiANLinkConfig.defaults(), Map.of(), List.of());
     }
 
+    /**
+     * DNS 数据面监听配置。
+     * bindAddress：单一监听地址文本，可为 IPv4、IPv6 字面量（如 {@code ::1}）或主机名，默认 {@code 0.0.0.0}。
+     * <p>
+     * ipv6Enabled（v1.1.0 新增，默认 false，关闭时行为与升级前完全一致）：
+     * <ul>
+     *   <li>{@code bindAddress} 为 IPv4 通配 {@code 0.0.0.0} 时切换为绑定 IPv6 通配 {@code ::}（双栈），
+     *       各传输监听器在 bind 前显式尝试 {@code IPV6_V6ONLY=false}：Windows 11 环境下
+     *       绑定 {@code ::} 的 IPv6 双栈行为已实测符合操作系统预期（IPv4/IPv6 客户端同时可达），
+     *       显式设置用于对齐其它平台差异；macOS 等其它系统请按需验证；</li>
+     *   <li>{@code bindAddress} 已是 IPv6 字面量时直接按其绑定（不受本开关影响，旧版即可用）；</li>
+     *   <li>{@code bindAddress} 显式指定非通配 IPv4 地址或主机名时保持原绑定，启动时 WARN 提示
+     *       ipv6Enabled 不生效，避免破坏既有 IPv4 用户。</li>
+     * </ul>
+     * 注意 UDP 与 TCP 的绑定差异：JDK 的 {@code DatagramSocket(InetSocketAddress)} 构造即绑定，
+     * 无法在创建与绑定之间插入 socket option，双栈必须拆成“unbound 创建 → setOption → bind”两步；
+     * {@code ServerSocket} 本就分创建与绑定两步，仅需在 bind 前追加 {@code setOption}。
+     * JDK HttpServer（Web 管理面）无 socket option 通道，绑定 {@code ::} 后 IPv4 可达性
+     * 取决于操作系统 IPV6_V6ONLY 默认值（Linux 通常双栈、Windows 通常纯 IPv6）。
+     */
     public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
                                String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
-                               boolean udpEnabled) {
+                               boolean udpEnabled, boolean ipv6Enabled) {
         public ServerConfig {
             bindAddress = bindAddress == null || bindAddress.isBlank() ? "0.0.0.0" : bindAddress;
             hostname = hostname == null ? "" : hostname.trim();
@@ -112,6 +132,13 @@ public record DnsConfig(
             dot = dot == null ? DotConfig.defaults() : dot;
             doh = doh == null ? DohConfig.defaults() : doh;
             doq = doq == null ? DoqConfig.defaults() : doq;
+        }
+
+        /** 旧 10 参构造器：默认关闭 IPv6，行为与 v1.0.x 完全一致。 */
+        public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
+                            String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
+                            boolean udpEnabled) {
+            this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq, udpEnabled, false);
         }
 
         /** 旧 9 参构造器：默认启用 UDP 监听。 */
@@ -135,10 +162,35 @@ public record DnsConfig(
             this(bindAddress, udpPort, tcpPort, 0);
         }
 
+        /**
+         * 实际用于监听的地址文本（ipv6Enabled 语义的唯一换算点，全部监听器共用）：
+         * 未开启 IPv6 时恒等于 bindAddress；开启且 bindAddress 为 IPv4 通配 {@code 0.0.0.0}
+         * 时返回 IPv6 通配 {@code ::}；其余（显式 IPv6 / 显式 IPv4 / 主机名）原样返回。
+         */
+        public String listenBindAddress() {
+            if (!ipv6Enabled) {
+                return bindAddress;
+            }
+            if (IPV4_WILDCARD.equals(bindAddress)) {
+                return IPV6_WILDCARD;
+            }
+            return bindAddress;
+        }
+
+        /** ipv6Enabled 开关是否真正产生了 IPv6 监听（显式 IPv4/主机名时开关被忽略）。 */
+        public boolean isIpv6ListenEffective() {
+            return ipv6Enabled && listenBindAddress().indexOf(':') >= 0;
+        }
+
         public static ServerConfig defaults() {
             return new ServerConfig("0.0.0.0", 53, 53, 0);
         }
     }
+
+    /** IPv4 通配地址文本（默认监听值）。 */
+    private static final String IPV4_WILDCARD = "0.0.0.0";
+    /** IPv6 通配地址文本（ipv6Enabled 开启后的双栈绑定值）。 */
+    private static final String IPV6_WILDCARD = "::";
 
     /**
      * 安全传输证书材料路径：PEM 全链证书 + PEM 私钥，统一放运行目录 TLS/ 下。
@@ -237,12 +289,43 @@ public record DnsConfig(
     }
 
     /**
-     * 数据存储根目录：查询日志等数据的落盘基准。
-     * 相对路径以 Jar 包所在目录为基准解析（跨平台，不硬编码盘符）；绝对路径直接使用。
+     * 数据存储配置：SQLite 落盘根目录与三类数据各自的保留时长。
+     * <p>
+     * dataDir：查询日志、统计库等运行数据的落盘基准目录，相对路径以 Jar 包所在目录为基准
+     * 解析（跨平台，不硬编码盘符）；绝对路径直接使用。
+     * <p>
+     * 三个保留时长（v1.1.0 SQLite 持久化新增，互不影响，供定时清理任务按表独立执行
+     * {@code DELETE WHERE timestamp < now - retention}）：
+     * <ul>
+     *   <li>{@code statisticsRetention}：statistics 表聚合统计行的保留时长（默认 30d）；</li>
+     *   <li>{@code queryLogRetention}：query_logs 表解析日志的保留时长（默认 7d）；</li>
+     *   <li>{@code auditLogRetention}：audit_logs 表操作日志的保留时长（默认 90d）。</li>
+     * </ul>
+     * 取值语法见 {@link RetentionMillis}：{@code 1h/6h/12h/1d/7d/30d/90d/180d} 或自定义
+     * （如 {@code 36h}）；空白或非法值回退对应默认值。
      */
-    public record StorageConfig(String dataDir) {
+    public record StorageConfig(String dataDir,
+                                String statisticsRetention,
+                                String queryLogRetention,
+                                String auditLogRetention) {
+        public static final String DEFAULT_STATISTICS_RETENTION = "30d";
+        public static final String DEFAULT_QUERY_LOG_RETENTION = "7d";
+        public static final String DEFAULT_AUDIT_LOG_RETENTION = "90d";
+
         public StorageConfig {
             dataDir = dataDir == null || dataDir.isBlank() ? "data" : dataDir.trim();
+            statisticsRetention = statisticsRetention == null || statisticsRetention.isBlank()
+                    ? DEFAULT_STATISTICS_RETENTION : statisticsRetention.trim();
+            queryLogRetention = queryLogRetention == null || queryLogRetention.isBlank()
+                    ? DEFAULT_QUERY_LOG_RETENTION : queryLogRetention.trim();
+            auditLogRetention = auditLogRetention == null || auditLogRetention.isBlank()
+                    ? DEFAULT_AUDIT_LOG_RETENTION : auditLogRetention.trim();
+        }
+
+        /** 旧 1 参构造器：三个保留时长使用各自默认值。 */
+        public StorageConfig(String dataDir) {
+            this(dataDir, DEFAULT_STATISTICS_RETENTION, DEFAULT_QUERY_LOG_RETENTION,
+                    DEFAULT_AUDIT_LOG_RETENTION);
         }
 
         public static StorageConfig defaults() {
@@ -340,27 +423,32 @@ public record DnsConfig(
     }
 
     /**
-     * 查询日志配置：保留时长统一以小时为单位存储（retentionHours），
-     * 如 24=1天、168=7天、720=30天、2160=90天；终端显示换算见 {@link RetentionFormatter}。
+     * 查询日志配置（开关与内存参数）。
+     * <p>
+     * <b>v1.1.0-Beta3 起配置弃用说明：</b>JSONL 文件通道已整体移除，解析日志
+     * 唯一持久化通道为 SQLite {@code query_logs} 表。旧字段
+     * {@code logging.queryLogPath}、{@code logging.storageType}、
+     * {@code logging.retentionHours}（及更早的 {@code logging.retentionDays}）
+     * 已从内存模型删除：残留在配置文件中时映射层静默忽略、校验器不报错，
+     * 启动日志输出
+     * {@code [INFO] 已弃用 JSONL 日志通道，统一使用 SQLite 持久化}；
+     * 解析日志保留时长统一由 {@code storage.queryLogRetention} 控制（SQLite 生效）。
+     * <p>
+     * 现存字段：{@code queryLogEnabled} 查询日志总开关（关闭后不再采集/落盘）；
+     * {@code level} 日志级别；{@code maxEntries} 内存环形缓冲容量；
+     * {@code bufferSize} 异步落盘队列容量；{@code statsRetentionHours} 统计
+     * 小时桶滚动窗口（1-8760 小时）。
      */
     public record LoggingConfig(
             boolean queryLogEnabled,
-            String queryLogPath,
-            int retentionHours,
             String level,
             int maxEntries,
             int bufferSize,
-            String storageType,
             int statsRetentionHours
     ) {
-        public static final int DEFAULT_RETENTION_HOURS = 168;
         public static final int DEFAULT_STATS_RETENTION_HOURS = 24;
 
         public LoggingConfig {
-            queryLogPath = queryLogPath == null || queryLogPath.isBlank() ? "querylog" : queryLogPath;
-            if (retentionHours <= 0) {
-                retentionHours = DEFAULT_RETENTION_HOURS;
-            }
             level = level == null || level.isBlank() ? "INFO" : level.trim().toUpperCase(Locale.ROOT);
             if (maxEntries <= 0) {
                 maxEntries = 100_000;
@@ -368,34 +456,13 @@ public record DnsConfig(
             if (bufferSize <= 0) {
                 bufferSize = 8_192;
             }
-            storageType = storageType == null || storageType.isBlank()
-                    ? "JSONL" : storageType.trim().toUpperCase(Locale.ROOT);
             if (statsRetentionHours <= 0) {
                 statsRetentionHours = DEFAULT_STATS_RETENTION_HOURS;
             }
         }
 
-        /** 旧 7 参构造器：统计窗口默认 24 小时。 */
-        public LoggingConfig(boolean queryLogEnabled, String queryLogPath, int retentionHours, String level,
-                             int maxEntries, int bufferSize, String storageType) {
-            this(queryLogEnabled, queryLogPath, retentionHours, level, maxEntries, bufferSize, storageType,
-                    DEFAULT_STATS_RETENTION_HOURS);
-        }
-
-        /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
-        public LoggingConfig(boolean queryLogEnabled, String queryLogPath, int retentionDays, String level) {
-            this(queryLogEnabled, queryLogPath, retentionDays * 24, level, 100_000, 8_192, "JSONL",
-                    DEFAULT_STATS_RETENTION_HOURS);
-        }
-
-        /** 便捷构造器：第三参语义为保留天数（自动换算为小时存储）。 */
-        public LoggingConfig(boolean queryLogEnabled, String queryLogPath, int retentionDays) {
-            this(queryLogEnabled, queryLogPath, retentionDays, "INFO");
-        }
-
         public static LoggingConfig defaults() {
-            return new LoggingConfig(true, "querylog", DEFAULT_RETENTION_HOURS,
-                    "INFO", 100_000, 8_192, "JSONL", DEFAULT_STATS_RETENTION_HOURS);
+            return new LoggingConfig(true, "INFO", 100_000, 8_192, DEFAULT_STATS_RETENTION_HOURS);
         }
     }
 
@@ -478,6 +545,9 @@ public record DnsConfig(
         tree.put("server", serverNode);
         Map<String, Object> storageNode = new LinkedHashMap<>();
         storageNode.put("dataDir", storage.dataDir());
+        storageNode.put("statisticsRetention", storage.statisticsRetention());
+        storageNode.put("queryLogRetention", storage.queryLogRetention());
+        storageNode.put("auditLogRetention", storage.auditLogRetention());
         tree.put("storage", storageNode);
         List<Map<String, Object>> upstreamNodes = new ArrayList<>();
         for (UpstreamEntry entry : upstreams) {
@@ -515,13 +585,12 @@ public record DnsConfig(
         cacheNode.put("maxTtlSeconds", cache.maxTtlSeconds());
         tree.put("cache", cacheNode);
         Map<String, Object> loggingNode = new LinkedHashMap<>();
+        // v1.1.0-Beta3：queryLogPath / retentionHours / storageType 随 JSONL 通道移除；
+        // 解析日志保留时长见 storage 节点的 queryLogRetention（SQLite 生效）
         loggingNode.put("queryLogEnabled", logging.queryLogEnabled());
-        loggingNode.put("queryLogPath", logging.queryLogPath());
-        loggingNode.put("retentionHours", logging.retentionHours());
         loggingNode.put("statsRetentionHours", logging.statsRetentionHours());
         loggingNode.put("maxEntries", logging.maxEntries());
         loggingNode.put("bufferSize", logging.bufferSize());
-        loggingNode.put("storageType", logging.storageType());
         loggingNode.put("level", logging.level());
         tree.put("logging", loggingNode);
         Map<String, Object> webNode = new LinkedHashMap<>();

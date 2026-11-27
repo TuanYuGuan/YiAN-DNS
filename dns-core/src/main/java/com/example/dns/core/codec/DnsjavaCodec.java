@@ -17,9 +17,7 @@ import com.example.dns.api.DnsRequest;
 import com.example.dns.api.DnsResponse;
 import com.example.dns.api.RecordType;
 import com.example.dns.api.ResolvedRecord;
-import org.xbill.DNS.AAAARecord;
-import org.xbill.DNS.ARecord;
-import org.xbill.DNS.CNAMERecord;
+
 import org.xbill.DNS.DClass;
 import org.xbill.DNS.Flags;
 import org.xbill.DNS.Header;
@@ -31,7 +29,7 @@ import org.xbill.DNS.Record;
 import org.xbill.DNS.Section;
 
 import java.io.IOException;
-import java.net.InetAddress;
+
 
 /**
  * 基于 dnsjava 的编解码实现：
@@ -79,6 +77,10 @@ public final class DnsjavaCodec implements DnsCodec {
             header.setFlag(Flags.RD);
         }
         header.setFlag(Flags.RA);
+        if (response.authoritative()) {
+            // 本地 Zone 权威应答：AA=1；缓存/上游透传保持 AA=0
+            header.setFlag(Flags.AA);
+        }
         header.setRcode(toRcode(response.rcode()));
 
         if (query.getQuestion() != null) {
@@ -96,19 +98,25 @@ public final class DnsjavaCodec implements DnsCodec {
         return resp.toWire();
     }
 
+    /**
+     * 将内部记录转成 dnsjava Record。
+     *
+     * <p>本地 Zone 的 rdata 来自 dnsjava 自身的 {@code rdataToString()}，因此用
+     * {@link Record#fromString} 以 {@link Name#root} 为 origin 回读即可无损还原；
+     * 这样 A/AAAA/CNAME/NS/PTR/MX/TXT/SRV/SOA 无需逐个手写构造器。
+     * 单条记录无法解析时返回 null，由调用方跳过，不影响整个应答。</p>
+     */
     private Record toDnsRecord(ResolvedRecord record) {
         try {
             Name owner = name(record.name());
+            int type = record.type().code();
             return switch (record.type()) {
-                case A -> new ARecord(owner, DClass.IN, record.ttl(),
-                        InetAddress.getByName(record.value()));
-                case AAAA -> new AAAARecord(owner, DClass.IN, record.ttl(),
-                        InetAddress.getByName(record.value()));
-                case CNAME -> new CNAMERecord(owner, DClass.IN, record.ttl(),
-                        name(record.value()));
+                case A, AAAA, CNAME, NS, PTR, MX, TXT, SRV, SOA ->
+                        Record.fromString(owner, type, DClass.IN, record.ttl(),
+                                record.value(), Name.root);
                 default -> null;
             };
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             return null;
         }
     }

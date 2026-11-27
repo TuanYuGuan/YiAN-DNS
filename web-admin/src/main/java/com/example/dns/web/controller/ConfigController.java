@@ -15,6 +15,8 @@ package com.example.dns.web.controller;
 import com.example.dns.config.ConfigPersistenceException;
 import com.example.dns.config.ConfigValidationException;
 import com.example.dns.config.DnsConfigManager;
+import com.example.dns.storage.AuditLogService;
+import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.ConfigUpdateResponse;
 import com.example.dns.web.dto.ValidationError;
@@ -28,13 +30,31 @@ import java.util.Map;
 /**
  * 配置控制器：GET /api/config 当前配置树；PUT /api/config patch 深合并入运行时覆盖层（原子校验）。
  * 校验失败返回 400 + 字段级 errors，current 保持不变。
+ * <p>
+ * SQLite 持久化改造：配置修改（成功/校验失败/写盘失败）经 {@link AuditLogService}
+ * 异步写 audit_logs 表，target 为 patch 顶层键集合，username 取当前会话。
  */
 public final class ConfigController {
 
     private final DnsConfigManager configManager;
+    private final AuthService auth;
+    private final AuditLogService auditLog;
 
     public ConfigController(DnsConfigManager configManager) {
+        this(configManager, null, null);
+    }
+
+    /**
+     * 带审计注入的构造器。
+     *
+     * @param configManager 配置管理器
+     * @param auth          认证服务（解析当前操作用户），可为 null
+     * @param auditLog      操作日志服务，可为 null（未启用持久化）
+     */
+    public ConfigController(DnsConfigManager configManager, AuthService auth, AuditLogService auditLog) {
         this.configManager = configManager;
+        this.auth = auth;
+        this.auditLog = auditLog;
     }
 
     public void register(HttpRouter router) {
@@ -61,12 +81,45 @@ public final class ConfigController {
         }
         try {
             configManager.updateOverlay(patch);
+            recordAudit(exchange, patch, "CONFIG_UPDATE", "");
             HttpRouter.respondJson(exchange, 200, ConfigUpdateResponse.ok(configManager.current().toTree()));
         } catch (ConfigValidationException e) {
+            recordAudit(exchange, patch, "CONFIG_REJECTED", "validation: " + summarize(e));
             HttpRouter.respondJson(exchange, 400,
                     ConfigUpdateResponse.failed(ValidationError.fromConfigErrors(e.errors())));
         } catch (ConfigPersistenceException e) {
+            recordAudit(exchange, patch, "CONFIG_PERSIST_FAILED", "error: " + e.getMessage());
             HttpRouter.respondJson(exchange, 500, ApiError.of("PERSIST_FAILED", e.getMessage()));
         }
+    }
+
+    /** 提取 patch 顶层键与操作用户，写一条审计日志（服务未启用时静默）。 */
+    private void recordAudit(HttpExchange exchange, Map<String, Object> patch,
+                             String action, String note) {
+        if (auditLog == null) {
+            return;
+        }
+        auditLog.record(currentUsername(exchange), remoteIp(exchange), action,
+                String.join(",", patch.keySet()), note);
+    }
+
+    /** 管理面客户端 IP。 */
+    private static String remoteIp(HttpExchange exchange) {
+        return exchange.getRemoteAddress() == null
+                ? "" : exchange.getRemoteAddress().getAddress().getHostAddress();
+    }
+
+    private String currentUsername(HttpExchange exchange) {
+        if (auth == null) {
+            return "anonymous";
+        }
+        AuthService.Session session = auth.validate(HttpRouter.bearerToken(exchange));
+        return session == null ? "anonymous" : session.username();
+    }
+
+    private static String summarize(ConfigValidationException e) {
+        StringBuilder sb = new StringBuilder();
+        e.errors().forEach(error -> sb.append(error.path()).append("; "));
+        return sb.toString();
     }
 }

@@ -25,7 +25,7 @@ import java.util.regex.Pattern;
 public final class ConfigValidator {
 
     private static final Set<String> ALLOWED_PROTOCOLS = Set.of("UDP", "TCP", "DOT", "DOH");
-    private static final Set<String> ALLOWED_STORAGE_TYPES = Set.of("JSONL", "MEMORY");
+
     private static final Pattern DOH_PATH_PATTERN = Pattern.compile("^/[a-zA-Z0-9_\\-/]*$");
 
     private ConfigValidator() {
@@ -88,6 +88,18 @@ public final class ConfigValidator {
         if (storage.dataDir().isBlank()) {
             errors.add(new ConfigError("storage.dataDir", "数据存储目录不能为空"));
         }
+        validateRetention("storage.statisticsRetention", storage.statisticsRetention(), errors);
+        validateRetention("storage.queryLogRetention", storage.queryLogRetention(), errors);
+        validateRetention("storage.auditLogRetention", storage.auditLogRetention(), errors);
+    }
+
+    /** 保留时长语法校验：仅接受 {@link RetentionMillis} 可解析的正数时长文本（如 36h、7d）。 */
+    private static void validateRetention(String path, String raw, List<ConfigError> errors) {
+        if (!RetentionMillis.isValid(raw)) {
+            errors.add(new ConfigError(path,
+                    "保留时长格式非法: " + raw + "（示例 " + String.join("/", RetentionMillis.PRESETS)
+                            + "，或自定义小时/天数如 36h、3d）"));
+        }
     }
 
     private static void validateServer(DnsConfig.ServerConfig server, List<ConfigError> errors) {
@@ -142,7 +154,9 @@ public final class ConfigValidator {
             if (entry.address().isBlank()) {
                 errors.add(new ConfigError(base + ".address", "上游地址不能为空"));
             }
-            if (!ALLOWED_PROTOCOLS.contains(entry.protocol())) {
+            if ("HTTP".equalsIgnoreCase(entry.protocol())) {
+                errors.add(new ConfigError(base + ".protocol", "不支持 HTTP 明文上游"));
+            } else if (!ALLOWED_PROTOCOLS.contains(entry.protocol())) {
                 errors.add(new ConfigError(base + ".protocol",
                         "不支持的协议: " + entry.protocol() + "（允许 UDP/TCP/DOT/DOH）"));
             }
@@ -507,11 +521,12 @@ public final class ConfigValidator {
         }
     }
 
+    /**
+     * 查询日志校验（v1.1.0-Beta3 起仅存内存参数与统计窗口）。
+     * 旧 JSONL 字段（queryLogPath/storageType/retentionHours/retentionDays）
+     * 已从模型删除，残留于配置文件时静默忽略、不再校验。
+     */
     private static void validateLogging(DnsConfig.LoggingConfig logging, List<ConfigError> errors) {
-        if (logging.retentionHours() <= 0) {
-            errors.add(new ConfigError("logging.retentionHours",
-                    "日志保留时长（小时）必须为正整数，如 24=1天、168=7天、720=30天、2160=90天"));
-        }
         if (logging.maxEntries() <= 0) {
             errors.add(new ConfigError("logging.maxEntries", "查询日志内存最大条目必须为正整数"));
         }
@@ -522,10 +537,7 @@ public final class ConfigValidator {
             errors.add(new ConfigError("logging.statsRetentionHours",
                     "统计保存时长（小时）必须在 1-8760 之间，如 24=1天、168=7天"));
         }
-        if (!ALLOWED_STORAGE_TYPES.contains(logging.storageType())) {
-            errors.add(new ConfigError("logging.storageType",
-                    "不支持的存储类型: " + logging.storageType() + "（允许 JSONL/MEMORY）"));
-        }
+
     }
 
     private static void validateWeb(DnsConfig.WebConfig web, List<ConfigError> errors) {

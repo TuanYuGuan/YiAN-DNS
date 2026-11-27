@@ -31,9 +31,13 @@ import java.util.function.Predicate;
 /**
  * 查询日志核心服务：内存统计 + 内存环形缓冲 + 异步落盘三合一。
  * <p>
- * 数据流：append（DNS 处理线程，O(1) 无锁统计）→ 有界队列（背压计数）→ 单写线程批量 drain → QueryLogStore。
- * 统计：24 个小时桶环形滚动，statistics(topN) 聚合窗口内有效桶，不回读磁盘。
- * 内存缓冲：固定容量环形数组保留最近 maxEntries 条，供 recentEntries 检索。
+ * 数据流：append（DNS 处理线程，O(1) 无锁统计）→ 有界队列（背压计数）→
+ * 单写线程批量 drain → {@link QueryLogStore}（v1.1.0-Beta3 起唯一实现为
+ * SQLite {@code SqliteQueryLogStore}，JSONL 文件通道已整体移除）。
+ * 统计：小时桶环形滚动（窗口 = {@code logging.statsRetentionHours}），
+ * statistics(topN) 聚合窗口内有效桶，不回读磁盘。
+ * 内存缓冲：固定容量环形数组保留最近 maxEntries 条，供 recentEntries 检索；
+ * 重启场景由 {@link #bootstrap(java.util.List)} 从 SQLite 回填历史条目。
  */
 public final class QueryLogService implements QueryLogWriter {
 
@@ -51,6 +55,7 @@ public final class QueryLogService implements QueryLogWriter {
     private final AtomicLong droppedByBuffer = new AtomicLong();
     private final BlockingQueue<QueryLogEntry> queue;
     private final AtomicBoolean running = new AtomicBoolean(true);
+    private final AtomicBoolean closeInvoked = new AtomicBoolean(false);
     private final Thread worker;
     private final int bucketCount;
     private final HourBucket[] buckets;
@@ -70,9 +75,43 @@ public final class QueryLogService implements QueryLogWriter {
         this.worker = Thread.ofVirtual().name("querylog-writer").start(this::drainLoop);
     }
 
-    public static QueryLogService create(QueryLogConfig config) throws IOException {
-        QueryLogStore store = QueryLogStores.create(config);
+    /**
+     * 装配入口（v1.1.0-Beta3 起唯一持久化通道为 SQLite）：由 dns-proxy 注入
+     * {@code SqliteQueryLogStore}；SQLite 不可用时传 null（或改用 {@link #inMemory(int)}），
+     * 系统降级为纯内存模式——环形缓冲仅供查看，进程退出即清空。
+     * <p>
+     * 旧的 JSONL 工厂 {@code QueryLogStores.create(config)} 已随文件通道一并移除。
+     *
+     * @param config 运行配置（环形缓冲容量/队列容量/统计窗口由它决定）
+     * @param store  持久化 store，可为 null（等价内存模式）
+     * @return 已完成后台写线程启动的服务实例
+     */
+    public static QueryLogService create(QueryLogConfig config, QueryLogStore store) {
         return new QueryLogService(config, store);
+    }
+
+    /**
+     * 启动回填：把重启前持久化的近期条目填入内存环形缓冲，使查询日志页面
+     * 在重启后仍能展示历史数据（"重启不丢失"）。
+     * <p>
+     * 只回填环形缓冲（供 {@link #recentEntries} 检索），<b>不</b>进入落盘队列、
+     * 不影响统计计数——统计恢复由 SQLite 统计快照通道单独 seed，避免双计。
+     * 必须在查询流水线启动前调用，保证与异步写线程无竞态。
+     *
+     * @param historical 按时间升序的历史条目；null 元素被忽略
+     */
+    public synchronized void bootstrap(List<QueryLogEntry> historical) {
+        if (historical == null || historical.isEmpty()) {
+            return;
+        }
+        for (QueryLogEntry entry : historical) {
+            if (entry == null) {
+                continue;
+            }
+            int cursor = ringCursor.getAndIncrement() % ring.length;
+            ring[cursor] = entry;
+            ringSize.incrementAndGet();
+        }
     }
 
     public static QueryLogService inMemory(int maxEntries) {
@@ -232,6 +271,11 @@ public final class QueryLogService implements QueryLogWriter {
 
     @Override
     public void close() {
+        // 幂等保护：SQLite ShutdownHook 与 dns-proxy 的 app.close() 可能在停机时
+        // 并发触发同一 close()，仅允许第一个调用者执行完整关闭序列。
+        if (!closeInvoked.compareAndSet(false, true)) {
+            return;
+        }
         running.set(false);
         worker.interrupt();
         try {

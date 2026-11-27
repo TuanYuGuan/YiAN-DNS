@@ -51,7 +51,8 @@ final class ConfigMapping {
                 server.getInt("threads", defaults.server().threads()),
                 server.getString("hostname", defaults.server().hostname()),
                 tlsConfig, dotConfig, dohConfig, doqConfig,
-                server.getBoolean("udpEnabled", defaults.server().udpEnabled()));
+                server.getBoolean("udpEnabled", defaults.server().udpEnabled()),
+                server.getBoolean("ipv6Enabled", defaults.server().ipv6Enabled()));
 
         List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
         if (!tree.has("upstreams")) {
@@ -101,20 +102,24 @@ final class ConfigMapping {
                 cache.getLong("maxTtlSeconds", defaults.cache().maxTtlSeconds()));
 
         ConfigNode logging = tree.node("logging");
-        int retentionHours = resolveRetentionHours(logging, defaults.logging().retentionHours());
+        // v1.1.0-Beta3：JSONL 通道移除后不再读取 logging.queryLogPath /
+        // logging.storageType / logging.retentionHours / logging.retentionDays——
+        // 残留字段静默忽略（不报错），存在性检测供启动弃用提示，
+        // 见 DnsConfigManager#deprecatedLoggingKeys；保留时长统一由
+        // storage.queryLogRetention（SQLite）控制。
         DnsConfig.LoggingConfig loggingConfig = new DnsConfig.LoggingConfig(
                 logging.getBoolean("queryLogEnabled", defaults.logging().queryLogEnabled()),
-                normalizeQueryLogPath(logging.getString("queryLogPath", defaults.logging().queryLogPath())),
-                retentionHours,
                 logging.getString("level", defaults.logging().level()),
                 logging.getInt("maxEntries", defaults.logging().maxEntries()),
                 logging.getInt("bufferSize", defaults.logging().bufferSize()),
-                logging.getString("storageType", defaults.logging().storageType()),
                 logging.getInt("statsRetentionHours", defaults.logging().statsRetentionHours()));
 
         ConfigNode storage = tree.node("storage");
         DnsConfig.StorageConfig storageConfig = new DnsConfig.StorageConfig(
-                storage.getString("dataDir", defaults.storage().dataDir()));
+                storage.getString("dataDir", defaults.storage().dataDir()),
+                storage.getString("statisticsRetention", defaults.storage().statisticsRetention()),
+                storage.getString("queryLogRetention", defaults.storage().queryLogRetention()),
+                storage.getString("auditLogRetention", defaults.storage().auditLogRetention()));
 
         ConfigNode web = tree.node("web");
         DnsConfig.WebConfig webConfig = new DnsConfig.WebConfig(
@@ -187,31 +192,6 @@ final class ConfigMapping {
         return 0;
     }
 
-    /**
-     * 兼容旧配置 retentionDays（自动换算为小时写入内存模型）。
-     * merged 树中 retentionDays 只可能来自用户源（默认 toTree 仅输出 retentionHours），
-     * 故优先检测 retentionDays，避免 merge 进来的默认 retentionHours 覆盖旧配置。
-     */
-    private static int resolveRetentionHours(ConfigNode logging, int defaultHours) {
-        if (logging.has("retentionDays")) {
-            return Math.max(1, logging.getInt("retentionDays", 7)) * 24;
-        }
-        return logging.getInt("retentionHours", defaultHours);
-    }
-
-    /** 兼容旧默认路径 data/querylog：以 data/ 开头的相对路径剥前缀后相对 storage.dataDir 解析。 */
-    private static String normalizeQueryLogPath(String path) {
-        if (path == null || path.isBlank()) {
-            return "querylog";
-        }
-        String trimmed = path.trim();
-        if (trimmed.startsWith("data/") || trimmed.equals("data")) {
-            String stripped = trimmed.substring("data".length());
-            stripped = stripped.startsWith("/") ? stripped.substring(1) : stripped;
-            return stripped.isEmpty() ? "querylog" : stripped;
-        }
-        return trimmed;
-    }
 
     private static List<DnsConfig.ClientRules> mapClients(ConfigNode filter) {
         List<DnsConfig.ClientRules> clients = new ArrayList<>();

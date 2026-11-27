@@ -46,10 +46,7 @@ public final class AppPaths {
         return path.isAbsolute() ? path.normalize() : jarDirectory().resolve(path).normalize();
     }
 
-    /** 解析查询日志目录：queryLogPath 为绝对路径直接用，否则相对 dataDir。 */
-    public static Path resolveQueryLogDir(Path dataDir, String queryLogPath) {
-        String value = queryLogPath == null || queryLogPath.isBlank() ? "querylog" : queryLogPath.trim();
-        Path path = Path.of(value);
-        return path.isAbsolute() ? path.normalize() : dataDir.resolve(path).normalize();
-    }
+    // v1.1.0-Beta3：resolveQueryLogDir 已随 JSONL 通道一并删除——
+    // 解析日志唯一持久化位置为 resolveDataDir 下的 yiandns.db（query_logs 表），
+    // 不再有独立日志目录概念。
 }
