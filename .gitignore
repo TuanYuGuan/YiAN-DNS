@@ -15,3 +15,5 @@ TLS/
 *.key
 *.p12
 *.jks
+web-admin/src/main/resources/static/assets/
+web-admin/src/main/resources/static/index.html
