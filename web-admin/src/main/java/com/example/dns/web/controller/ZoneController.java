@@ -580,25 +580,58 @@ public final class ZoneController {
 
     private ZoneStatusDto buildStatus() {
         ZoneSnapshot snapshot = zoneManager.snapshot();
-        Map<String, String> displayNames = ViewDisplayNames.load(zonesRoot());
-        List<ZoneStatusDto.ViewItem> views = new ArrayList<>(snapshot.allViews().size());
-        List<ZoneStatusDto.ZoneItem> zones = new ArrayList<>();
-        for (ZoneView view : snapshot.allViews()) {
-            String id = view.name();
-            // default 始终返回；网段视图必须有 Zone（双保险，防旧快照含空视图）
-            if (!ViewDirectoryName.DEFAULT.equals(id) && view.zoneCount() == 0) {
-                continue;
-            }
+        Path root = zonesRoot();
+        Map<String, String> displayNames = ViewDisplayNames.load(root);
+        List<ZoneStatusDto.ViewItem> views = new ArrayList<>();
+        // default 视图始终返回（目录缺失时快照侧也有空 default 兜底）
+        views.add(new ZoneStatusDto.ViewItem(ViewDirectoryName.DEFAULT,
+                ViewDisplayNames.displayName(displayNames, ViewDirectoryName.DEFAULT)));
+        // 网段视图直接扫物理目录（含无 .zone 的空目录）：与 createView 的查重
+        // （Files.exists(directory)）基于同一份物理状态，保证新建的空视图立即
+        // 出现在 status 中；快照层仍不收录空视图，解析链路不受影响
+        for (String id : listNetworkViewIds(root, snapshot)) {
             views.add(new ZoneStatusDto.ViewItem(id,
                     ViewDisplayNames.displayName(displayNames, id)));
+        }
+        List<ZoneStatusDto.ZoneItem> zones = new ArrayList<>();
+        for (ZoneView view : snapshot.allViews()) {
             for (ZoneData zone : view.zones()) {
                 long updated = zone.lastModifiedEpochMs() > 0
                         ? zone.lastModifiedEpochMs() : snapshot.loadedAtEpochMs();
-                zones.add(new ZoneStatusDto.ZoneItem(zone.origin(), id,
+                zones.add(new ZoneStatusDto.ZoneItem(zone.origin(), view.name(),
                         zone.recordCount(), updated));
             }
         }
         return new ZoneStatusDto(views, zones, zoneManager.watching());
+    }
+
+    /**
+     * 扫描 zones 根目录下的网段视图 ID（{@code v4_/v6_} 目录，含空目录）。
+     *
+     * <p>{@code default} 目录由调用方固定返回，此处天然排除（{@code parse} 对非
+     * {@code v4_/v6_} 前缀返回 null）。扫描失败时回退快照中的网段视图，保证
+     * status 接口不会因目录 IO 问题而 500。</p>
+     *
+     * @param root     zones 根目录
+     * @param snapshot 当前快照（仅作回退数据源）
+     * @return 排序去重后的网段视图 ID 列表
+     */
+    private static List<String> listNetworkViewIds(Path root, ZoneSnapshot snapshot) {
+        try (Stream<Path> stream = Files.list(root)) {
+            return stream.filter(Files::isDirectory)
+                    .map(path -> path.getFileName().toString())
+                    .filter(name -> ViewDirectoryName.parse(name) != null)
+                    .map(name -> name.toLowerCase(Locale.ROOT))
+                    .distinct()
+                    .sorted()
+                    .toList();
+        } catch (IOException e) {
+            return snapshot.allViews().stream()
+                    .map(ZoneView::name)
+                    .filter(name -> !ViewDirectoryName.DEFAULT.equals(name))
+                    .sorted()
+                    .toList();
+        }
     }
 
     private Path zonesRoot() {

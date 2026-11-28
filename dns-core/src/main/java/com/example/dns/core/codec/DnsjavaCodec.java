@@ -76,7 +76,14 @@ public final class DnsjavaCodec implements DnsCodec {
         if (query.getHeader().getFlag(Flags.RD)) {
             header.setFlag(Flags.RD);
         }
-        header.setFlag(Flags.RA);
+        // RA 位（RFC 1035 §4.1.1）：按流水线出口（finish）校准后的 recursionAvailable
+        // 决定，这里只做安全位运算，绝不重建 Header 覆盖 QR/RD/TC 等其他标志。
+        // 命中本地 Zone（权威/部分权威）时流水线强制 RA=0；外部解析按全局递归开关。
+        if (response.recursionAvailable()) {
+            header.setFlag(Flags.RA);
+        } else {
+            header.unsetFlag(Flags.RA);
+        }
         if (response.authoritative()) {
             // 本地 Zone 权威应答：AA=1；缓存/上游透传保持 AA=0
             header.setFlag(Flags.AA);

@@ -422,13 +422,15 @@ function viewLabelById(id) {
 
 const subnetGroups = computed(() => {
   const views = status.views.filter(item => viewId(item) !== 'default')
+  // 空视图也必须显示（zones 为空数组、区数量 0）：新建网段视图后还没有 Zone，
+  // 若按 zones.length > 0 过滤，新视图会在 Tab3 消失，也无法在下拉中选中它建区
   return views.map(item => {
     const id = viewId(item)
     const displayName = viewName(item)
     const zones = status.zones.filter(zone => zone.view === id)
     const records = zones.reduce((sum, zone) => sum + (Number(zone.records) || 0), 0)
     return { id, displayName, zones, records }
-  }).filter(group => group.zones.length > 0)
+  })
 })
 
 /** Zone 在 UI 中的唯一键：视图目录 + 区名，防止不同 View 下同名 Zone 冲突。 */

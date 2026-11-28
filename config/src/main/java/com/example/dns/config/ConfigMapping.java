@@ -52,7 +52,8 @@ final class ConfigMapping {
                 server.getString("hostname", defaults.server().hostname()),
                 tlsConfig, dotConfig, dohConfig, doqConfig,
                 server.getBoolean("udpEnabled", defaults.server().udpEnabled()),
-                server.getBoolean("ipv6Enabled", defaults.server().ipv6Enabled()));
+                server.getBoolean("ipv6Enabled", defaults.server().ipv6Enabled()),
+                server.getBoolean("recursionEnabled", defaults.server().recursionEnabled()));
 
         List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
         if (!tree.has("upstreams")) {

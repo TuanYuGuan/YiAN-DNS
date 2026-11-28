@@ -36,7 +36,11 @@ import java.util.Map;
  *   <li>PUT  /api/rules：用文本整体替换某个组；</li>
  *   <li>GET/POST /api/rules/sources：查看/添加 HTTP(S) 远程规则源；</li>
  *   <li>DELETE /api/rules/sources?id=...：删除远程源；</li>
- *   <li>POST /api/rules/sources/refresh[?id=...]：立即刷新一个或全部远程源。</li>
+ *   <li>POST /api/rules/sources/refresh[?id=...]：立即刷新一个或全部远程源；</li>
+ *   <li>POST /api/v1/rules/whitelist：查询日志快捷放行（请求体 {@code {"domain":"…"}}，
+ *       复用 {@link RuleService#add} 追加 allowlist 组并触发引擎热重载）；</li>
+ *   <li>POST /api/v1/rules/blocklist：查询日志快捷拦截（请求体 {@code {"domain":"…"}}，
+ *       复用 {@link RuleService#add} 追加 blocklist 组并触发引擎热重载）。</li>
  * </ul>
  * 规则写入只更新内存快照并触发异步引擎重建，不阻塞 DNS 查询。
  */
@@ -57,6 +61,8 @@ public final class RuleController {
         router.put("/api/rules/sources", this::saveGroupSources);
         router.add("DELETE", "/api/rules/sources", true, this::removeSource);
         router.post("/api/rules/sources/refresh", this::refreshSources);
+        router.post("/api/v1/rules/whitelist", this::quickWhitelist);
+        router.post("/api/v1/rules/blocklist", this::quickBlocklist);
     }
 
     private void addRule(HttpExchange exchange, Map<String, String> query) throws Exception {
@@ -167,5 +173,48 @@ public final class RuleController {
         }
         HttpRouter.respondJson(exchange, 200, new RuleRefreshResponse(true, refreshed,
                 refreshed == 0 ? "没有可刷新的远程规则源" : "已触发 " + refreshed + " 个规则源刷新"));
+    }
+
+    /**
+     * 查询日志快捷放行（{@code POST /api/v1/rules/whitelist}）。
+     *
+     * <p>请求体 {@code {"domain":"cn.bing.com"}}；内部复用
+     * {@link RuleService#add}（allowlist 组）：域名文本经 RuleParser 校验、
+     * 去重后持久化到本地规则文件，并触发过滤引擎异步热重载，无需重启网关。</p>
+     */
+    private void quickWhitelist(HttpExchange exchange, Map<String, String> query) throws Exception {
+        quickAddDomain(exchange, RuleService.GROUP_ALLOWLIST);
+    }
+
+    /**
+     * 查询日志快捷拦截（{@code POST /api/v1/rules/blocklist}）。
+     *
+     * <p>请求体 {@code {"domain":"ads.example.com"}}；内部复用
+     * {@link RuleService#add}（blocklist 组），语义与快捷放行对称。</p>
+     */
+    private void quickBlocklist(HttpExchange exchange, Map<String, String> query) throws Exception {
+        quickAddDomain(exchange, RuleService.GROUP_BLOCKLIST);
+    }
+
+    /**
+     * 快捷加规则共用实现：读 domain → {@link RuleService#add} → 透传 {@link RuleResponse}。
+     * 域名非法/重复时 {@code accepted=false}，以 400 返回并携带原因；
+     * {@code RuleService.add} 内部已做落盘与热重载触发，本方法不额外加锁。
+     */
+    private void quickAddDomain(HttpExchange exchange, String group) throws Exception {
+        Map<String, Object> body;
+        try {
+            body = JsonSupport.readMap(exchange.getRequestBody());
+        } catch (Exception e) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_JSON", "请求体不是合法 JSON 对象"));
+            return;
+        }
+        Object raw = body == null ? null : body.get("domain");
+        if (raw == null || String.valueOf(raw).isBlank()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST", "请求体缺少 domain 字段"));
+            return;
+        }
+        RuleResponse response = ruleService.add(String.valueOf(raw).trim(), group);
+        HttpRouter.respondJson(exchange, response.accepted() ? 200 : 400, response);
     }
 }

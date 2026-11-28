@@ -358,6 +358,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     PluginLoader.ofType(plugins, DnsResponseFilter.class),
                     queryLog, metrics);
             pipeline.setZoneResolver(new LocalZoneResolver(zoneManager));
+            // 全局递归开关：未命中本地 Zone 时是否作为递归服务器对外提供外部解析；
+            // RA 位最终在 pipeline.finish() 出口按本开关与 Zone 命中情况统一校准
+            pipeline.setRecursionEnabled(config.server().recursionEnabled());
             // 慢日志/错误日志：SQLite 启用时注入；热路径只做阈值判断 + 非阻塞入队
             if (sqliteStorage != null) {
                 pipeline.setSlowLogService(sqliteStorage.slowLog());
@@ -1033,12 +1036,21 @@ public final class DnsGatewayApplication implements AutoCloseable {
         try {
             rebuildTransportServers(config);
             appliedConfig = config;
-            System.out.println("[HOT] DNS 协议配置已热更新");
+            // 全局递归开关随 server 段热更新：RA 出口校准立即采用新值
+            if (pipeline != null) {
+                pipeline.setRecursionEnabled(config.server().recursionEnabled());
+            }
+            System.out.println("[HOT] DNS 协议配置已热更新（递归解析: "
+                    + (config.server().recursionEnabled() ? "开启" : "关闭") + "）");
         } catch (RuntimeException e) {
             System.err.println("[WARN] DNS 协议热更新失败: " + e.getMessage());
             if (fallback != null) {
                 try {
                     rebuildTransportServers(fallback);
+                    // 回滚传输监听的同时回滚递归开关，保证配置整体一致
+                    if (pipeline != null) {
+                        pipeline.setRecursionEnabled(fallback.server().recursionEnabled());
+                    }
                     System.out.println("[HOT] 已回滚到上一套协议监听配置");
                 } catch (RuntimeException rollbackError) {
                     System.err.println("[ERROR] 协议监听回滚失败: " + rollbackError.getMessage());

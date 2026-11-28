@@ -18,6 +18,11 @@ server:
   udpEnabled: true          # UDP 监听开关（false 时不启动 UDP；TCP/DoT/DoH 至少启用一种）
   tcpPort: 53               # TCP 监听端口（0 = 禁用 TCP）
   threads: 8                # 工作线程数
+  recursionEnabled: true    # 全局递归开关（默认 true）：本网关是否作为递归服务器对外提供外部解析。
+                            # true：未命中本地 Zone 的查询转发上游，外部解析应答 RA=1（RFC 1034 §6.2）；
+                            # false：未命中本地 Zone 的查询直接返回 REFUSED（标准 DNS 行为），RA=0，
+                            #   缓存中的上游数据不再对外服务；命中本地 Zone 的权威应答不受本开关
+                            #   影响，RA 恒为 0（AA=1）。RA 在响应出口统一校准，缓存复用不会携带过期标志。
   hostname: ""              # 对外服务域名（如 dns.example.com，可选）：启动时校验证书覆盖该域名，
                             # 并在横幅输出客户端连接提示（DoH: https://dns.example.com/dns-query）
   tls:                      # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）

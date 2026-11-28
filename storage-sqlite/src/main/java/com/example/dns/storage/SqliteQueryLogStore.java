@@ -113,6 +113,40 @@ public final class SqliteQueryLogStore implements QueryLogStore {
         }
     }
 
+    /**
+     * 分页查询已落盘解析日志（日志看板 REST 专用，SQL 层 LIMIT/OFFSET 物理分页）。
+     *
+     * <p>口径说明：结果以 {@code query_logs} 表为准，尚未刷盘的攒批缓冲
+     * （≤512 条、秒级刷盘周期）不计入，翻页窗口内一致性有保障。</p>
+     *
+     * @param query 时间范围 + 关键字 + limit/offset
+     * @return 当前页条目（时间降序）
+     * @throws IOException 查询失败
+     */
+    public synchronized List<QueryLogEntry> queryPage(LogQuery query) throws IOException {
+        try {
+            return storage.executeRead(connection -> dao.queryPage(connection, query));
+        } catch (SQLException | RuntimeException e) {
+            throw new IOException("SQLite 解析日志分页查询失败: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 统计满足条件的解析日志总行数（与 {@link #queryPage} 同 WHERE；
+     * 调用方必须携带 from 时间约束，禁止无条件全表 COUNT）。
+     *
+     * @param query 过滤条件（limit/offset 忽略）
+     * @return 总行数
+     * @throws IOException 查询失败
+     */
+    public synchronized long countPage(LogQuery query) throws IOException {
+        try {
+            return storage.executeRead(connection -> dao.countPage(connection, query));
+        } catch (SQLException | RuntimeException e) {
+            throw new IOException("SQLite 解析日志计数失败: " + e.getMessage(), e);
+        }
+    }
+
     @Override
     public synchronized void close() throws IOException {
         flushLocked();

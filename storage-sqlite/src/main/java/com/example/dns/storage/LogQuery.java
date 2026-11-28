@@ -12,23 +12,35 @@
 
 package com.example.dns.storage;
 
+import java.util.Locale;
+
 /**
  * 日志分页查询条件（四个日志表共用）。
  *
  * <p>参数归一化集中在紧凑构造器：非法 limit/offset 回退默认值，from/to 倒挂时自动交换。
  * 关键字最长 128 字符，避免超长 LIKE 模式拖慢 SQLite。</p>
  *
+ * <p>{@code status}/{@code reason} 为解析日志（{@code query_logs}）专用的展示层推导列
+ * 过滤键（与 REST 参数名严格一致）：status 取 {@code BLOCKED/PROCESSED/ERROR}，
+ * reason 取 {@link QueryLogReason} 枚举键（如 {@code UPSTREAM/CACHE/FILTER}）。
+ * 两者均由 {@link QueryLogDao} 反译为 SQL 谓词实现物理分页内过滤，
+ * 四表综合日志 DAO 不读取这两个字段（传值不生效、无害）。</p>
+ *
  * @param fromEpochMs 起始时间（含），0 表示不限制
  * @param toEpochMs   结束时间（含），{@link Long#MAX_VALUE} 表示不限制
  * @param keyword     关键字（对日志文本列做 LIKE 匹配），空串表示不过滤
  * @param limit       每页条数，默认 50，硬上限 500
  * @param offset      偏移条数，负数归零
+ * @param status      解析日志状态过滤键（BLOCKED/PROCESSED/ERROR），空串表示不过滤
+ * @param reason      解析日志原因过滤键（QueryLogReason 枚举键），空串表示不过滤
  */
 public record LogQuery(long fromEpochMs,
                        long toEpochMs,
                        String keyword,
                        int limit,
-                       int offset) {
+                       int offset,
+                       String status,
+                       String reason) {
 
     /** 管理页面每次拉取条数（后端分页，禁止一次性加载全表）。 */
     public static final int DEFAULT_LIMIT = 50;
@@ -62,6 +74,23 @@ public record LogQuery(long fromEpochMs,
             fromEpochMs = toEpochMs;
             toEpochMs = swap;
         }
+        // 解析日志推导列过滤键：归一为大写枚举键；空/无效值由 REST 层校验，
+        // DAO 侧空串一律视为「不过滤」，故这里只做 trim + 大写归一
+        status = status == null ? "" : status.trim().toUpperCase(Locale.ROOT);
+        reason = reason == null ? "" : reason.trim().toUpperCase(Locale.ROOT);
+    }
+
+    /**
+     * 五参兼容构造器（既有调用点/四表查询继续可用）：解析日志推导列过滤键缺省不过滤。
+     *
+     * @param fromEpochMs 起始时间（含），0 表示不限制
+     * @param toEpochMs   结束时间（含），{@link Long#MAX_VALUE} 表示不限制
+     * @param keyword     关键字，空串表示不过滤
+     * @param limit       每页条数
+     * @param offset      偏移条数
+     */
+    public LogQuery(long fromEpochMs, long toEpochMs, String keyword, int limit, int offset) {
+        this(fromEpochMs, toEpochMs, keyword, limit, offset, "", "");
     }
 
     /**
@@ -87,5 +116,15 @@ public record LogQuery(long fromEpochMs,
     /** 是否设置了关键字。 */
     public boolean hasKeyword() {
         return !keyword.isEmpty();
+    }
+
+    /** 是否设置了状态过滤键（解析日志 query_logs 专用）。 */
+    public boolean hasStatus() {
+        return !status.isEmpty();
+    }
+
+    /** 是否设置了原因过滤键（解析日志 query_logs 专用）。 */
+    public boolean hasReason() {
+        return !reason.isEmpty();
     }
 }

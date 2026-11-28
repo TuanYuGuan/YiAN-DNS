@@ -12,17 +12,22 @@
 
 package com.example.dns.web.controller;
 
+import com.example.dns.logging.QueryLogEntry;
 import com.example.dns.storage.AuditLogRecord;
 import com.example.dns.storage.ErrorLogRecord;
 import com.example.dns.storage.ErrorLogService;
 import com.example.dns.storage.LogLevel;
 import com.example.dns.storage.LogQuery;
 import com.example.dns.storage.LogRuntimeSettings;
+import com.example.dns.storage.QueryLogReason;
 import com.example.dns.storage.RuntimeLogRecord;
 import com.example.dns.storage.SlowLogRecord;
 import com.example.dns.storage.SqlitePersistenceService;
+import com.example.dns.storage.UnifiedLogRow;
 import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.dto.ApiError;
+import com.example.dns.web.dto.PageResult;
+import com.example.dns.web.dto.QueryLogItemDto;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
 import com.sun.net.httpserver.HttpExchange;
@@ -34,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 综合日志查询 API（操作/错误/运行/慢日志）与运行时阈值设置。
@@ -42,6 +48,18 @@ import java.util.Map;
  *   <li>{@code GET /api/v1/logs/{type}}：{@code type} 为 audit/error/runtime/slow，
  *       支持 {@code limit}、{@code offset}、{@code from}、{@code to}（epoch 毫秒）
  *       与 {@code keyword}，返回 {@code {items,total,limit,offset,type}}；</li>
+ *       <li>{@code GET /api/v1/logs}（日志看板分页）：{@code type=query} 为解析日志流
+ *       （早期「查询日志」页面数据，{@code query_logs} 表物理分页，status/reason
+ *       推导列与 {@code /api/queries} 口径一致）；{@code type} 缺省或 {@code all} 时查
+ *       error_logs+slow_logs 统一视图（有意不含 audit/runtime，规避四表 UNION 性能雷区）；{@code limit} 默认 50、
+ *       <b>服务端硬上限 {@value #DASHBOARD_MAX_LIMIT}</b>（URL 强改 10000 也截断）；
+ *       {@code offset} 默认 0；{@code keyword} 模糊过滤；{@code from}/{@code to}
+ *       时间窗——{@code from} 缺省时强制取最近 {@value #DASHBOARD_DEFAULT_WINDOW_MS}
+ *       毫秒，杜绝无条件全表 COUNT；{@code type=query} 额外支持 {@code status}
+ *       （BLOCKED/PROCESSED/ERROR）与 {@code reason}（UPSTREAM/CACHE/FILTER/NXDOMAIN/
+ *       UPSTREAM_ERROR/REFUSED/PARSE_ERROR/LOCAL）推导列过滤——非法值 400、
+ *       仅 {@code type=query} 可用，SQL 谓词与展示层推导逻辑严格同构；
+ *       返回 {@link PageResult}（{@code total/rows/limit/offset/type}）；</li>
  *   <li>{@code GET /api/v1/logs/settings}：当前错误等级阈值、慢日志阈值与行数上限；</li>
  *   <li>{@code PUT /api/v1/logs/settings}：动态调整阈值（AtomicReference 立即生效，
  *       并写入 {@code log-settings.properties}，不重启服务、不重载配置）。</li>
@@ -57,6 +75,19 @@ public final class LogQueryController {
     private static final String TYPE_ERROR = "error";
     private static final String TYPE_RUNTIME = "runtime";
     private static final String TYPE_SLOW = "slow";
+    /** 看板 ALL 模式：{@code error_logs} + {@code slow_logs} 统一视图（不含 audit/runtime）。 */
+    static final String TYPE_ALL = "all";
+    /** 看板解析日志口径：{@code query_logs} 表物理分页（早期「查询日志」页面的数据流）。 */
+    static final String TYPE_QUERY = "query";
+    /** 看板每页硬上限：{@code limit=10000} 之类强改一律截断到该值，禁止超量返回拖死前端。 */
+    static final int DASHBOARD_MAX_LIMIT = 100;
+    /** 解析日志（type=query）支持的状态过滤键（与展示层推导列一致）。 */
+    private static final Set<String> QUERY_STATUSES = Set.of("BLOCKED", "PROCESSED", "ERROR");
+    /**
+     * 看板缺省时间窗：未带 {@code from} 时强制按「最近 1 小时」统计，
+     * COUNT 必须携带时间范围约束（百万行级无条件全表 COUNT 是明确禁止的雷区）。
+     */
+    static final long DASHBOARD_DEFAULT_WINDOW_MS = 3_600_000L;
 
     private final SqlitePersistenceService persistence;
     private final AuthService auth;
@@ -83,6 +114,7 @@ public final class LogQueryController {
 
     public void register(HttpRouter router) {
         // 显式路由优先于模板：/api/v1/logs/settings 不会被 {type} 捕获
+        router.get("/api/v1/logs", this::dashboard);
         router.get("/api/v1/logs/settings", this::settings);
         router.put("/api/v1/logs/settings", this::updateSettings);
         router.template("GET", "/api/v1/logs/{type}", this::list);
@@ -98,6 +130,11 @@ public final class LogQueryController {
             return;
         }
         String type = normalizeType(query.get("type"));
+        if (!isSingleType(type)) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("UNKNOWN_LOG_TYPE",
+                    "未知日志类型: " + query.get("type") + "（仅支持 audit/error/runtime/slow）"));
+            return;
+        }
         LogQuery logQuery = new LogQuery(
                 parseLong(query.get("from"), 0L),
                 parseLong(query.get("to"), Long.MAX_VALUE),
@@ -107,65 +144,8 @@ public final class LogQueryController {
         List<Map<String, Object>> items = new ArrayList<>();
         long total;
         try {
-            switch (type) {
-                case TYPE_AUDIT -> {
-                    List<AuditLogRecord> records = persistence.auditLog().query(logQuery);
-                    total = persistence.auditLog().count(logQuery);
-                    for (AuditLogRecord record : records) {
-                        Map<String, Object> item = new LinkedHashMap<>();
-                        item.put("timestamp", record.timestampEpochMs());
-                        item.put("username", record.username());
-                        item.put("clientIp", record.clientIp());
-                        item.put("action", record.action());
-                        item.put("target", record.target());
-                        item.put("details", record.details());
-                        items.add(item);
-                    }
-                }
-                case TYPE_ERROR -> {
-                    ErrorLogService errorLog = persistence.errorLog();
-                    List<ErrorLogRecord> records = errorLog.query(logQuery);
-                    total = errorLog.count(logQuery);
-                    for (ErrorLogRecord record : records) {
-                        Map<String, Object> item = new LinkedHashMap<>();
-                        item.put("timestamp", record.timestampEpochMs());
-                        item.put("level", record.level());
-                        item.put("exceptionClass", record.exceptionClass());
-                        item.put("message", record.message());
-                        items.add(item);
-                    }
-                }
-                case TYPE_RUNTIME -> {
-                    List<RuntimeLogRecord> records = persistence.runtimeLog().query(logQuery);
-                    total = persistence.runtimeLog().count(logQuery);
-                    for (RuntimeLogRecord record : records) {
-                        Map<String, Object> item = new LinkedHashMap<>();
-                        item.put("timestamp", record.timestampEpochMs());
-                        item.put("eventType", record.eventType());
-                        item.put("message", record.message());
-                        items.add(item);
-                    }
-                }
-                case TYPE_SLOW -> {
-                    List<SlowLogRecord> records = persistence.slowLog().query(logQuery);
-                    total = persistence.slowLog().count(logQuery);
-                    for (SlowLogRecord record : records) {
-                        Map<String, Object> item = new LinkedHashMap<>();
-                        item.put("timestamp", record.timestampEpochMs());
-                        item.put("clientIp", record.clientIp());
-                        item.put("domain", record.domain());
-                        item.put("type", record.queryType());
-                        item.put("elapsedMs", record.elapsedMs());
-                        items.add(item);
-                    }
-                }
-                default -> {
-                    HttpRouter.respondJson(exchange, 400, ApiError.of("UNKNOWN_LOG_TYPE",
-                            "未知日志类型: " + query.get("type") + "（仅支持 audit/error/runtime/slow）"));
-                    return;
-                }
-            }
-        } catch (SQLException e) {
+            total = collectRows(type, logQuery, items);
+        } catch (SQLException | IOException e) {
             HttpRouter.respondJson(exchange, 500, ApiError.of("LOG_QUERY_FAILED",
                     "日志查询失败: " + e.getMessage()));
             return;
@@ -177,6 +157,251 @@ public final class LogQueryController {
         body.put("limit", logQuery.limit());
         body.put("offset", logQuery.offset());
         HttpRouter.respondJson(exchange, 200, body);
+    }
+
+    /**
+     * 日志看板统一分页查询（{@code GET /api/v1/logs}），返回 {@link PageResult}。
+     *
+     * <p>三个性能红线全部在服务端强制：
+     * <ul>
+     *   <li>{@code limit} 超过 {@value #DASHBOARD_MAX_LIMIT} 一律截断
+     *       （URL 手改 {@code limit=10000} 也只会拿到 100 条），缺省 50；</li>
+     *   <li>{@code from} 缺省强制「最近 {@value #DASHBOARD_DEFAULT_WINDOW_MS} 毫秒」窗口，
+     *       COUNT(*) 必然带时间范围约束，杜绝无条件全表统计；</li>
+     *   <li>{@code type} 缺省/{@code all} 只聚合 error_logs + slow_logs 统一视图，
+     *       由 {@code UnifiedLogDao} 在 SQL 层 {@code LIMIT ? OFFSET ?} 物理分页，
+     *       不做四表 UNION、不回内存截取。</li>
+     * </ul>
+     */
+    private void dashboard(HttpExchange exchange, Map<String, String> query) throws Exception {
+        if (persistence == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
+                    "SQLite 持久化未启用，无可查询日志"));
+            return;
+        }
+        String type = normalizeType(query.get("type"));
+        if (type.isEmpty()) {
+            type = TYPE_ALL;
+        }
+        if (!isDashboardType(type)) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("UNKNOWN_LOG_TYPE",
+                    "未知日志类型: " + query.get("type") + "（仅支持 query/all/audit/error/runtime/slow）"));
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long from = parseLong(query.get("from"), 0L);
+        if (from <= 0L) {
+            from = now - DASHBOARD_DEFAULT_WINDOW_MS;
+        }
+        long to = parseLong(query.get("to"), now);
+        if (to <= 0L) {
+            to = now;
+        }
+        // 解析日志推导列过滤键（status/reason）：仅 type=query 支持，非法值显式 400
+        String status = normalizeKey(query.get("status"));
+        String reason = normalizeKey(query.get("reason"));
+        if (!TYPE_QUERY.equals(type) && (!status.isEmpty() || !reason.isEmpty())) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_FILTER_SCOPE",
+                    "status/reason 过滤仅支持 type=query（解析日志）"));
+            return;
+        }
+        if (!status.isEmpty() && !QUERY_STATUSES.contains(status)) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_STATUS",
+                    "未知状态过滤键: " + query.get("status") + "（仅支持 BLOCKED/PROCESSED/ERROR）"));
+            return;
+        }
+        if (!reason.isEmpty() && QueryLogReason.parse(reason) == null) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_REASON",
+                    "未知原因过滤键: " + query.get("reason")
+                            + "（仅支持 UPSTREAM/CACHE/FILTER/NXDOMAIN/UPSTREAM_ERROR/REFUSED/PARSE_ERROR/LOCAL）"));
+            return;
+        }
+        LogQuery logQuery = new LogQuery(from, to, query.get("keyword"),
+                clampDashboardLimit(query.get("limit")), parseOffset(query.get("offset")),
+                status, reason);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        long total;
+        try {
+            total = collectRows(type, logQuery, rows);
+        } catch (SQLException | IOException e) {
+            HttpRouter.respondJson(exchange, 500, ApiError.of("LOG_QUERY_FAILED",
+                    "看板日志查询失败: " + e.getMessage()));
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, new PageResult<>(
+                total, rows, logQuery.limit(), logQuery.offset(), type));
+    }
+
+    /**
+     * 按类型路由「当前页查询 + 独立 COUNT」，行写入 {@code out}、返回 total。
+     * {@code all} 走统一视图 DAO；调用方必须先经
+     * {@link #isSingleType}/{@link #isDashboardType} 校验，default 为防御性分支。
+     */
+    private long collectRows(String type, LogQuery logQuery,
+                             List<Map<String, Object>> out) throws SQLException, IOException {
+        return switch (type) {
+            case TYPE_AUDIT -> {
+                out.addAll(mapAudit(persistence.auditLog().query(logQuery)));
+                yield persistence.auditLog().count(logQuery);
+            }
+            case TYPE_ERROR -> {
+                out.addAll(mapError(persistence.errorLog().query(logQuery)));
+                yield persistence.errorLog().count(logQuery);
+            }
+            case TYPE_RUNTIME -> {
+                out.addAll(mapRuntime(persistence.runtimeLog().query(logQuery)));
+                yield persistence.runtimeLog().count(logQuery);
+            }
+            case TYPE_SLOW -> {
+                out.addAll(mapSlow(persistence.slowLog().query(logQuery)));
+                yield persistence.slowLog().count(logQuery);
+            }
+            case TYPE_ALL -> {
+                out.addAll(mapUnified(persistence.unifiedLog().query(logQuery)));
+                yield persistence.unifiedLog().count(logQuery);
+            }
+            case TYPE_QUERY -> {
+                // 解析日志自 v1.1.0-Beta3 起唯一通道为 SQLite；看板以落盘表为准，
+                // WHERE 时间/keyword + LIMIT/OFFSET 物理分页，与综合日志同一红线口径
+                out.addAll(mapQueryLogs(persistence.queryLogStore().queryPage(logQuery)));
+                yield persistence.queryLogStore().countPage(logQuery);
+            }
+            default -> throw new IllegalStateException("非法日志类型: " + type);
+        };
+    }
+
+    /** 操作日志行映射（列名与 {@code audit_logs} 字段级口径一致）。 */
+    private static List<Map<String, Object>> mapAudit(List<AuditLogRecord> records) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (AuditLogRecord record : records) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("timestamp", record.timestampEpochMs());
+            item.put("username", record.username());
+            item.put("clientIp", record.clientIp());
+            item.put("action", record.action());
+            item.put("target", record.target());
+            item.put("details", record.details());
+            items.add(item);
+        }
+        return items;
+    }
+
+    /** 错误日志行映射。 */
+    private static List<Map<String, Object>> mapError(List<ErrorLogRecord> records) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (ErrorLogRecord record : records) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("timestamp", record.timestampEpochMs());
+            item.put("level", record.level());
+            item.put("exceptionClass", record.exceptionClass());
+            item.put("message", record.message());
+            items.add(item);
+        }
+        return items;
+    }
+
+    /** 运行日志行映射。 */
+    private static List<Map<String, Object>> mapRuntime(List<RuntimeLogRecord> records) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (RuntimeLogRecord record : records) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("timestamp", record.timestampEpochMs());
+            item.put("eventType", record.eventType());
+            item.put("message", record.message());
+            items.add(item);
+        }
+        return items;
+    }
+
+    /** 慢日志行映射（type 列为 DNS 查询类型）。 */
+    private static List<Map<String, Object>> mapSlow(List<SlowLogRecord> records) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (SlowLogRecord record : records) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("timestamp", record.timestampEpochMs());
+            item.put("clientIp", record.clientIp());
+            item.put("domain", record.domain());
+            item.put("type", record.queryType());
+            item.put("elapsedMs", record.elapsedMs());
+            items.add(item);
+        }
+        return items;
+    }
+
+    /** 统一视图行映射：logType 标来源（ERROR/SLOW），不属于该来源的列置空。 */
+    private static List<Map<String, Object>> mapUnified(List<UnifiedLogRow> records) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (UnifiedLogRow record : records) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("logType", record.logType());
+            item.put("timestamp", record.timestampEpochMs());
+            item.put("level", record.level());
+            item.put("exceptionClass", record.exceptionClass());
+            item.put("message", record.message());
+            item.put("clientIp", record.clientIp());
+            item.put("domain", record.domain());
+            item.put("queryType", record.queryType());
+            item.put("elapsedMs", record.elapsedMs());
+            items.add(item);
+        }
+        return items;
+    }
+
+    /**
+     * 解析日志行映射：camelCase 字段与早期 {@link QueryLogItemDto} 展示口径完全一致，
+     * status/reason 为展示层推导列（拦截/缓存命中/上游异常等），不入库。
+     */
+    private static List<Map<String, Object>> mapQueryLogs(List<QueryLogEntry> entries) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (QueryLogEntry entry : entries) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("timestamp", entry.timestampEpochMs());
+            item.put("clientAddress", entry.clientAddress());
+            item.put("qname", entry.qname());
+            item.put("qtype", entry.qtype());
+            item.put("protocol", entry.protocol());
+            item.put("status", QueryLogItemDto.statusOf(entry));
+            item.put("reason", QueryLogItemDto.reasonOf(entry));
+            item.put("rcode", entry.rcode());
+            item.put("blocked", entry.blocked());
+            item.put("fromCache", entry.fromCache());
+            item.put("upstream", entry.upstream());
+            item.put("elapsedMs", entry.elapsedMs());
+            item.put("answers", entry.answers());
+            item.put("matchedRule", entry.matchedRule());
+            items.add(item);
+        }
+        return items;
+    }
+
+    /** {@code /{type}} 接口单表类型判定（不含 all）。 */
+    private static boolean isSingleType(String type) {
+        return TYPE_AUDIT.equals(type) || TYPE_ERROR.equals(type)
+                || TYPE_RUNTIME.equals(type) || TYPE_SLOW.equals(type);
+    }
+
+    /** 看板类型判定：all、query（解析日志）或四表之一。 */
+    private static boolean isDashboardType(String type) {
+        return isSingleType(type) || TYPE_ALL.equals(type) || TYPE_QUERY.equals(type);
+    }
+
+    /**
+     * 看板每页条数归一：缺省/非法/非正 → 50；超过 {@value #DASHBOARD_MAX_LIMIT}
+     * → 强制截断（性能雷区 3：请求 limit=10000 只允许返回 100）。
+     */
+    private static int clampDashboardLimit(String raw) {
+        int parsed = LogQuery.DEFAULT_LIMIT;
+        if (raw != null && !raw.isBlank()) {
+            try {
+                parsed = Integer.parseInt(raw.trim());
+            } catch (NumberFormatException e) {
+                parsed = LogQuery.DEFAULT_LIMIT;
+            }
+        }
+        if (parsed <= 0) {
+            parsed = LogQuery.DEFAULT_LIMIT;
+        }
+        return Math.min(parsed, DASHBOARD_MAX_LIMIT);
     }
 
     /** 读取当前阈值与行数上限。 */
@@ -289,6 +514,11 @@ public final class LogQueryController {
 
     private static String normalizeType(String raw) {
         return raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /** 过滤键归一：null/空白 → 空串（不过滤），其余 trim + 大写（BLOCKED/UPSTREAM_ERROR 等枚举键口径）。 */
+    private static String normalizeKey(String raw) {
+        return raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT);
     }
 
     private static long parseLong(String raw, long fallback) {

@@ -452,6 +452,10 @@
     </el-form>
 
     <el-form v-else-if="section === 'protocol'" label-width="150px" class="settings-form" @submit.prevent>
+      <el-form-item label="递归解析">
+        <el-switch v-model="protocol.recursionEnabled" />
+        <span class="time-hint">关闭后仅响应本地 Zone 权威解析，外部域名查询返回 REFUSED（RA=0）</span>
+      </el-form-item>
       <el-form-item label="UDP-DNS">
         <el-switch v-model="protocol.udpEnabled" />
         <span class="protocol-port">端口</span>
@@ -787,6 +791,7 @@ const service = reactive({
 })
 
 const protocol = reactive({
+  recursionEnabled: true,
   udpEnabled: true,
   udpPort: 53,
   tcpEnabled: true,
@@ -929,6 +934,7 @@ async function loadAll() {
     service.cache.maxTtlSeconds = Number(cache.maxTtlSeconds ?? 0)
 
     const server = cfg.server || {}
+    protocol.recursionEnabled = server.recursionEnabled !== false
     protocol.udpEnabled = server.udpEnabled !== false
     protocol.udpPort = Number(server.udpPort ?? 53)
     const tcpPort = Number(server.tcpPort ?? 0)
@@ -1125,6 +1131,7 @@ async function saveProtocol() {
   }
   const patch = {
     server: {
+      recursionEnabled: protocol.recursionEnabled,
       udpEnabled: protocol.udpEnabled,
       udpPort: Number(protocol.udpPort) || 53,
       tcpPort: protocol.tcpEnabled ? (Number(protocol.tcpPort) || 53) : 0,

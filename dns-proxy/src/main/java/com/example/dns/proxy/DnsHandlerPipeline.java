@@ -77,6 +77,13 @@ public final class DnsHandlerPipeline {
     private volatile SlowLogService slowLogService;
     /** 错误日志入口：上游失败等异常按阈值异步落盘；为 null 表示未启用。 */
     private volatile ErrorLogService errorLogService;
+    /**
+     * 全局递归开关（{@code server.recursionEnabled}，默认 true）：
+     * 控制本网关是否作为递归服务器对外提供外部解析。false 时未命中本地 Zone 的
+     * 查询直接返回 REFUSED，且所有非权威应答的 RA 位强制为 0。
+     * volatile 保证 Web 管理端热更新后的立即可见性。
+     */
+    private volatile boolean recursionEnabled = true;
 
     public DnsHandlerPipeline(
             FilterEngine filterEngine,
@@ -136,6 +143,21 @@ public final class DnsHandlerPipeline {
         this.errorLogService = service;
     }
 
+    /**
+     * 热更新全局递归开关（{@code server.recursionEnabled}，由网关在 server 段
+     * 配置变更时调用）。
+     *
+     * <p>true：未命中本地 Zone 的查询正常走上游转发，外部解析应答 RA=1；
+     * false：未命中 Zone 的查询直接返回 REFUSED（RFC 1034 §6.2 标准行为），
+     * 缓存中的上游数据不再对外服务，非权威应答 RA=0。命中本地 Zone 的权威
+     * 应答不受本开关影响，RA 恒为 0。</p>
+     *
+     * @param enabled 全局递归开关
+     */
+    public void setRecursionEnabled(boolean enabled) {
+        this.recursionEnabled = enabled;
+    }
+
     public CompletionStage<DnsResponse> handle(DnsExchange exchange) {
         long start = System.currentTimeMillis();
         DnsRequest request = exchange.request();
@@ -187,16 +209,22 @@ public final class DnsHandlerPipeline {
         }
 
         String cacheKey = current.normalizedQname() + "|" + current.qtype().name();
-        DnsResponse cached = cache == null ? null : cache.get(cacheKey);
+        // 递归关闭时缓存内容全部来自上游转发，不属于权威数据，不再对外服务：
+        // 与下方的 REFUSED 拦截保持同一口径（只服务本地 Zone 权威应答）。
+        DnsResponse cached = cache != null && recursionEnabled ? cache.get(cacheKey) : null;
         if (cached != null) {
             metrics.incrementCounter("dns.query.cache.hit");
             DnsResponse hit = new DnsResponse(current.id(), cached.rcode(), cached.answers(),
                     true, cached.upstreamAddress(), 0, cached.authoritative());
+            // RA 不在此处定死：复用缓存对象后统一交给 finish() 出口按全局开关重新校准，
+            // 避免缓存对象携带过期标志位污染后续应答。
             return CompletableFuture.completedFuture(finish(exchange, current, hit, start));
         }
 
         // 本地 Zone 权威解析：位于缓存未命中之后、Split DNS/上游转发之前。
         // 命中即直接返回（AA=1），不再进入 forwarder 的域名分流与上游调度。
+        // RA 由 finish() 出口强制校准为 0：权威数据（含 CNAME 跨界的部分权威）
+        // 不经递归获得，无论全局递归开关取值如何都必须声明 RA=0。
         if (zoneResolver != null) {
             Optional<DnsResponse> zone = zoneResolver.resolve(current);
             if (zone.isPresent()) {
@@ -205,6 +233,14 @@ public final class DnsHandlerPipeline {
                         finish(exchange, current, zone.get(), start));
             }
             metrics.incrementCounter("dns.query.zone.miss");
+        }
+
+        // 全局递归关闭：未命中本地 Zone 即拒绝服务（RFC 1034 §6.2 标准行为），
+        // 不再进入 Split DNS 与上游转发；RA 由 finish() 出口置 0。
+        if (!recursionEnabled) {
+            return CompletableFuture.completedFuture(
+                    finish(exchange, current,
+                            DnsResponse.error(current.id(), DnsErrorCode.REFUSED), start));
         }
 
         return resolver.apply(current)
@@ -324,6 +360,24 @@ public final class DnsHandlerPipeline {
     private record RequestOutcome(DnsRequest request, DnsResponse shortCircuit, boolean dropped) {
     }
 
+    /**
+     * 响应出口：所有分支（请求短路、过滤命中、缓存命中、Zone 权威命中、上游转发、
+     * 错误兜底）在返回客户端前的唯一汇聚点。
+     *
+     * <p>这里执行<b>最后一道 RA 标志位校准</b>（RFC 1034 §6.2）：上游数据可能已被
+     * 缓存并在后续请求中复用同一 {@link DnsResponse} 对象，因此绝不能在上游刚拿到
+     * 数据时就定死 RA——必须在本出口根据「是否命中 Zone（authoritative）」与
+     * 「全局递归开关（recursionEnabled）」重新计算，保证无论数据来自缓存还是
+     * 实时转发，编码发出的 RA 位都绝对准确：</p>
+     * <ul>
+     *   <li>{@code authoritative=true}（本地 Zone 权威/部分权威，含 CNAME 跨界）：
+     *       RA 强制 0，与 AA=1 原有逻辑并存；</li>
+     *   <li>{@code authoritative=false}（外部解析/拒绝应答）：RA = recursionEnabled。</li>
+     * </ul>
+     * <p>AA 位沿用原值不重算，不破坏既有权威标志逻辑；编码层
+     * {@code DnsjavaCodec#encodeResponse} 仅按本校准结果做 setFlag/unsetFlag
+     * 位运算，不重建 Header。</p>
+     */
     private DnsResponse finish(DnsExchange exchange, DnsRequest request,
                                DnsResponse response, long startMs) {
         long elapsed = System.currentTimeMillis() - startMs;
@@ -334,10 +388,12 @@ public final class DnsHandlerPipeline {
             transport = name;
             metrics.incrementCounter("dns.protocol", name);
         }
+        boolean authoritative = response.authoritative();
+        boolean recursionAvailable = !authoritative && recursionEnabled;
         DnsResponse enriched = new DnsResponse(
                 response.requestId(), response.rcode(), response.answers(),
                 response.fromCache(), response.upstreamAddress(), elapsed,
-                response.authoritative());
+                authoritative, recursionAvailable);
         for (DnsResponseFilter filter : responseFilters) {
             ResponseFilterDecision decision = filter.filter(request, enriched);
             if (decision instanceof ResponseFilterDecision.Drop) {

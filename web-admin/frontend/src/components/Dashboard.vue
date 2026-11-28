@@ -48,6 +48,10 @@
             <el-icon><Document /></el-icon>
             <span>综合日志</span>
           </el-menu-item>
+          <el-menu-item index="log-board">
+            <el-icon><DataBoard /></el-icon>
+            <span>查询日志</span>
+          </el-menu-item>
       </el-menu>
 
       <div class="sidebar-footer">
@@ -176,6 +180,8 @@
 
         <ApiSettings v-else-if="activeNav === 'api-settings'" />
 
+        <DashboardLogs v-else-if="activeNav === 'log-board'" />
+
         <LogSettings v-else />
       </div>
     </main>
@@ -186,10 +192,11 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, markRaw } from 'vue'
 import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
-import { Histogram, Setting, Document, Connection, Location } from '@element-plus/icons-vue'
+import { Histogram, Setting, Document, Connection, Location, DataBoard } from '@element-plus/icons-vue'
 import StatCard from './StatCard.vue'
 import ChartCard from './ChartCard.vue'
 import LogSettings from './LogSettings.vue'
+import DashboardLogs from './DashboardLogs.vue'
 import SettingsPanel from './SettingsPanel.vue'
 import ApiSettings from './ApiSettings.vue'
 import ZoneSettings from './ZoneSettings.vue'
@@ -197,7 +204,7 @@ import { request, clearToken } from '../api/http.js'
 
 const emit = defineEmits(['logout'])
 
-// 侧边栏菜单 index 约定：status / settings:<分区> / zones / api-settings / logs
+// 侧边栏菜单 index 约定：status / settings:<分区> / zones / api-settings / logs / log-board
 const activeNav = ref('status')
 // 设置分区（basic/service/rules/protocol），由左侧纵栏二级菜单驱动
 const settingsSection = ref('basic')

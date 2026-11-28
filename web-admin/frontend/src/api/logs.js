@@ -32,6 +32,76 @@ export function fetchLogs(type, params = {}) {
 }
 
 /**
+ * 查询日志（原「日志看板」）物理分页查询（GET /api/v1/logs，服务端 LIMIT/OFFSET，绝不全量返回）。
+ *
+ * <p>看板正文口径为解析日志流：{@code params.type='query'}（早期「查询日志」页面的
+ * query_logs 数据，行字段含 qname/clientAddress/status/reason 等 DTO camelCase）。</p>
+ *
+ * <p>服务端契约：limit 缺省 50、硬上限 100（超出自动截断并以回显 limit 为准）；
+ * offset 缺省 0；from 缺省时服务端按「最近 1h」兜底，防止无条件全表 COUNT；
+ * status/reason 为解析日志推导列过滤键（仅 type=query 生效，非法值后端 400）。</p>
+ *
+ * @param {object} params 查询参数
+ * @param {'query'|'all'|'audit'|'error'|'runtime'|'slow'} [params.type='all'] 日志类型（看板固定传 'query'）
+ * @param {number} [params.from] 起始时间（epoch 毫秒）
+ * @param {number} [params.to] 结束时间（epoch 毫秒）
+ * @param {string} [params.keyword] 关键字模糊过滤（query 类型匹配域名/客户端 IP）
+ * @param {'BLOCKED'|'PROCESSED'|'ERROR'} [params.status] 状态过滤键（后端大写归一）
+ * @param {'UPSTREAM'|'CACHE'|'FILTER'|'NXDOMAIN'|'UPSTREAM_ERROR'|'REFUSED'|'PARSE_ERROR'|'LOCAL'} [params.reason] 原因过滤键（后端大写归一）
+ * @param {number} [params.limit] 每页条数（30/50/100，服务端最大 100）
+ * @param {number} [params.offset] 偏移条数
+ * @returns {Promise<{total:number,rows:Array<object>,limit:number,offset:number,type:string}>}
+ *          PageResult：total 总记录数、rows 当前页数据
+ */
+export function fetchLogPage(params = {}) {
+  const query = new URLSearchParams()
+  query.set('type', params.type || 'all')
+  query.set('limit', String(params.limit == null ? 50 : params.limit))
+  query.set('offset', String(params.offset == null ? 0 : params.offset))
+  if (params.from) query.set('from', String(params.from))
+  if (params.to) query.set('to', String(params.to))
+  if (params.keyword) query.set('keyword', params.keyword)
+  if (params.status) query.set('status', params.status)
+  if (params.reason) query.set('reason', params.reason)
+  return request(`/api/v1/logs?${query.toString()}`)
+}
+
+/**
+ * 快捷放行：把域名追加到白名单（POST /api/v1/rules/whitelist）。
+ *
+ * <p>后端复用 RuleService.add（allowlist 组）：域名合法性与去重由后端裁决，
+ * accepted=false 时以 HTTP 400 返回（request 封装会抛错，message 含原因）；
+ * 落盘成功后后端自动触发过滤引擎热重载，无需重启网关。</p>
+ *
+ * @param {string} domain 要放行的域名（如 cn.bing.com）
+ * @returns {Promise<{accepted:boolean,group:string,addedRules:number,message:string}>}
+ *          RuleResponse：accepted 是否入组成功、message 后端裁决文案
+ */
+export function addToWhitelist(domain) {
+  return request('/api/v1/rules/whitelist', {
+    method: 'POST',
+    body: JSON.stringify({ domain })
+  })
+}
+
+/**
+ * 快捷拦截：把域名追加到拦截黑名单（POST /api/v1/rules/blocklist）。
+ *
+ * <p>与 {@link addToWhitelist} 对称：复用 RuleService.add（blocklist 组），
+ * 落盘成功后自动触发过滤引擎热重载。</p>
+ *
+ * @param {string} domain 要拦截的域名（如 ads.example.com）
+ * @returns {Promise<{accepted:boolean,group:string,addedRules:number,message:string}>}
+ *          RuleResponse：accepted 是否入组成功、message 后端裁决文案
+ */
+export function addToBlocklist(domain) {
+  return request('/api/v1/rules/blocklist', {
+    method: 'POST',
+    body: JSON.stringify({ domain })
+  })
+}
+
+/**
  * 读取日志运行时设置（错误等级阈值 / 慢日志阈值 / 行数上限）。
  *
  * @returns {Promise<{errorLogThreshold:string,slowLogThresholdMs:number,limits:{errorLogs:number,slowLogs:number}}>}

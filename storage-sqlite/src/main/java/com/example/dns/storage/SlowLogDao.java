@@ -171,7 +171,7 @@ public final class SlowLogDao {
         }
     }
 
-    private static String whereClause(LogQuery query) {
+    static String whereClause(LogQuery query) {
         List<String> conditions = new ArrayList<>();
         if (query.hasFrom()) {
             conditions.add("timestamp >= ?");
@@ -186,7 +186,8 @@ public final class SlowLogDao {
         return conditions.isEmpty() ? "" : " WHERE " + String.join(" AND ", conditions);
     }
 
-    private static int bindWhere(PreparedStatement ps, LogQuery query, int start)
+    /** 包内共享：{@link UnifiedLogDao} 的 UNION ALL 分支复用同一 WHERE/绑定顺序. */
+    static int bindWhere(PreparedStatement ps, LogQuery query, int start)
             throws SQLException {
         int index = start;
         if (query.hasFrom()) {

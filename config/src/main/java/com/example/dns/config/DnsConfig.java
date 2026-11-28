@@ -118,10 +118,22 @@ public record DnsConfig(
      * {@code ServerSocket} 本就分创建与绑定两步，仅需在 bind 前追加 {@code setOption}。
      * JDK HttpServer（Web 管理面）无 socket option 通道，绑定 {@code ::} 后 IPv4 可达性
      * 取决于操作系统 IPV6_V6ONLY 默认值（Linux 通常双栈、Windows 通常纯 IPv6）。
+     * <p>
+     * recursionEnabled（v1.1.0 新增，默认 true）：全局递归开关，控制本网关是否作为
+     * 递归服务器对外提供外部解析（RFC 1034 §6.2）。与 RA 标志位的契约：
+     * <ul>
+     *   <li>命中本地 Zone（权威应答，含 CNAME 跨界的部分权威）：无论本开关取值，
+     *       响应 RA 强制为 0（权威数据不经递归获得）；</li>
+     *   <li>未命中本地 Zone：开关开启时转发上游且 RA=1；关闭时直接返回 REFUSED
+     *       （RFC 标准行为），RA=0；</li>
+     *   <li>AA 位保持原有逻辑：命中 Zone 时 AA=1，未命中时 AA=0。</li>
+     * </ul>
+     * RA 的最终校准统一在 {@code DnsHandlerPipeline#finish} 出口执行，防止缓存
+     * 复用对象携带过期标志位。
      */
     public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
                                String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
-                               boolean udpEnabled, boolean ipv6Enabled) {
+                               boolean udpEnabled, boolean ipv6Enabled, boolean recursionEnabled) {
         public ServerConfig {
             bindAddress = bindAddress == null || bindAddress.isBlank() ? "0.0.0.0" : bindAddress;
             hostname = hostname == null ? "" : hostname.trim();
@@ -134,11 +146,20 @@ public record DnsConfig(
             doq = doq == null ? DoqConfig.defaults() : doq;
         }
 
-        /** 旧 10 参构造器：默认关闭 IPv6，行为与 v1.0.x 完全一致。 */
+        /** 旧 10 参构造器：默认关闭 IPv6（保持 v1.0.x 行为）、开启全局递归。 */
         public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
                             String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
                             boolean udpEnabled) {
-            this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq, udpEnabled, false);
+            this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq,
+                    udpEnabled, false, true);
+        }
+
+        /** 兼容 v1.1.0-Beta3 及之前的 11 参构造器：全局递归默认开启（recursionEnabled=true）。 */
+        public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
+                            String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
+                            boolean udpEnabled, boolean ipv6Enabled) {
+            this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq,
+                    udpEnabled, ipv6Enabled, true);
         }
 
         /** 旧 9 参构造器：默认启用 UDP 监听。 */
@@ -542,6 +563,7 @@ public record DnsConfig(
         serverNode.put("doq", new LinkedHashMap<>(Map.of(
                 "enabled", server.doq().enabled(),
                 "port", server.doq().port())));
+        serverNode.put("recursionEnabled", server.recursionEnabled());
         tree.put("server", serverNode);
         Map<String, Object> storageNode = new LinkedHashMap<>();
         storageNode.put("dataDir", storage.dataDir());

@@ -69,10 +69,12 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final ErrorLogDao errorLogDao;
     private final RuntimeLogDao runtimeLogDao;
     private final SlowLogDao slowLogDao;
+    private final UnifiedLogDao unifiedLogDao;
     private final AuditLogService auditLog;
     private final ErrorLogService errorLog;
     private final RuntimeLogService runtimeLog;
     private final SlowLogService slowLog;
+    private final UnifiedLogService unifiedLog;
     private final LogRuntimeSettings logSettings;
     private final SqliteQueryLogStore queryLogStore;
     private final long statisticsRetentionMillis;
@@ -99,6 +101,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.errorLogDao = new ErrorLogDao();
         this.runtimeLogDao = new RuntimeLogDao();
         this.slowLogDao = new SlowLogDao();
+        this.unifiedLogDao = new UnifiedLogDao();
         this.statisticsRetentionMillis = builder.statisticsRetentionMillis;
         this.queryLogRetentionMillis = builder.queryLogRetentionMillis;
         this.auditLogRetentionMillis = builder.auditLogRetentionMillis;
@@ -115,6 +118,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
                 builder.runtimeLogQueueCapacity);
         this.slowLog = new SlowLogService(storage, slowLogDao, logSettings,
                 builder.slowLogQueueCapacity);
+        this.unifiedLog = new UnifiedLogService(storage, unifiedLogDao);
         this.statsLoop = statsCollector == null ? null
                 : Thread.ofVirtual().name("sqlite-stats-flusher").start(this::statsLoopBody);
         this.cleanerLoop = Thread.ofVirtual().name("sqlite-retention-cleaner")
@@ -241,6 +245,14 @@ public final class SqlitePersistenceService implements AutoCloseable {
     /** 慢日志异步刷盘服务（阈值由 {@link #logSettings()} 动态控制）。 */
     public SlowLogService slowLog() {
         return slowLog;
+    }
+
+    /**
+     * 统一日志视图只读查询服务（ALL 混合分页 = error_logs + slow_logs 聚合，
+     * REST 日志看板专用；不聚合 audit/runtime，见 {@link UnifiedLogDao}）。
+     */
+    public UnifiedLogService unifiedLog() {
+        return unifiedLog;
     }
 
     /** 日志运行时设置（错误等级阈值 / 慢日志耗时阈值）。 */

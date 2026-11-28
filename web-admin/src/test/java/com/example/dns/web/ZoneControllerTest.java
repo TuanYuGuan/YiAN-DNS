@@ -330,20 +330,29 @@ class ZoneControllerTest {
     }
 
     @Test
-    void 空网段视图不进入status() throws Exception {
-        Path emptyView = zoneManager.zonesDirectory().resolve("v4_192.168.9.0_24");
-        Files.createDirectories(emptyView);
-        zoneManager.reload();
+    void 新建空视图立即出现在status() throws Exception {
+        // 回归用例：新建网段视图（仅目录、无 .zone）后，status.views 必须立即
+        // 返回该视图（与 createView 的 Files.exists 查重同一份物理状态），
+        // 否则 Tab3 列表不显示、新建 Zone 弹窗下拉选不到，且重复创建报 VIEW_EXISTS
+        HttpResponse<String> created = send("POST", "/api/v1/zones/views",
+                JsonSupport.write(Map.of("cidr", "192.168.9.0/24",
+                        "displayName", "临时视图")));
+        assertEquals(200, created.statusCode());
 
         Map<?, ?> status = json(get("/api/v1/zones/status"));
         List<?> views = (List<?>) status.get("views");
-        assertTrue(views.stream().noneMatch(item ->
-                "v4_192.168.9.0_24".equals(((Map<?, ?>) item).get("id"))),
-                "无 .zone 的网段视图不应出现在 status.views: " + status);
+        assertTrue(views.stream().anyMatch(item -> {
+            Map<?, ?> view = (Map<?, ?>) item;
+            return "v4_192.168.9.0_24".equals(view.get("id"))
+                    && "临时视图".equals(view.get("displayName"));
+        }), "新建的空网段视图必须立即出现在 status.views: " + status);
         List<?> zones = (List<?>) status.get("zones");
         assertTrue(zones.stream().noneMatch(item ->
-                "v4_192.168.9.0_24".equals(((Map<?, ?>) item).get("view"))));
-        assertTrue(Files.isDirectory(emptyView), "空目录应保留，供后续导入");
+                "v4_192.168.9.0_24".equals(((Map<?, ?>) item).get("view"))),
+                "空视图不应产生 zone 记录: " + status);
+        assertTrue(Files.isDirectory(
+                zoneManager.zonesDirectory().resolve("v4_192.168.9.0_24")),
+                "空目录应保留，供后续新建 Zone");
     }
 
     @Test
@@ -385,10 +394,7 @@ class ZoneControllerTest {
         Path viewDir = zoneManager.zonesDirectory().resolve("v4_192.168.5.0_24");
         assertTrue(Files.isDirectory(viewDir));
 
-        // 新规则：无 .zone 的视图不进入 status；先建一个 Zone 使视图可被返回
-        send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
-                "zoneName", "view.example", "view", "v4_192.168.5.0_24",
-                "type", "FORWARD")));
+        // 空网段视图也已进入 status.views，无需先建 Zone 即可断言显示名
 
         Map<?, ?> status = json(get("/api/v1/zones/status"));
         List<?> views = (List<?>) status.get("views");
