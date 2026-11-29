@@ -429,6 +429,79 @@ public final class ZoneFileEditor {
         }
     }
 
+    /**
+     * DDNS 专用：把 owner 现有的 A/AAAA 记录替换为新地址并原子写回（防新建语义）。
+     *
+     * <p>规则：</p>
+     * <ul>
+     *   <li>owner 下不存在任何 A/AAAA 记录时抛 {@link NoSuchElementException}，<b>绝不新建</b>；</li>
+     *   <li>owner 下存在 A/AAAA 但地址版本不匹配（如只有 A 却传入 IPv6）抛
+     *       {@link IllegalArgumentException}；</li>
+     *   <li>owner 下存在 CNAME 时抛 {@link IllegalArgumentException}
+     *       （CNAME 不能与地址记录共存）；</li>
+     *   <li>多条同类型记录（round-robin）时合并为一条并更新为新地址（保留原 TTL）。</li>
+     * </ul>
+     *
+     * @param file    目标 zone 文件
+     * @param origin  zone origin
+     * @param owner   绝对 owner（要更新的完整域名）
+     * @param address 新地址（IPv4 或 IPv6，类型与既有记录必须一致）
+     * @return 写回后的完整记录列表
+     * @throws IOException              读取/写入失败
+     * @throws NoSuchElementException   owner 下没有已存在的 A/AAAA 记录
+     * @throws IllegalArgumentException 版本不匹配或 CNAME 冲突
+     */
+    public static List<Record> updateAddressRecord(Path file, Name origin, Name owner,
+                                                   InetAddress address) throws IOException {
+        List<Record> records = read(file, origin);
+        boolean wantIpv4 = address.getAddress().length == 4;
+        int wantType = wantIpv4 ? org.xbill.DNS.Type.A : org.xbill.DNS.Type.AAAA;
+        boolean hasAddress = false;
+        int target = -1;
+        long ttl = -1;
+        List<Integer> extras = new ArrayList<>();
+        for (int i = 0; i < records.size(); i++) {
+            Record record = records.get(i);
+            if (!record.getName().equals(owner)) {
+                continue;
+            }
+            if (record.getType() == org.xbill.DNS.Type.CNAME) {
+                throw new IllegalArgumentException("CNAME 不能与 A/AAAA 记录共存: " + owner);
+            }
+            if (record.getType() != org.xbill.DNS.Type.A
+                    && record.getType() != org.xbill.DNS.Type.AAAA) {
+                continue;
+            }
+            hasAddress = true;
+            if (record.getType() == wantType) {
+                if (target < 0) {
+                    target = i;
+                    ttl = record.getTTL();
+                } else {
+                    extras.add(i);
+                }
+            }
+        }
+        if (target < 0) {
+            if (hasAddress) {
+                throw new IllegalArgumentException(wantIpv4
+                        ? "该域名只有 AAAA 记录，无法更新为 IPv4 地址: " + owner
+                        : "该域名只有 A 记录，无法更新为 IPv6 地址: " + owner);
+            }
+            throw new NoSuchElementException("该域名没有已存在的 A/AAAA 记录: " + owner);
+        }
+        Record updated = wantIpv4
+                ? new ARecord(owner, DClass.IN, ttl, address)
+                : new AAAARecord(owner, DClass.IN, ttl, address);
+        records.set(target, updated);
+        // 倒序移除多余的 round-robin 记录（索引均在 target 之后，倒序删除安全）
+        for (int i = extras.size() - 1; i >= 0; i--) {
+            records.remove(extras.get(i).intValue());
+        }
+        writeAtomically(file, zoneText(records, origin));
+        return records;
+    }
+
     /** 生成标准 BIND 文本：$TTL（SOA minimum 优先）+ $ORIGIN + 全部记录。 */
     private static String zoneText(List<Record> records, Name origin) {
         long defaultTtl = EMPTY_ZONE_TTL;

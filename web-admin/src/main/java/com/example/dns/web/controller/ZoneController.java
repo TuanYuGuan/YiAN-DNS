@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
@@ -79,13 +80,23 @@ public final class ZoneController {
     private static final String ZONE_SUFFIX = ".zone";
 
     private final ZoneManager zoneManager;
-    private final ReentrantLock writeLock = new ReentrantLock();
+    private final ReentrantLock writeLock;
 
     /**
      * @param zoneManager 本地 Zone 管理器；null 表示功能未启用，接口返回 503
      */
     public ZoneController(ZoneManager zoneManager) {
+        this(zoneManager, new ReentrantLock());
+    }
+
+    /**
+     * @param zoneManager 本地 Zone 管理器；null 表示功能未启用，接口返回 503
+     * @param writeLock   Zone 文件写锁；与其他写方（如 {@link DdnsController}）共享同一把锁，
+     *                    避免并发写同一个 .zone 文件
+     */
+    public ZoneController(ZoneManager zoneManager, ReentrantLock writeLock) {
         this.zoneManager = zoneManager;
+        this.writeLock = Objects.requireNonNull(writeLock, "writeLock");
     }
 
     /** 注册路由（Bearer 鉴权由 HttpRouter 统一处理）。 */

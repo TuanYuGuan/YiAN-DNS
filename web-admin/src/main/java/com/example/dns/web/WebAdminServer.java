@@ -23,6 +23,7 @@ import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.controller.AuthController;
 import com.example.dns.web.controller.ConfigController;
 import com.example.dns.web.controller.ConnectionsController;
+import com.example.dns.web.controller.DdnsController;
 import com.example.dns.web.controller.LogQueryController;
 import com.example.dns.web.controller.MaintenanceController;
 import com.example.dns.web.controller.MetricsController;
@@ -54,6 +55,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -138,7 +140,10 @@ public final class WebAdminServer implements AdminServer {
         new SystemInfoController().register(router);
         new UpstreamController(upstreamStateResetter).register(router);
         // 本地 Zone：状态查询 + .zone 文件上传（ZoneManager 为空时接口返回 503）
-        new ZoneController(zoneManager).register(router);
+        // DDNS：Basic 鉴权动态更新 A/AAAA（与 ZoneController 共享同一把 Zone 写锁，防并发写同一文件）
+        ReentrantLock zoneWriteLock = new ReentrantLock();
+        new ZoneController(zoneManager, zoneWriteLock).register(router);
+        new DdnsController(zoneManager, configManager, zoneWriteLock).register(router);
         // 综合日志：操作/错误/运行/慢日志查询 + 运行时阈值设置（持久化未启用时 503）
         new LogQueryController(sqlitePersistence, auth).register(router);
         router.anonymous("GET", "/", this::dashboard);
