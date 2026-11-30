@@ -502,6 +502,89 @@ public final class ZoneFileEditor {
         return records;
     }
 
+    /**
+     * 管理面更新一条已存在记录的 TTL 与值并原子写回（owner 与 type 锁死，不允许改名/改类型）。
+     *
+     * <p>定位规则（与 {@link #delete(Path, Name, Name, int, String)} 同款防呆）：</p>
+     * <ul>
+     *   <li>{@code oldValue} 非空：按 owner+type+DTO value 精确匹配唯一记录；</li>
+     *   <li>{@code oldValue} 为空：owner+type 唯一时直接命中，存在多条同名同类型记录
+     *       （round-robin 多值）时抛 {@link IllegalArgumentException}，要求调用方给出
+     *       {@code oldValue} 精确锁定，防止改错条目；</li>
+     *   <li>替换后的记录与其它存量记录（不同条目）内容完全一致时拒绝，
+     *       防止把一条记录改成与另一条重复。</li>
+     * </ul>
+     *
+     * @param file        目标 zone 文件
+     * @param origin      zone origin
+     * @param owner       绝对 owner（原记录名，禁止修改）
+     * @param typeCode    记录类型编码（原类型，禁止修改）
+     * @param oldValue    被编辑行的 DTO 原值；null/空表示按 owner+type 唯一定位
+     * @param replacement 新记录（owner/type 必须与上二者一致，仅 TTL/值可变）
+     * @return 写回后的完整记录列表（保持原顺序，原地替换）
+     * @throws IOException              读取/写入失败
+     * @throws NoSuchElementException   记录不存在或 oldValue 不匹配
+     * @throws IllegalArgumentException replacement 越界（owner/type 不符）、多值歧义或与其它记录重复
+     */
+    public static List<Record> updateRecord(Path file, Name origin, Name owner, int typeCode,
+                                            String oldValue, Record replacement) throws IOException {
+        if (replacement == null) {
+            throw new IllegalArgumentException("缺少替换记录");
+        }
+        if (!replacement.getName().equals(owner) || replacement.getType() != typeCode) {
+            throw new IllegalArgumentException("更新记录不允许修改主机名或类型");
+        }
+        List<Record> records = read(file, origin);
+        RecordType type = null;
+        try {
+            type = RecordType.fromCode(typeCode);
+        } catch (IllegalArgumentException ignored) {
+            // 不支持 DTO 化的类型无法按 value 匹配，oldValue 非空时保持原样抛记录不存在
+        }
+        int index = -1;
+        int matches = 0;
+        for (int i = 0; i < records.size(); i++) {
+            Record record = records.get(i);
+            if (!record.getName().equals(owner) || record.getType() != typeCode) {
+                continue;
+            }
+            if (oldValue != null && !oldValue.isBlank()) {
+                if (type == null || !valueOf(record, type).equals(oldValue)) {
+                    continue;
+                }
+                index = i;
+                matches = 1;
+                break;
+            }
+            matches++;
+            if (index < 0) {
+                index = i;
+            }
+        }
+        if (matches == 0) {
+            throw new NoSuchElementException(
+                    oldValue == null || oldValue.isBlank() ? "记录不存在" : "记录不存在或值不匹配");
+        }
+        if (matches > 1) {
+            throw new IllegalArgumentException(
+                    "该主机名下存在多条同类型记录，请提供原值精确锁定要修改的条目");
+        }
+        for (int i = 0; i < records.size(); i++) {
+            if (i == index) {
+                continue;
+            }
+            Record existing = records.get(i);
+            if (existing.getName().equals(replacement.getName())
+                    && existing.getType() == replacement.getType()
+                    && existing.rdataToString().equals(replacement.rdataToString())) {
+                throw new IllegalArgumentException("记录已存在，不能修改为重复内容");
+            }
+        }
+        records.set(index, replacement);
+        writeAtomically(file, zoneText(records, origin));
+        return records;
+    }
+
     /** 生成标准 BIND 文本：$TTL（SOA minimum 优先）+ $ORIGIN + 全部记录。 */
     private static String zoneText(List<Record> records, Name origin) {
         long defaultTtl = EMPTY_ZONE_TTL;

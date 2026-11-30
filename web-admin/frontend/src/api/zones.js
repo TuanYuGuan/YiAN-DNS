@@ -55,6 +55,37 @@ export function deleteZoneRecord(view, zoneName, name, type, value) {
     + encodeURIComponent(zoneName) + '/records?' + query, { method: 'DELETE' })
 }
 
+/**
+ * 修改解析记录（后端锁内 Master 全量读取、原地替换 TTL/值后原子写回并 reload）。
+ * name/type 仅用于定位，禁止修改；previousValue 为被编辑行的原值，
+ * 多值同名同类型记录时用于精确锁定目标条目。
+ *
+ * @param {{name: string, type: string, ttl: number, value: string, previousValue: string}} payload
+ */
+export function updateZoneRecord(view, zoneName, payload) {
+  return request('/api/v1/zones/' + encodeURIComponent(view) + '/'
+    + encodeURIComponent(zoneName) + '/records', {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  })
+}
+
+/**
+ * 将 Zone 文件移动到目标视图目录（后端锁内 ATOMIC_MOVE + reload，目标视图必须已存在，
+ * 同名 Zone 冲突时返回 409）。
+ *
+ * @param {string} view     当前视图
+ * @param {string} zoneName 区名
+ * @param {string} targetView 目标视图目录 ID
+ */
+export function moveZone(view, zoneName, targetView) {
+  return request('/api/v1/zones/' + encodeURIComponent(view) + '/'
+    + encodeURIComponent(zoneName) + '/move', {
+    method: 'PUT',
+    body: JSON.stringify({ targetView })
+  })
+}
+
 /** 删除视图下所有 .zone；目录为空时后端会一并删除（default 基线永不删除）。 */
 export function deleteZoneViewZones(view) {
   return request('/api/v1/zones/views/' + encodeURIComponent(view), { method: 'DELETE' })

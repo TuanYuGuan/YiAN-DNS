@@ -236,4 +236,103 @@ class ZoneFileEditorTest {
         assertTrue(after.stream().noneMatch(r -> r.getType() == org.xbill.DNS.Type.A
                 && r.rdataToString().equals("192.0.2.11")));
     }
+
+    @Test
+    void 更新记录只改TTL与值并保留其它记录() throws Exception {
+        Path file = tempDir.resolve("example.com.zone");
+        ZoneFileEditor.createEmpty(file, "example.com");
+        Name origin = origin("example.com");
+        Name owner = ZoneFileEditor.toOwnerName("www", origin);
+        ZoneFileEditor.add(file, origin,
+                ZoneFileEditor.newRecord(owner, "A", 300, "192.0.2.10", origin));
+
+        List<Record> after = ZoneFileEditor.updateRecord(file, origin, owner,
+                RecordType.A.code(), "192.0.2.10",
+                ZoneFileEditor.newRecord(owner, "A", 600, "1.2.3.5", origin));
+
+        assertEquals(3, after.size());
+        Record stored = after.stream()
+                .filter(r -> r.getType() == org.xbill.DNS.Type.A)
+                .findFirst().orElseThrow();
+        assertEquals(600, stored.getTTL());
+        assertEquals("1.2.3.5", stored.rdataToString());
+        assertTrue(after.stream().anyMatch(r -> r.getType() == org.xbill.DNS.Type.SOA));
+        assertTrue(after.stream().anyMatch(r -> r.getType() == org.xbill.DNS.Type.NS));
+
+        String text = Files.readString(file);
+        assertTrue(text.contains("1.2.3.5"));
+        assertFalse(text.contains("192.0.2.10"), "旧值必须被完整替换掉");
+        try (var stream = Files.list(tempDir)) {
+            assertFalse(stream.anyMatch(p -> p.getFileName().toString().contains(".tmp-")),
+                    "原子写后不应残留临时文件");
+        }
+    }
+
+    @Test
+    void 更新记录禁止改名改类型与重复值不匹配() throws Exception {
+        Path file = tempDir.resolve("example.com.zone");
+        ZoneFileEditor.createEmpty(file, "example.com");
+        Name origin = origin("example.com");
+        Name www = ZoneFileEditor.toOwnerName("www", origin);
+        Name api = ZoneFileEditor.toOwnerName("api", origin);
+        ZoneFileEditor.add(file, origin,
+                ZoneFileEditor.newRecord(www, "A", 300, "192.0.2.10", origin));
+        ZoneFileEditor.add(file, origin,
+                ZoneFileEditor.newRecord(api, "A", 300, "192.0.2.20", origin));
+        ZoneFileEditor.add(file, origin,
+                ZoneFileEditor.newRecord(www, "A", 300, "192.0.2.30", origin));
+
+        // replacement owner 与原记录不一致（改名的唯一途径被锁死）
+        assertThrows(IllegalArgumentException.class, () -> ZoneFileEditor.updateRecord(
+                file, origin, www, RecordType.A.code(), "192.0.2.10",
+                ZoneFileEditor.newRecord(api, "A", 300, "192.0.2.30", origin)));
+
+        // replacement 类型不一致（改类型被锁死）
+        assertThrows(IllegalArgumentException.class, () -> ZoneFileEditor.updateRecord(
+                file, origin, www, RecordType.A.code(), "192.0.2.10",
+                ZoneFileEditor.newRecord(www, "AAAA", 300, "2001:db8::1", origin)));
+
+        // 新值与同 owner 下另一条存量记录重复（不同 owner 同值属合法 round-robin，
+        // api 记录保持不动即为正确行为，故冲突场景必须用 www 自己的第二条）
+        assertThrows(IllegalArgumentException.class, () -> ZoneFileEditor.updateRecord(
+                file, origin, www, RecordType.A.code(), "192.0.2.10",
+                ZoneFileEditor.newRecord(www, "A", 300, "192.0.2.30", origin)));
+
+        // oldValue 与文件内容不匹配 → 记录不存在
+        assertThrows(java.util.NoSuchElementException.class, () -> ZoneFileEditor.updateRecord(
+                file, origin, www, RecordType.A.code(), "192.0.2.99",
+                ZoneFileEditor.newRecord(www, "A", 600, "1.2.3.4", origin)));
+    }
+
+    @Test
+    void 多值更新必须按原值定位否则歧义拒绝() throws Exception {
+        Path file = tempDir.resolve("example.com.zone");
+        ZoneFileEditor.createEmpty(file, "example.com");
+        Name origin = origin("example.com");
+        Name owner = ZoneFileEditor.toOwnerName("www", origin);
+        ZoneFileEditor.add(file, origin,
+                ZoneFileEditor.newRecord(owner, "A", 300, "192.0.2.10", origin));
+        ZoneFileEditor.add(file, origin,
+                ZoneFileEditor.newRecord(owner, "A", 300, "192.0.2.11", origin));
+
+        // 无原值且存在多条同名同类型 → 歧义拒绝，防止误改错误的条目
+        assertThrows(IllegalArgumentException.class, () -> ZoneFileEditor.updateRecord(
+                file, origin, owner, RecordType.A.code(), null,
+                ZoneFileEditor.newRecord(owner, "A", 600, "1.2.3.4", origin)));
+        try (var stream = Files.list(tempDir)) {
+            assertFalse(stream.anyMatch(p -> p.getFileName().toString().contains(".tmp-")),
+                    "歧义拒绝后不应留下半成品临时文件");
+        }
+
+        // 给出原值 → 精确更新该条
+        List<Record> after = ZoneFileEditor.updateRecord(file, origin, owner,
+                RecordType.A.code(), "192.0.2.11",
+                ZoneFileEditor.newRecord(owner, "A", 600, "192.0.2.12", origin));
+        assertEquals(1, after.stream()
+                .filter(r -> r.rdataToString().equals("192.0.2.10")).count());
+        assertEquals(1, after.stream()
+                .filter(r -> r.rdataToString().equals("192.0.2.12")
+                        && r.getTTL() == 600).count());
+        assertTrue(after.stream().noneMatch(r -> r.rdataToString().equals("192.0.2.11")));
+    }
 }

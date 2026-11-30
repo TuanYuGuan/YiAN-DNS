@@ -32,7 +32,7 @@ public record ZoneStatusDto(List<ViewItem> views, List<ZoneItem> zones, boolean 
      * 视图对象。
      *
      * @param id          物理目录名（default / v4_... / v6_...），不可变
-     * @param displayName UI 展示名称；未自定义时 default 为“默认视图”，网段视图为目录 ID
+     * @param displayName UI 展示名称；未自定义时 default 为“默认基线”，网段视图为目录 ID
      */
     public record ViewItem(String id, String displayName) {
     }

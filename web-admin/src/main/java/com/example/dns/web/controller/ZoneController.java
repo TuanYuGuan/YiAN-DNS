@@ -15,7 +15,9 @@ package com.example.dns.web.controller;
 import com.example.dns.api.RecordType;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.ZoneCreateRequest;
+import com.example.dns.web.dto.ZoneMoveRequest;
 import com.example.dns.web.dto.ZoneRecordCreateRequest;
+import com.example.dns.web.dto.ZoneRecordUpdateRequest;
 import com.example.dns.web.dto.ZoneRecordsDto;
 import com.example.dns.web.dto.ZoneStatusDto;
 import com.example.dns.web.dto.ZoneUploadResultDto;
@@ -63,7 +65,9 @@ import java.util.stream.Stream;
  *   <li>{@code DELETE /api/v1/zones/{view}/{zoneName}}</li>
  *   <li>{@code GET  /api/v1/zones/{view}/{zoneName}/records}</li>
  *   <li>{@code POST /api/v1/zones/{view}/{zoneName}/records}</li>
+ *   <li>{@code PUT  /api/v1/zones/{view}/{zoneName}/records}（修改记录 TTL/值）</li>
  *   <li>{@code DELETE /api/v1/zones/{view}/{zoneName}/records?name=&amp;type=}</li>
+ *   <li>{@code PUT  /api/v1/zones/{view}/{zoneName}/move}（Zone 跨视图移动）</li>
  *   <li>{@code POST /api/v1/zones/views}（新建网段视图）</li>
  *   <li>{@code DELETE /api/v1/zones/views/{view}}（删除视图下所有 Zone）</li>
  * </ul>
@@ -110,7 +114,9 @@ public final class ZoneController {
         router.template("DELETE", "/api/v1/zones/views/{view}", this::deleteViewZones);
         router.template("GET", "/api/v1/zones/{view}/{zoneName}/records", this::listRecords);
         router.template("POST", "/api/v1/zones/{view}/{zoneName}/records", this::addRecord);
+        router.template("PUT", "/api/v1/zones/{view}/{zoneName}/records", this::updateRecord);
         router.template("DELETE", "/api/v1/zones/{view}/{zoneName}/records", this::deleteRecord);
+        router.template("PUT", "/api/v1/zones/{view}/{zoneName}/move", this::moveZone);
         router.template("DELETE", "/api/v1/zones/{view}/{zoneName}", this::deleteZone);
     }
 
@@ -392,6 +398,155 @@ public final class ZoneController {
         } catch (IOException e) {
             respondError(exchange, 500, "RECORD_DELETE_FAILED", "删除记录失败: " + e.getMessage());
         }
+    }
+
+    /**
+     * 修改单条记录：仅允许改 TTL 与值，name/type 只用于定位（SOA/NS 骨架禁改）。
+     *
+     * <p>锁内经 {@link ZoneFileEditor#updateRecord} 全量读取、原地替换、原子写回，
+     * 随后 {@code zoneManager.reload()} 热更新快照；{@code previousValue} 用于多值
+     * 同名同类型记录场景精确锁定被编辑条目，缺省时存在歧义会 409 拒绝。</p>
+     */
+    private void updateRecord(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        ZoneRecordUpdateRequest request;
+        try {
+            request = readBody(exchange, ZoneRecordUpdateRequest.class);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_BODY", e.getMessage());
+            return;
+        }
+        String view;
+        String zoneName;
+        Name origin;
+        Name owner;
+        RecordType type;
+        Record replacement;
+        try {
+            view = normalizeView(query.get("view"));
+            zoneName = ZoneFileEditor.normalizeZoneName(query.get("zoneName"));
+            origin = origin(zoneName);
+            owner = ZoneFileEditor.toOwnerName(request.name(), origin);
+            type = parseRecordType(request.type());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_RECORD", e.getMessage());
+            return;
+        } catch (IOException e) {
+            respondError(exchange, 400, "INVALID_RECORD", "记录名称非法: " + e.getMessage());
+            return;
+        }
+        if (type == RecordType.SOA || type == RecordType.NS) {
+            respondError(exchange, 400, "PROTECTED_RECORD", "SOA/NS 为区骨架记录，不允许修改");
+            return;
+        }
+        try {
+            if (type == RecordType.MX) {
+                ZoneFileEditor.validateMx(request.value());
+            }
+            replacement = ZoneFileEditor.newRecord(owner, type.name(), request.ttl(),
+                    request.value(), origin);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_RECORD", e.getMessage());
+            return;
+        } catch (IOException e) {
+            respondError(exchange, 400, "INVALID_RECORD", "记录名称非法: " + e.getMessage());
+            return;
+        }
+        Path file = zoneFile(view, zoneName);
+        if (!Files.isRegularFile(file)) {
+            respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 不存在: " + zoneName);
+            return;
+        }
+        try {
+            ZoneRecordsDto records = withWriteLock(() -> {
+                ZoneFileEditor.updateRecord(file, origin, owner, type.code(),
+                        request.previousValue(), replacement);
+                zoneManager.reload();
+                return readRecords(file, zoneName, view);
+            });
+            HttpRouter.respondJson(exchange, 200, records);
+        } catch (NoSuchElementException e) {
+            respondError(exchange, 404, "RECORD_NOT_FOUND", e.getMessage());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 409, "RECORD_CONFLICT", e.getMessage());
+        } catch (IOException e) {
+            respondError(exchange, 500, "RECORD_UPDATE_FAILED", "更新记录失败: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Zone 跨视图移动：锁内校验（源文件存在、目标视图目录存在、目标无同名 Zone）后
+     * {@code Files.move(ATOMIC_MOVE)} 迁移 .zone 文件（不带 REPLACE_EXISTING，检查
+     * 与移动同锁内完成，不存在竞态覆盖），完成后 {@code zoneManager.reload()}。
+     */
+    private void moveZone(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        ZoneMoveRequest request;
+        try {
+            request = readBody(exchange, ZoneMoveRequest.class);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_BODY", e.getMessage());
+            return;
+        }
+        String view;
+        String zoneName;
+        String targetView;
+        try {
+            view = normalizeView(query.get("view"));
+            zoneName = ZoneFileEditor.normalizeZoneName(query.get("zoneName"));
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
+            return;
+        }
+        try {
+            targetView = normalizeView(request.targetView());
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_VIEW", e.getMessage());
+            return;
+        }
+        if (targetView.equals(view)) {
+            respondError(exchange, 400, "INVALID_VIEW", "目标视图不能与当前视图相同");
+            return;
+        }
+        Path source = zoneFile(view, zoneName);
+        Path target = zoneFile(targetView, zoneName);
+        try {
+            MoveZoneResult result = withWriteLock(() -> {
+                if (!Files.isRegularFile(source)) {
+                    return new MoveZoneResult(false, MoveZoneResult.Failure.ZONE_NOT_FOUND);
+                }
+                if (!Files.isDirectory(target.getParent())) {
+                    return new MoveZoneResult(false, MoveZoneResult.Failure.VIEW_NOT_FOUND);
+                }
+                if (Files.exists(target)) {
+                    return new MoveZoneResult(false, MoveZoneResult.Failure.TARGET_EXISTS);
+                }
+                moveZoneFile(source, target);
+                zoneManager.reload();
+                return new MoveZoneResult(true, MoveZoneResult.Failure.NONE);
+            });
+            if (!result.moved()) {
+                switch (result.failure()) {
+                    case ZONE_NOT_FOUND -> respondError(exchange, 404, "ZONE_NOT_FOUND",
+                            "Zone 不存在: " + zoneName);
+                    case VIEW_NOT_FOUND -> respondError(exchange, 404, "VIEW_NOT_FOUND",
+                            "目标视图不存在: " + targetView);
+                    case TARGET_EXISTS -> respondError(exchange, 409, "ZONE_EXISTS",
+                            "目标视图已存在同名 Zone: " + zoneName);
+                    default -> respondError(exchange, 500, "ZONE_MOVE_FAILED", "移动 Zone 失败");
+                }
+                return;
+            }
+        } catch (IOException e) {
+            respondError(exchange, 500, "ZONE_MOVE_FAILED", "移动 Zone 失败: " + e.getMessage());
+            return;
+        }
+        HttpRouter.respondJson(exchange, 200, Map.of(
+                "ok", true, "zoneName", zoneName, "fromView", view, "targetView", targetView));
     }
 
     private void createView(HttpExchange exchange, Map<String, String> query) throws IOException {
@@ -718,6 +873,19 @@ public final class ZoneController {
         }
     }
 
+    /**
+     * Zone 文件跨目录移动：优先 {@code ATOMIC_MOVE}（同卷瞬时迁移，watcher 只会看到
+     * 完整旧/新状态）；文件系统不支持时回退普通 move。不带 {@code REPLACE_EXISTING}，
+     * 目标已存在直接失败——存在性检查与移动同锁内完成，不存在竞态覆盖。
+     */
+    private static void moveZoneFile(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target);
+        }
+    }
+
     private boolean ensureEnabled(HttpExchange exchange) throws IOException {
         if (zoneManager != null) {
             return true;
@@ -776,6 +944,23 @@ public final class ZoneController {
 
     /** 删除视图结果：删除的 Zone 数 + 目录是否被一并删除。 */
     private record ViewDeleteResult(int deleted, boolean viewDeleted) {
+    }
+
+    /** Zone 移动结果：成功标志 + 锁内检查失败原因（映射 HTTP 错误码）。 */
+    private record MoveZoneResult(boolean moved, Failure failure) {
+
+        /** 移动前置检查失败原因。 */
+        enum Failure {
+            /** 无失败。 */
+            NONE,
+            /** 源 .zone 文件不存在。 */
+            ZONE_NOT_FOUND,
+            /** 目标视图目录不存在。 */
+            VIEW_NOT_FOUND,
+            /** 目标视图已有同名 Zone。 */
+            TARGET_EXISTS
+        }
+
     }
 
     /** 写锁内执行的文件操作。 */

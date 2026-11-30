@@ -149,3 +149,34 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   fat jar 实跑验收：首启自动建库建表、解析/统计/审计三路落库、
   旧字段残留配置加载成功并打印弃用 INFO、优雅重启统计与日志延续、
   clear-stats 联动清空 SQLite 表。
+### v1.1.0-RC1（2026-11-30）
+
+- **版本：1.1.0-RC1，代号 Marhaba 不变**（代号区间 1.0.0→1.2.20 由
+  `DnsGatewayApplication.releaseCodename` 区间判定自动覆盖，产品代码零改动；
+  代号覆盖测试新增 `1.1.0-RC1` 断言两行，保留既有 Beta1/2/3 行）。
+- **功能增量（Zone 区管理增强轮）**：① `PUT /api/v1/zones/{view}/{zoneName}/records`
+  ——仅可改 TTL/值，`previousValue` 精确锁定多值条目，name/type 物理锁死，
+  SOA/NS 拒绝；② `Tab3 强制渲染 default（显示名“默认基线”，整体删除禁用+Tooltip）`；
+  ③ `PUT /api/v1/zones/{view}/{zoneName}/move`——锁内 ATOMIC_MOVE 跨视图移动，
+  目标视图必须已存在、同名 409 不覆盖。
+- **升版口径**：14 个 `pom.xml` + `package.json` + `README.md`/`README_en.md`
+  各 8 处版本行与 jar 名引用；README 中“v1.1.0-Beta3 起 JSONL 移除”等 6 行
+  历史说明按口径保留；`package-lock.json` 经 `npm install --package-lock-only`
+  仅根 2 处更新至 `1.1.0-RC1`，依赖树零触及（version 形态全量合法校验通过）。
+- **测试基线**：全链 `build.ps1 clean package` BUILD SUCCESS，合计 784/0
+  （web-admin 287/0 = 基线 278 + ZoneControllerTest 6 + ZoneFileEditorTest 3；
+  dns-proxy 119/0；其余模块全绿）。
+- **发布实证**：manifest `Main-Class`/`Implementation-Version: 1.1.0-RC1` 双项；
+  根 jar 与 target SHA256 一致（**5de09d1e…3468e**）；字节码 javap 实证
+  `ZoneController.updateRecord/moveZone/moveZoneFile/MoveZoneResult` 与
+  `ZoneFileEditor.updateRecord` + 5 个新错误码常量串；jar 内前端入口引用
+  `index-Qn2KN533.js`。实跑（`TestServer/diag/rc1-packcheck/` + 53153/18080 +
+  dataDir 绝对路径隔离）横幅 `当前版本：v1.1.0-RC1 Marhaba`；
+  **Zone 三项端到端 21/21**：UDP 权威应答旧值 AA=1 → PUT 改 TTL/值 → 落盘无旧值 →
+  reload 后 UDP 应答新值 → PUT move 后源目录消失/目标出现、default 回退 REFUSED、
+  非法目标/同视图/不存在 Zone 全部按错误码拒绝、`views[0]=default/默认基线`、
+  default 整体删除后端 400；临时库 6 表 + `SERVICE_STARTED`
+  （udp=53153, tcp=53153, web=18080）。教训：验证脚本 qname 带尾点会产生
+  空标签畸形报文（服务端正确回 FORMERR rcode=1），构造前必须 `rstrip('.')`。
+- 本轮未改动 API-Server，不涉及 API-Server 发布；根目录
+  `dns-proxy-1.1.0-Beta3.jar` 为前轮发布产物，保留留档。

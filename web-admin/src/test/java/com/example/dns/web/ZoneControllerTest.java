@@ -110,7 +110,7 @@ class ZoneControllerTest {
         assertEquals(1, views.size());
         Map<?, ?> defaultView = (Map<?, ?>) views.get(0);
         assertEquals("default", defaultView.get("id"));
-        assertEquals("默认视图", defaultView.get("displayName"));
+        assertEquals("默认基线", defaultView.get("displayName"));
         assertTrue(views.stream().allMatch(item -> {
             Map<?, ?> view = (Map<?, ?>) item;
             return view.get("id") instanceof String
@@ -449,7 +449,7 @@ class ZoneControllerTest {
                 "/api/v1/zones/views/default/name",
                 JsonSupport.write(Map.of("displayName", "")));
         assertEquals(200, reset.statusCode());
-        assertEquals("默认视图", json(reset).get("displayName"));
+        assertEquals("默认基线", json(reset).get("displayName"));
     }
 
     @Test
@@ -463,7 +463,7 @@ class ZoneControllerTest {
         assertTrue(views.stream().anyMatch(item -> {
             Map<?, ?> view = (Map<?, ?>) item;
             return "default".equals(view.get("id"))
-                    && "默认视图".equals(view.get("displayName"));
+                    && "默认基线".equals(view.get("displayName"));
         }), "损坏的 views.json 应回退默认展示名: " + views);
     }
 
@@ -547,6 +547,223 @@ class ZoneControllerTest {
                 && "192.0.2.12".equals(((Map<?, ?>) r).get("value"))));
         assertFalse(records.stream().anyMatch(r -> "A".equals(((Map<?, ?>) r).get("type"))
                 && "192.0.2.11".equals(((Map<?, ?>) r).get("value"))));
+    }
+
+    @Test
+    void 修改记录后reload生效且旧值被替换() throws Exception {
+        send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "upd.example", "view", "default", "type", "FORWARD")));
+        send("POST", "/api/v1/zones/default/upd.example/records",
+                JsonSupport.write(Map.of("name", "www", "type", "A",
+                        "ttl", 300, "value", "192.0.2.10")));
+
+        HttpResponse<String> updated = send("PUT", "/api/v1/zones/default/upd.example/records",
+                JsonSupport.write(Map.of("name", "www", "type", "A",
+                        "ttl", 600, "value", "1.2.3.5", "previousValue", "192.0.2.10")));
+        assertEquals(200, updated.statusCode());
+
+        List<?> records = (List<?>) json(updated).get("records");
+        Map<?, ?> www = (Map<?, ?>) records.stream().filter(r -> {
+            Map<?, ?> m = (Map<?, ?>) r;
+            return "www".equals(m.get("name")) && "A".equals(m.get("type"));
+        }).findFirst().orElseThrow();
+        assertEquals(600, ((Number) www.get("ttl")).intValue());
+        assertEquals("1.2.3.5", www.get("value"));
+        assertTrue(records.stream().anyMatch(r ->
+                "SOA".equals(((Map<?, ?>) r).get("type"))), "SOA/NS 骨架必须保留");
+        assertFalse(records.stream().anyMatch(r ->
+                "192.0.2.10".equals(((Map<?, ?>) r).get("value"))), "旧值必须被替换");
+
+        Path file = zoneManager.zonesDirectory().resolve("default")
+                .resolve("upd.example.zone");
+        String text = Files.readString(file, StandardCharsets.UTF_8);
+        assertTrue(text.contains("1.2.3.5"));
+        assertFalse(text.contains("192.0.2.10"), "落盘文件不得残留旧值");
+
+        // reload 后查询热路径权威应答立即返回新值
+        DnsRequest request = new DnsRequest("1", "10.0.0.1", "www.upd.example.",
+                RecordType.A, true, 0, new byte[0]);
+        DnsResponse resolved = zoneManager.snapshot().resolve(request).orElseThrow();
+        assertEquals("1.2.3.5", resolved.answers().get(0).value());
+        assertTrue(resolved.authoritative());
+    }
+
+    @Test
+    void 修改记录禁止SOA与NS并拒绝不存在目标() throws Exception {
+        send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "protect2.example", "view", "default", "type", "FORWARD")));
+
+        HttpResponse<String> soa = send("PUT", "/api/v1/zones/default/protect2.example/records",
+                JsonSupport.write(Map.of("name", "@", "type", "SOA",
+                        "ttl", 600, "value", "1.1.1.1", "previousValue", "")));
+        assertEquals(400, soa.statusCode());
+        assertEquals("PROTECTED_RECORD", json(soa).get("code"));
+
+        HttpResponse<String> ns = send("PUT", "/api/v1/zones/default/protect2.example/records",
+                JsonSupport.write(Map.of("name", "@", "type", "NS",
+                        "ttl", 600, "value", "ns1.example", "previousValue", "")));
+        assertEquals(400, ns.statusCode());
+        assertEquals("PROTECTED_RECORD", json(ns).get("code"));
+
+        HttpResponse<String> missing = send("PUT", "/api/v1/zones/default/protect2.example/records",
+                JsonSupport.write(Map.of("name", "nope", "type", "A",
+                        "ttl", 300, "value", "1.1.1.1")));
+        assertEquals(404, missing.statusCode());
+        assertEquals("RECORD_NOT_FOUND", json(missing).get("code"));
+
+        HttpResponse<String> ghostZone = send("PUT", "/api/v1/zones/default/ghost.example/records",
+                JsonSupport.write(Map.of("name", "www", "type", "A",
+                        "ttl", 300, "value", "1.1.1.1")));
+        assertEquals(404, ghostZone.statusCode());
+        assertEquals("ZONE_NOT_FOUND", json(ghostZone).get("code"));
+    }
+
+    @Test
+    void 多值记录按previousValue精确修改且歧义与重复被拒绝() throws Exception {
+        send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "multi2.example", "view", "default", "type", "FORWARD")));
+        for (String ip : List.of("192.0.2.10", "192.0.2.11", "192.0.2.12")) {
+            assertEquals(200, send("POST", "/api/v1/zones/default/multi2.example/records",
+                    JsonSupport.write(Map.of("name", "www", "type", "A",
+                            "ttl", 300, "value", ip))).statusCode());
+        }
+
+        HttpResponse<String> updated = send("PUT", "/api/v1/zones/default/multi2.example/records",
+                JsonSupport.write(Map.of("name", "www", "type", "A", "ttl", 600,
+                        "value", "192.0.2.99", "previousValue", "192.0.2.11")));
+        assertEquals(200, updated.statusCode());
+        List<?> records = (List<?>) json(updated).get("records");
+        assertTrue(records.stream().anyMatch(r ->
+                "192.0.2.10".equals(((Map<?, ?>) r).get("value"))));
+        assertTrue(records.stream().anyMatch(r ->
+                "192.0.2.12".equals(((Map<?, ?>) r).get("value"))));
+        assertFalse(records.stream().anyMatch(r ->
+                "192.0.2.11".equals(((Map<?, ?>) r).get("value"))), "仅目标条目被修改");
+        assertTrue(records.stream().anyMatch(r -> {
+            Map<?, ?> m = (Map<?, ?>) r;
+            return "192.0.2.99".equals(m.get("value"))
+                    && ((Number) m.get("ttl")).intValue() == 600;
+        }));
+
+        // 缺 previousValue 且存在多条同名同类型 → 歧义拒绝，不允许“猜第一条”
+        HttpResponse<String> ambiguous = send("PUT", "/api/v1/zones/default/multi2.example/records",
+                JsonSupport.write(Map.of("name", "www", "type", "A",
+                        "ttl", 300, "value", "10.0.0.1")));
+        assertEquals(409, ambiguous.statusCode());
+        assertEquals("RECORD_CONFLICT", json(ambiguous).get("code"));
+
+        // 改成与其它存量记录重复 → 拒绝
+        HttpResponse<String> clash = send("PUT", "/api/v1/zones/default/multi2.example/records",
+                JsonSupport.write(Map.of("name", "www", "type", "A", "ttl", 300,
+                        "value", "192.0.2.10", "previousValue", "192.0.2.99")));
+        assertEquals(409, clash.statusCode());
+        assertEquals("RECORD_CONFLICT", json(clash).get("code"));
+    }
+
+    @Test
+    void 移动Zone后源目录消失且新视图解析生效() throws Exception {
+        HttpResponse<String> createdView = send("POST", "/api/v1/zones/views",
+                JsonSupport.write(Map.of("cidr", "192.168.77.0/24", "displayName", "机房B")));
+        assertEquals(200, createdView.statusCode());
+        send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "move.example", "view", "default", "type", "FORWARD")));
+        send("POST", "/api/v1/zones/default/move.example/records",
+                JsonSupport.write(Map.of("name", "www", "type", "A",
+                        "ttl", 300, "value", "192.0.2.77")));
+
+        HttpResponse<String> moved = send("PUT", "/api/v1/zones/default/move.example/move",
+                JsonSupport.write(Map.of("targetView", "v4_192.168.77.0_24")));
+        assertEquals(200, moved.statusCode());
+        assertEquals(true, json(moved).get("ok"));
+        assertEquals("default", json(moved).get("fromView"));
+        assertEquals("v4_192.168.77.0_24", json(moved).get("targetView"));
+
+        assertFalse(Files.exists(zoneManager.zonesDirectory()
+                .resolve("default").resolve("move.example.zone")), "原目录文件必须消失");
+        assertTrue(Files.isRegularFile(zoneManager.zonesDirectory()
+                .resolve("v4_192.168.77.0_24").resolve("move.example.zone")),
+                "新目录文件必须存在");
+
+        Map<?, ?> status = json(get("/api/v1/zones/status"));
+        List<?> zones = (List<?>) status.get("zones");
+        assertTrue(zones.stream().anyMatch(item -> {
+            Map<?, ?> zone = (Map<?, ?>) item;
+            return "move.example".equals(zone.get("name"))
+                    && "v4_192.168.77.0_24".equals(zone.get("view"));
+        }), "status.zones 必须反映移动后的视图归属: " + status);
+
+        // 网段内客户端按新视图命中；default 基线不再有该区
+        DnsRequest inSubnet = new DnsRequest("1", "192.168.77.5", "www.move.example.",
+                RecordType.A, true, 0, new byte[0]);
+        DnsResponse resolved = zoneManager.snapshot().resolve(inSubnet).orElseThrow();
+        assertEquals("192.0.2.77", resolved.answers().get(0).value());
+        DnsRequest outside = new DnsRequest("1", "10.0.0.1", "www.move.example.",
+                RecordType.A, true, 0, new byte[0]);
+        assertTrue(zoneManager.snapshot().resolve(outside).isEmpty(),
+                "移出 default 后基线快照不应再命中该 Zone");
+    }
+
+    @Test
+    void 移动Zone非法目标与冲突被拒绝() throws Exception {
+        send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "conf.example", "view", "default", "type", "FORWARD")));
+        Path source = zoneManager.zonesDirectory().resolve("default")
+                .resolve("conf.example.zone");
+
+        HttpResponse<String> invalid = send("PUT", "/api/v1/zones/default/conf.example/move",
+                JsonSupport.write(Map.of("targetView", "evil")));
+        assertEquals(400, invalid.statusCode());
+        assertEquals("INVALID_VIEW", json(invalid).get("code"));
+
+        HttpResponse<String> same = send("PUT", "/api/v1/zones/default/conf.example/move",
+                JsonSupport.write(Map.of("targetView", "default")));
+        assertEquals(400, same.statusCode());
+        assertEquals("INVALID_VIEW", json(same).get("code"));
+
+        // 目标视图目录不存在 → 404，且绝不静默建目录/移动
+        HttpResponse<String> noView = send("PUT", "/api/v1/zones/default/conf.example/move",
+                JsonSupport.write(Map.of("targetView", "v4_192.168.88.0_24")));
+        assertEquals(404, noView.statusCode());
+        assertEquals("VIEW_NOT_FOUND", json(noView).get("code"));
+        assertFalse(Files.exists(zoneManager.zonesDirectory().resolve("v4_192.168.88.0_24")),
+                "不存在的目标目录不应被移动操作创建");
+        assertTrue(Files.exists(source), "移动失败时源文件必须保持原位");
+
+        HttpResponse<String> ghost = send("PUT", "/api/v1/zones/default/ghost.example/move",
+                JsonSupport.write(Map.of("targetView", "v4_192.168.88.0_24")));
+        assertEquals(404, ghost.statusCode());
+        assertEquals("ZONE_NOT_FOUND", json(ghost).get("code"));
+
+        // 目标视图已有同名 Zone → 409，不覆盖
+        HttpResponse<String> createdView = send("POST", "/api/v1/zones/views",
+                JsonSupport.write(Map.of("cidr", "192.168.66.0/24", "displayName", "机房C")));
+        assertEquals(200, createdView.statusCode());
+        send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "conf.example", "view", "v4_192.168.66.0_24", "type", "FORWARD")));
+        HttpResponse<String> clash = send("PUT", "/api/v1/zones/default/conf.example/move",
+                JsonSupport.write(Map.of("targetView", "v4_192.168.66.0_24")));
+        assertEquals(409, clash.statusCode());
+        assertEquals("ZONE_EXISTS", json(clash).get("code"));
+        assertTrue(Files.exists(source), "同名冲突时源文件不受影响");
+    }
+
+    @Test
+    void default基线视图无文件也出现在status() throws Exception {
+        // 任务2回归：default 即使没有任何 .zone 文件（甚至目录清空），status.views
+        // 也必须强制包含 {id: default, displayName: 默认基线}，前端才能管理基线
+        Files.delete(zoneManager.zonesDirectory().resolve("default")
+                .resolve("example.com.zone"));
+        zoneManager.reload();
+
+        Map<?, ?> status = json(get("/api/v1/zones/status"));
+        List<?> views = (List<?>) status.get("views");
+        Map<?, ?> first = (Map<?, ?>) views.get(0);
+        assertEquals("default", first.get("id"), "default 必须固定位于 views 首位");
+        assertEquals("默认基线", first.get("displayName"));
+        List<?> zones = (List<?>) status.get("zones");
+        assertTrue(zones.stream().noneMatch(item ->
+                "example.com".equals(((Map<?, ?>) item).get("name"))),
+                "删除区文件后 zones 不应残留: " + status);
     }
 
     private String login() throws Exception {

@@ -15,7 +15,7 @@ package com.example.dns.web.dto;
 /**
  * 修改视图展示名称请求。
  *
- * @param displayName 新展示名称；空串/null 表示清除自定义名称，回退目录 ID（default 回退“默认视图”）
+ * @param displayName 新展示名称；空串/null 表示清除自定义名称，回退目录 ID（default 回退“默认基线”）
  */
 public record ZoneViewRenameRequest(String displayName) {
 }

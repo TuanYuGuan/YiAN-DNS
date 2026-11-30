@@ -1,16 +1,16 @@
 English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki) | [Software Privacy Policy](https://www.yiancloud.com.cn/yiandns-rivacy)
 
-# 易安云网联DNS网关系统(YiANDNS) (v1.1.0-Beta3 Marhaba)
+# 易安云网联DNS网关系统(YiANDNS) (v1.1.0-RC1 Marhaba)
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus YiAN-Link encrypted transport, ad/tracker filtering, per-client group policies with Split DNS, frequency-aware dynamic-TTL caching, multi-upstream load balancing / trend prediction / parallel requests with circuit breaking and fail-safe degradation, query logging and home-page performance monitoring, a Web admin REST API, and ServiceLoader plugin extensions.
 
-- **Version**: v1.1.0-Beta3 Marhaba
+- **Version**: v1.1.0-RC1 Marhaba
 - **Runtime**: JDK 21+ (built with `--release 21`)
 - **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
 
 ## Release Codename
 
-- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.1.0-Beta3 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.1.0-Beta3` (spaces and quotes are not permitted in semantic versions).
+- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.1.0-RC1 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.1.0-RC1` (spaces and quotes are not permitted in semantic versions).
 
 ---
 
@@ -41,7 +41,7 @@ We deeply understand that "trust" is the soul of network protocols. YiANDNS is c
 
 ### 1. Get the Release
 
-- If a Release is published: grab the prebuilt `dns-proxy-1.1.0-Beta3.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If a Release is published: grab the prebuilt `dns-proxy-1.1.0-RC1.jar` from the **Releases** page on the project host (Gitee) — no local build required.
 - If no Release is out yet, or you need a custom build: follow "Building from Source" below.
 
 > `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.
@@ -50,7 +50,7 @@ We deeply understand that "trust" is the soul of network protocols. YiANDNS is c
 
 ```powershell
 # Start with the sample config (DNS on 0.0.0.0:53, Web admin on 127.0.0.1:8080)
-java -jar "dns-proxy\target\dns-proxy-1.1.0-Beta3.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.1.0-RC1.jar" "config\config.example.yaml"
 
 # With no arguments, the launcher auto-detects config.yaml / config.yml / config.json
 # in the working directory; if none exist, it falls back to built-in defaults.
@@ -90,7 +90,7 @@ docker run -d --name yiandns \
   -v /opt/yiandns/data:/app/data \
   -v /opt/yiandns/config:/app/config \
   -v /opt/yiandns/TLS:/app/TLS \
-  yiandns/dns-proxy:1.1.0-Beta3
+  yiandns/dns-proxy:1.1.0-RC1
 ```
 
 `data/` also holds `yiandns.db`, `license.json`, and other runtime state, so mounting it
@@ -105,7 +105,7 @@ Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → D
 ## CLI & Exit Codes
 
 ```
-java -jar dns-proxy-1.1.0-Beta3.jar [path/to/config]
+java -jar dns-proxy-1.1.0-RC1.jar [path/to/config]
 ```
 
 | Exit code | Constant | Meaning |
@@ -328,7 +328,7 @@ The `package` phase uses maven-shade-plugin in the `dns-proxy` module to produce
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.1.0-Beta3
+Implementation-Version: 1.1.0-RC1
 ```
 
 ---

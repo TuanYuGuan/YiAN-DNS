@@ -33,7 +33,7 @@ import java.util.Map;
  * 不会被 ZoneManager 当作区文件读取。</p>
  *
  * <p><b>优雅降级：</b>{@link #load(Path)} 对缺失/损坏的 JSON 返回空映射，
- * 状态接口回退目录 ID；“default” 缺省展示为“默认视图”。</p>
+ * 状态接口回退目录 ID；“default” 缺省展示为“默认基线”。</p>
  *
  * <p>并发：本类自身不加锁，调用方 {@code ZoneController} 必须把所有写操作放在
  * 其 {@code ReentrantLock} 内。</p>
@@ -42,8 +42,8 @@ public final class ViewDisplayNames {
 
     /** 文件名。 */
     public static final String FILE_NAME = "views.json";
-    /** default 视图在未自定义时的展示名。 */
-    public static final String DEFAULT_DISPLAY_NAME = "默认视图";
+    /** default 视图在未自定义时的展示名（基线视图，全部网段回退的公共解析层）。 */
+    public static final String DEFAULT_DISPLAY_NAME = "默认基线";
     /** 展示名最大长度。 */
     public static final int MAX_LENGTH = 64;
 
@@ -83,7 +83,7 @@ public final class ViewDisplayNames {
     }
 
     /**
-     * 获取展示名：自定义优先；default 缺省“默认视图”；其他缺省目录 ID。
+     * 获取展示名：自定义优先；default 缺省“默认基线”；其他缺省目录 ID。
      *
      * @param names  映射
      * @param viewId 物理目录名
@@ -109,7 +109,7 @@ public final class ViewDisplayNames {
     }
 
     /**
-     * 更新展示名并原子写回。null/空/等于目录 ID（default 等于“默认视图”）时删除映射。
+     * 更新展示名并原子写回。null/空/等于目录 ID（default 等于“默认基线”）时删除映射。
      *
      * @param zonesDir    {@code data/zones}
      * @param viewId      物理目录名

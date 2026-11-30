@@ -25,6 +25,9 @@
           <el-button type="primary" plain :disabled="!selectedZone" @click="openAddRecord">
             + 添加解析记录
           </el-button>
+          <el-button type="warning" plain :disabled="!selectedZone" @click="openMoveZone">
+            移动 Zone
+          </el-button>
           <el-button type="danger" plain :disabled="!selectedZone" @click="removeSelectedZone">
             删除当前 Zone
           </el-button>
@@ -42,8 +45,11 @@
           <el-table-column prop="type" label="类型" width="100" />
           <el-table-column prop="ttl" label="TTL" width="110" />
           <el-table-column prop="value" label="记录值" min-width="280" show-overflow-tooltip />
-          <el-table-column label="操作" width="100" align="center">
+          <el-table-column label="操作" width="150" align="center">
             <template #default="{ row }">
+              <el-button link type="primary" :disabled="isProtectedRecord(row)"
+                         :title="isProtectedRecord(row) ? 'SOA/NS 为区骨架记录，不允许修改' : ''"
+                         @click="openEditRecord(row)">编辑</el-button>
               <el-button link type="danger" :disabled="isProtectedRecord(row)"
                          :title="isProtectedRecord(row) ? 'SOA/NS 为区骨架记录，不允许删除' : ''"
                          @click="removeRecord(row)">删除</el-button>
@@ -63,6 +69,9 @@
           <el-button type="primary" plain :disabled="!selectedZone" @click="openAddRecord">
             + 添加解析记录
           </el-button>
+          <el-button type="warning" plain :disabled="!selectedZone" @click="openMoveZone">
+            移动 Zone
+          </el-button>
           <el-button type="danger" plain :disabled="!selectedZone" @click="removeSelectedZone">
             删除当前 Zone
           </el-button>
@@ -80,8 +89,11 @@
           <el-table-column prop="type" label="类型" width="100" />
           <el-table-column prop="ttl" label="TTL" width="110" />
           <el-table-column prop="value" label="记录值" min-width="280" show-overflow-tooltip />
-          <el-table-column label="操作" width="100" align="center">
+          <el-table-column label="操作" width="150" align="center">
             <template #default="{ row }">
+              <el-button link type="primary" :disabled="isProtectedRecord(row)"
+                         :title="isProtectedRecord(row) ? 'SOA/NS 为区骨架记录，不允许修改' : ''"
+                         @click="openEditRecord(row)">编辑</el-button>
               <el-button link type="danger" :disabled="isProtectedRecord(row)"
                          :title="isProtectedRecord(row) ? 'SOA/NS 为区骨架记录，不允许删除' : ''"
                          @click="removeRecord(row)">删除</el-button>
@@ -95,7 +107,7 @@
           <el-button type="primary" plain @click="openCreateView">+ 新建网段视图</el-button>
           <el-button :loading="loading" @click="load">刷新</el-button>
         </div>
-        <div class="zone-summary">按客户端 IP 最长前缀匹配的网段视图：{{ subnetGroups.length }} 个</div>
+        <div class="zone-summary">视图（含 default 基线，按客户端 IP 最长前缀匹配网段）：{{ subnetGroups.length }} 个</div>
         <el-table :data="subnetGroups" size="small" border class="zone-table"
                   empty-text="暂无网段视图（data/zones/v4_* 或 v6_*）">
           <el-table-column type="expand">
@@ -126,9 +138,15 @@
                 新建 Zone
               </el-button>
               <el-button link type="primary" @click="renameView(row)">重命名</el-button>
-              <el-button link type="danger" @click="removeViewZones(row)">
-                删除此视图下所有 Zone
-              </el-button>
+              <el-tooltip :disabled="row.id !== 'default'"
+                          content="默认基线视图不可被整体删除" placement="top">
+                <span class="zone-action-wrap">
+                  <el-button link type="danger" :disabled="row.id === 'default'"
+                             @click="removeViewZones(row)">
+                    删除此视图下所有 Zone
+                  </el-button>
+                </span>
+              </el-tooltip>
             </template>
           </el-table-column>
         </el-table>
@@ -241,6 +259,65 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="editDialog.visible" title="修改解析记录" width="560px"
+               :close-on-click-modal="false">
+      <el-form label-width="100px" @submit.prevent>
+        <el-form-item label="Zone">
+          <el-input :model-value="editDialog.zoneLabel" readonly />
+        </el-form-item>
+        <el-form-item label="主机名">
+          <el-input :model-value="editDialog.name" readonly
+                    title="主机名不可修改，如需变更请删除后重新添加" />
+        </el-form-item>
+        <el-form-item label="类型">
+          <el-input :model-value="editDialog.type" readonly
+                    title="记录类型不可修改，防止破坏解析逻辑" />
+        </el-form-item>
+        <el-form-item label="TTL">
+          <el-input-number v-model="editDialog.ttl" :min="0" :max="2147483647"
+                           controls-position="right" class="zone-ttl-input" />
+        </el-form-item>
+        <el-form-item label="记录值">
+          <el-input v-model="editDialog.value" :placeholder="editValuePlaceholder" />
+        </el-form-item>
+      </el-form>
+      <div class="zone-dialog-tip">{{ editDialogTip }}</div>
+      <template #footer>
+        <el-button @click="editDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="editDialog.saving" @click="submitEditRecord">
+          保存
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="moveDialog.visible" title="移动 Zone 到其他视图" width="480px"
+               :close-on-click-modal="false">
+      <el-form label-width="100px" @submit.prevent>
+        <el-form-item label="目标 Zone">
+          <el-input :model-value="moveDialog.zoneName" readonly />
+        </el-form-item>
+        <el-form-item label="当前视图">
+          <el-input :model-value="viewLabelById(moveDialog.view)" readonly />
+        </el-form-item>
+        <el-form-item label="目标视图">
+          <el-select v-model="moveDialog.targetView" class="zone-dialog-select"
+                     placeholder="选择目标视图">
+            <el-option v-for="view in moveTargetOptions" :key="viewId(view)"
+                       :label="viewLabel(view)" :value="viewId(view)" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <div class="zone-dialog-tip">
+        .zone 文件整体移动到目标目录（锁内 ATOMIC_MOVE + 热加载），记录内容不变；
+        目标视图已存在同名 Zone 时会被拒绝。
+      </div>
+      <template #footer>
+        <el-button @click="moveDialog.visible = false">取消</el-button>
+        <el-button type="primary" :disabled="!moveDialog.targetView"
+                   :loading="moveDialog.saving" @click="submitMoveZone">移动</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="viewDialog.visible" title="新建网段视图" width="480px"
                :close-on-click-modal="false">
       <el-form label-width="100px" @submit.prevent>
@@ -277,7 +354,9 @@ import {
   deleteZoneViewZones,
   fetchZoneRecords,
   fetchZoneStatus,
+  moveZone,
   renameZoneView,
+  updateZoneRecord,
   uploadZoneFile
 } from '../api/zones.js'
 
@@ -321,6 +400,28 @@ const viewDialog = reactive({
   visible: false,
   cidr: '',
   displayName: '',
+  saving: false
+})
+
+/** 修改记录弹窗：name/type 只读定位，仅 ttl/value 可编辑。 */
+const editDialog = reactive({
+  visible: false,
+  zoneKey: '',
+  zoneLabel: '',
+  name: '',
+  type: 'A',
+  ttl: 300,
+  value: '',
+  previousValue: '',
+  saving: false
+})
+
+/** 移动 Zone 弹窗：记录源视图与区名，targetView 由下拉选择。 */
+const moveDialog = reactive({
+  visible: false,
+  view: '',
+  zoneName: '',
+  targetView: '',
   saving: false
 })
 
@@ -369,9 +470,9 @@ const recordRows = computed(() => {
   })
 })
 
-/** 添加记录弹窗的值占位符随类型切换。 */
-const recordValuePlaceholder = computed(() => {
-  switch (recordDialog.type) {
+/** 按记录类型给出值占位符（添加/修改弹窗共用）。 */
+function valuePlaceholderFor(type) {
+  switch (type) {
     case 'A': return '1.2.3.4'
     case 'AAAA': return '2001:db8::1'
     case 'CNAME':
@@ -380,18 +481,33 @@ const recordValuePlaceholder = computed(() => {
     case 'MX': return '10 mail.example.com.'
     default: return ''
   }
-})
+}
 
-/** 添加记录弹窗的格式提示。 */
-const recordDialogTip = computed(() => {
-  if (recordDialog.type === 'TXT') {
+/** 按记录类型给出格式提示（添加/修改弹窗共用）。 */
+function valueTipFor(type) {
+  if (type === 'TXT') {
     return 'TXT 内容无需手动加引号：后端会用双引号包裹并转义内部双引号。'
   }
-  if (recordDialog.type === 'MX') {
+  if (type === 'MX') {
     return 'MX 格式：优先级(0..65535) + 目标域名，如 10 mail.example.com.；无尾点会自动补全。'
   }
   return 'A/AAAA 填 IP 字面量；CNAME/PTR 填完整目标域名（后端按绝对名写入）。'
-})
+}
+
+const recordValuePlaceholder = computed(() => valuePlaceholderFor(recordDialog.type))
+
+const recordDialogTip = computed(() => valueTipFor(recordDialog.type))
+
+/** 修改弹窗：主机名与类型锁定，只提示值格式与禁改说明。 */
+const editValuePlaceholder = computed(() => valuePlaceholderFor(editDialog.type))
+
+const editDialogTip = computed(() =>
+  `${valueTipFor(editDialog.type)}主机名与类型不可修改（防止破坏解析），如需变更请删除后重新添加。`)
+
+/** 移动 Zone 的目标视图下拉：排除 Zone 当前所在视图。 */
+const moveTargetOptions = computed(() => status.views.filter(
+  item => viewId(item) !== moveDialog.view
+))
 
 /** 兼容旧后端字符串数组 / 新后端 {id, displayName} 对象数组。 */
 function viewId(item) {
@@ -421,10 +537,11 @@ function viewLabelById(id) {
 }
 
 const subnetGroups = computed(() => {
-  const views = status.views.filter(item => viewId(item) !== 'default')
+  // default 基线视图同样进入列表：可展开管理基线 Zone；
+  // 其“删除此视图下所有 Zone”按钮禁用（后端另有 400 拒绝兜底）
   // 空视图也必须显示（zones 为空数组、区数量 0）：新建网段视图后还没有 Zone，
   // 若按 zones.length > 0 过滤，新视图会在 Tab3 消失，也无法在下拉中选中它建区
-  return views.map(item => {
+  return status.views.map(item => {
     const id = viewId(item)
     const displayName = viewName(item)
     const zones = status.zones.filter(zone => zone.view === id)
@@ -626,6 +743,96 @@ async function removeRecord(row) {
     ElMessage.success('记录已删除')
   } catch (e) {
     ElMessage.error(e.message || '删除记录失败')
+  }
+}
+
+/** 打开修改记录弹窗：回填行数据；主机名与类型只读，仅 TTL/值可编辑。 */
+function openEditRecord(row) {
+  const zone = selectedZone.value
+  if (!zone || isProtectedRecord(row)) return
+  editDialog.zoneKey = zoneKey(zone)
+  editDialog.zoneLabel = zone.name
+  editDialog.name = row.name
+  editDialog.type = row.type
+  editDialog.ttl = row.ttl
+  editDialog.value = row.value
+  editDialog.previousValue = row.value
+  editDialog.visible = true
+}
+
+/**
+ * 提交修改记录：后端锁内 Master 全量读取、原地替换、原子写回并 reload。
+ * previousValue 原样回传被编辑行的旧值，保证同名同类型多值时只改这一条。
+ */
+async function submitEditRecord() {
+  const [view, zoneName] = editDialog.zoneKey.split(':')
+  if (!view || !zoneName) {
+    ElMessage.warning('请选择 Zone')
+    return
+  }
+  if (!editDialog.value.trim()) {
+    ElMessage.warning('请输入记录值')
+    return
+  }
+  if (editDialog.type === 'MX'
+      && !/^\d{1,5}\s+\S+$/.test(editDialog.value.trim())) {
+    ElMessage.warning('MX 格式应为：优先级 + 目标域名，如 10 mail.example.com.')
+    return
+  }
+  const ttl = Number.isFinite(Number(editDialog.ttl))
+    ? Number(editDialog.ttl) : 300
+  editDialog.saving = true
+  try {
+    await updateZoneRecord(view, zoneName, {
+      name: editDialog.name,
+      type: editDialog.type,
+      ttl,
+      value: editDialog.value.trim(),
+      previousValue: editDialog.previousValue
+    })
+    editDialog.visible = false
+    await load({ selectKey: editDialog.zoneKey })
+    ElMessage.success('解析记录已修改')
+  } catch (e) {
+    ElMessage.error(e.message || '修改记录失败')
+  } finally {
+    editDialog.saving = false
+  }
+}
+
+/** 打开移动 Zone 弹窗：目标视图排除当前所在视图。 */
+function openMoveZone() {
+  const zone = selectedZone.value
+  if (!zone) {
+    ElMessage.warning('请先选择或新建 Zone')
+    return
+  }
+  if (!moveTargetOptions.value.length) {
+    ElMessage.warning('没有其他可移动的视图，请先新建网段视图')
+    return
+  }
+  moveDialog.view = zone.view
+  moveDialog.zoneName = zone.name
+  moveDialog.targetView = ''
+  moveDialog.visible = true
+}
+
+/** 提交移动：后端锁内 ATOMIC_MOVE + reload；成功后优先选中移动后的 Zone。 */
+async function submitMoveZone() {
+  if (!moveDialog.targetView) {
+    ElMessage.warning('请选择目标视图')
+    return
+  }
+  moveDialog.saving = true
+  try {
+    const result = await moveZone(moveDialog.view, moveDialog.zoneName, moveDialog.targetView)
+    moveDialog.visible = false
+    await load({ selectKey: `${result.targetView}:${result.zoneName}` })
+    ElMessage.success(`Zone ${result.zoneName} 已移动到 ${viewLabelById(result.targetView)}`)
+  } catch (e) {
+    ElMessage.error(e.message || '移动 Zone 失败')
+  } finally {
+    moveDialog.saving = false
   }
 }
 
@@ -834,6 +1041,9 @@ onMounted(load)
 .zone-nested-table {
   width: 100%;
   padding: 8px 24px 12px;
+}
+.zone-action-wrap {
+  display: inline-flex;
 }
 .zone-form {
   max-width: 760px;
