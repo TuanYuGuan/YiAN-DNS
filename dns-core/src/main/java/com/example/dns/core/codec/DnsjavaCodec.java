@@ -38,6 +38,15 @@ import java.io.IOException;
  */
 public final class DnsjavaCodec implements DnsCodec {
 
+    /**
+     * EDNS0 UDP payload size 安全上限（RFC 6891 §6.2.5）：
+     * 应答 OPT 与 UDP 出口截断判定统一取 {@code min(客户端声明, 4096)}，
+     * 防止恶意客户端声明 65535 诱导服务器发送巨型 UDP 报文触发 IP 分片。
+     */
+    public static final int MAX_EDNS_PAYLOAD = 4096;
+    /** 客户端未声明或声明无效 payload size 时的经典 UDP 上限。 */
+    public static final int DEFAULT_EDNS_PAYLOAD = 512;
+
     @Override
     public DnsRequest decodeQuery(byte[] packet, String clientAddress, long receivedAtEpochMs) {
         Message query;
@@ -99,8 +108,13 @@ public final class DnsjavaCodec implements DnsCodec {
                 resp.addRecord(dnsRecord, Section.ANSWER);
             }
         }
-        if (query.getOPT() != null) {
-            resp.addRecord(new OPTRecord(1232, Rcode.NOERROR, 0, 0), Section.ADDITIONAL);
+        OPTRecord queryOpt = query.getOPT();
+        if (queryOpt != null) {
+            // EDNS0 动态协商（RFC 6891 §6.1.1）：应答 OPT 的 payload size 不得硬编码，
+            // 取客户端声明值与安全上限 4096 的较小者；声明 <= 512 视为无效按经典上限处理。
+            int clientPayload = queryOpt.getPayloadSize();
+            int agreed = Math.min(Math.max(clientPayload, DEFAULT_EDNS_PAYLOAD), MAX_EDNS_PAYLOAD);
+            resp.addRecord(new OPTRecord(agreed, Rcode.NOERROR, 0, 0), Section.ADDITIONAL);
         }
         return resp.toWire();
     }
@@ -110,8 +124,11 @@ public final class DnsjavaCodec implements DnsCodec {
      *
      * <p>本地 Zone 的 rdata 来自 dnsjava 自身的 {@code rdataToString()}，因此用
      * {@link Record#fromString} 以 {@link Name#root} 为 origin 回读即可无损还原；
-     * 这样 A/AAAA/CNAME/NS/PTR/MX/TXT/SRV/SOA 无需逐个手写构造器。
-     * 单条记录无法解析时返回 null，由调用方跳过，不影响整个应答。</p>
+     * 这样 A/AAAA/CNAME/NS/PTR/MX/TXT/SRV/SOA 无需逐个手写构造器。</p>
+     *
+     * <p>单条记录无法解析时打 WARN 日志后返回 {@code null}，由调用方跳过——
+     * 一条毒化记录（如外部写入的超长 TXT）绝不允许静默丢失，也不允许拖垮
+     * 整个应答；WARN 保证问题在日志中可见、可审计。</p>
      */
     private Record toDnsRecord(ResolvedRecord record) {
         try {
@@ -124,6 +141,8 @@ public final class DnsjavaCodec implements DnsCodec {
                 default -> null;
             };
         } catch (IOException | RuntimeException e) {
+            System.err.println("[WARN] 应答记录编码失败已跳过: " + record.name()
+                    + " " + record.type() + " - " + e.getMessage());
             return null;
         }
     }

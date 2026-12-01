@@ -92,7 +92,11 @@ public final class MaintenanceController {
                 sqliteStorage.clearAuditLogs();
             }
         } catch (Exception e) {
-            HttpRouter.respondJson(exchange, 500, error("清除保存数据失败: " + e.getMessage()));
+            // 500 脱敏（信息泄露红线）：SQLite IO 异常消息可能含 dataDir 绝对路径，堆栈只写本地日志
+            System.err.println("[ERROR] 清除保存数据失败: " + e);
+            e.printStackTrace(System.err);
+            HttpRouter.respondJson(exchange, 500,
+                    error("清除保存数据失败(" + e.getClass().getSimpleName() + ")"));
             return;
         }
         record(exchange, "CLEAR_QUERY_LOG");
@@ -113,7 +117,11 @@ public final class MaintenanceController {
             try {
                 sqliteStorage.clearStatistics();
             } catch (Exception e) {
-                HttpRouter.respondJson(exchange, 500, error("清除统计持久化数据失败: " + e.getMessage()));
+                // 500 脱敏（信息泄露红线）：同上，异常消息可能含 dataDir 绝对路径
+                System.err.println("[ERROR] 清除统计持久化数据失败: " + e);
+                e.printStackTrace(System.err);
+                HttpRouter.respondJson(exchange, 500,
+                        error("清除统计持久化数据失败(" + e.getClass().getSimpleName() + ")"));
                 return;
             }
         }

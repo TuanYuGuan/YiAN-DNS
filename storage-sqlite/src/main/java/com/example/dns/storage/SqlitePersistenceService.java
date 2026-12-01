@@ -80,6 +80,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final long statisticsRetentionMillis;
     private final long queryLogRetentionMillis;
     private final long auditLogRetentionMillis;
+    private final boolean cleanupOnStartup;
     private final int errorLogMaxRows;
     private final int slowLogMaxRows;
     private final Supplier<Map<String, Double>> statsCollector;
@@ -105,13 +106,19 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.statisticsRetentionMillis = builder.statisticsRetentionMillis;
         this.queryLogRetentionMillis = builder.queryLogRetentionMillis;
         this.auditLogRetentionMillis = builder.auditLogRetentionMillis;
+        this.cleanupOnStartup = builder.cleanupOnStartup;
         this.errorLogMaxRows = builder.errorLogMaxRows;
         this.slowLogMaxRows = builder.slowLogMaxRows;
         this.statsCollector = builder.statsCollector;
         this.statsRestorer = builder.statsRestorer;
         this.logSettings = new LogRuntimeSettings(resolveLogSettingsFile(builder));
         this.queryLogStore = new SqliteQueryLogStore(storage, queryLogDao, queryLogRetentionMillis);
-        this.auditLog = new AuditLogService(storage, auditLogDao, AuditLogService.DEFAULT_QUEUE_CAPACITY);
+        // 审计 VIP 通道：丢弃回调由装配方注入（dns-proxy 桥接到 metrics 指标
+        // dns.audit.dropped_total），保证审计丢弃可感知、可告警（等保合规红线）；
+        // 队列满时的降级落盘文件默认为数据库同目录 audit_fallback.log（绝不丢审计）
+        this.auditLog = new AuditLogService(storage, auditLogDao,
+                AuditLogService.DEFAULT_QUEUE_CAPACITY, builder.auditDropListener,
+                resolveAuditFallbackFile(builder));
         this.errorLog = new ErrorLogService(storage, errorLogDao, logSettings,
                 builder.errorLogQueueCapacity);
         this.runtimeLog = new RuntimeLogService(storage, runtimeLogDao,
@@ -140,6 +147,22 @@ public final class SqlitePersistenceService implements AutoCloseable {
         return parent == null
                 ? Path.of("log-settings.properties")
                 : parent.resolve("log-settings.properties");
+    }
+
+    /**
+     * 审计降级落盘文件默认为数据库同目录的 {@code audit_fallback.log}
+     * （等保绝对底线：VIP 队列满时条目降级追加写入该文件，绝不丢弃，
+     * 恢复后由后台自动捞回落库）。测试显式禁用时返回 null
+     * （还原「队列满即丢弃」旧语义，用于验证告警与指标链路）。
+     */
+    private static Path resolveAuditFallbackFile(Builder builder) {
+        if (builder.auditFallbackDisabled) {
+            return null;
+        }
+        Path parent = builder.dbFile.toAbsolutePath().getParent();
+        return parent == null
+                ? Path.of("audit_fallback.log")
+                : parent.resolve("audit_fallback.log");
     }
 
     public static Builder builder() {
@@ -350,8 +373,11 @@ public final class SqlitePersistenceService implements AutoCloseable {
     }
 
     private void cleanerLoopBody() {
-        // 启动即清一次：上次停机后遗留的过期数据立刻回收
-        tryCleanup("startup");
+        // 启动即清一次：上次停机后遗留的过期数据立刻回收。
+        // cleanupOnStartup=false 时跳过（测试用于获得确定性，生产默认 true 语义不变）。
+        if (cleanupOnStartup) {
+            tryCleanup("startup");
+        }
         while (running.get()) {
             try {
                 Thread.sleep(DEFAULT_CLEANUP_INTERVAL_MS);
@@ -451,6 +477,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
     public static final class Builder {
         private Path dbFile;
         private Path logSettingsFile;
+        private boolean cleanupOnStartup = true;
         private long statisticsRetentionMillis = 30L * 24 * 3_600_000L;
         private long queryLogRetentionMillis = 7L * 24 * 3_600_000L;
         private long auditLogRetentionMillis = 90L * 24 * 3_600_000L;
@@ -461,6 +488,22 @@ public final class SqlitePersistenceService implements AutoCloseable {
         private int slowLogMaxRows = SlowLogService.DEFAULT_MAX_ROWS;
         private Supplier<Map<String, Double>> statsCollector;
         private Consumer<Map<String, Double>> statsRestorer;
+        private java.util.function.LongConsumer auditDropListener;
+        /** 显式禁用审计降级落盘（仅测试丢弃语义使用；生产必须保持默认启用）。 */
+        private boolean auditFallbackDisabled;
+
+        /**
+         * 显式禁用审计降级落盘文件：还原「队列满即丢弃」旧语义。
+         * <b>仅供测试</b>验证丢弃告警与指标联动链路；生产装配绝不允许禁用
+         * （等保 2.0 绝对底线：审计队列满必须降级落盘，不允许丢弃）。
+         *
+         * @param value true 禁用降级
+         * @return this
+         */
+        public Builder auditFallbackDisabled(boolean value) {
+            this.auditFallbackDisabled = value;
+            return this;
+        }
 
         /** 数据库文件路径（如 {@code <dataDir>/yiandns.db}），必填。 */
         public Builder dbFile(Path value) {
@@ -483,6 +526,15 @@ public final class SqlitePersistenceService implements AutoCloseable {
         /** audit_logs 表保留时长（毫秒）。 */
         public Builder auditLogRetentionMillis(long value) {
             this.auditLogRetentionMillis = Math.max(1L, value);
+            return this;
+        }
+
+        /**
+         * open 时是否立即执行一轮保留期清理（默认 true：回收上次停机遗留过期数据）。
+         * 置 false 仅供测试消除「后台启动清理」与「插入过期行后断言删除计数」的调度竞态。
+         */
+        public Builder cleanupOnStartup(boolean value) {
+            this.cleanupOnStartup = value;
             return this;
         }
 
@@ -536,6 +588,19 @@ public final class SqlitePersistenceService implements AutoCloseable {
         /** 重启恢复回调（把持久化统计 seed 回内存组件）；null 时仅跳过恢复。 */
         public Builder statsRestorer(Consumer<Map<String, Double>> value) {
             this.statsRestorer = value;
+            return this;
+        }
+
+        /**
+         * 审计 VIP 队列丢弃回调：每丢弃一条审计记录调用一次（入参为累计丢弃数）。
+         * dns-proxy 装配时桥接到 {@code MetricsRegistry.incrementCounter("dns.audit.dropped_total")}，
+         * 使 {@code /api/metrics} 暴露丢弃指标供 Prometheus 告警（等保合规：审计丢弃必须可感知）。
+         *
+         * @param value 回调（可为 null；回调内异常由 AuditLogService 吞掉，不影响主链路）
+         * @return this
+         */
+        public Builder auditDropListener(java.util.function.LongConsumer value) {
+            this.auditDropListener = value;
             return this;
         }
 

@@ -40,6 +40,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
@@ -67,6 +68,16 @@ public final class ZoneFileEditor {
     public static final int DEFAULT_TTL = 300;
     /** 空区骨架默认 TTL（秒）。 */
     public static final int EMPTY_ZONE_TTL = 3600;
+    /**
+     * 单个 TXT character-string 的字节上限（RFC 1035 §3.3.1 硬约束）：
+     * 超长 TXT 按 {@link #TXT_MAX_TOTAL_BYTES} 前的每 255 字节自动切分为多串，
+     * 以 BIND 标准的 {@code "第一段" "第二段"} 多引号串形态写入。
+     */
+    public static final int TXT_MAX_STRING_BYTES = 255;
+    /** TXT 记录总长度上限（字节）：超过直接拒绝，防止恶意超大 SPF/DKIM 撑爆报文。 */
+    public static final int TXT_MAX_TOTAL_BYTES = 4096;
+    /** {@link #read(Path, Name, List)} 容错解析时允许的连续坏行上限：超限即中止。 */
+    static final int MAX_CONSECUTIVE_BAD_LINES = 256;
     /** MX rdata 格式：优先级 + 目标域名。 */
     private static final Pattern MX_PATTERN = Pattern.compile("^(\\d{1,5})\\s+(\\S+)$");
     /** 允许通过管理面新增的记录类型。 */
@@ -85,6 +96,29 @@ public final class ZoneFileEditor {
      * @throws IOException 文件不存在/语法错误/读取失败
      */
     public static List<Record> read(Path file, Name origin) throws IOException {
+        return read(file, origin, null);
+    }
+
+    /**
+     * 容错读取 Zone 文件：单行解析失败（如外部导入的超长 TXT、撕裂记录）时
+     * <b>跳过坏行、收集警告并继续</b>，绝不因一条毒化记录让整个 Zone 的管理面
+     * 读取接口 500。
+     *
+     * <p>仍完全基于 dnsjava {@link Master}（红线：禁止手写 .zone 字符串切分），
+     * 仅在 {@code nextRecord()} 抛出 {@code TextParseException} 时捕获并跳过该行；
+     * 连续坏行超过 {@link #MAX_CONSECUTIVE_BAD_LINES}（说明文件整体损坏而非单点
+     * 问题）时中止并抛 {@link IOException}，避免死循环。磁盘 IO / 文件缺失等
+     * {@link IOException} 不吞，保持原语义。</p>
+     *
+     * @param file     zone 文件
+     * @param origin   初始 origin（文件内 {@code $ORIGIN} 会覆盖）
+     * @param warnings 坏行警告收集器；传 null 时退化为 {@link #read(Path, Name)}
+     *                 （坏行直接抛出，保持旧调用方语义）
+     * @return 记录列表（保持文件顺序，坏行除外）
+     * @throws IOException 文件不存在/读取失败/连续坏行超限
+     */
+    public static List<Record> read(Path file, Name origin, List<String> warnings)
+            throws IOException {
         if (!Files.isRegularFile(file)) {
             throw new java.nio.file.NoSuchFileException(file.toString());
         }
@@ -92,8 +126,22 @@ public final class ZoneFileEditor {
         try (InputStream in = new BufferedInputStream(Files.newInputStream(file));
              Master master = new Master(in, origin, -1)) {
             master.disableIncludes();
-            Record record;
-            while ((record = master.nextRecord()) != null) {
+            int consecutiveBadLines = 0;
+            while (true) {
+                Record record;
+                try {
+                    record = master.nextRecord();
+                } catch (org.xbill.DNS.TextParseException e) {
+                    if (warnings == null || ++consecutiveBadLines > MAX_CONSECUTIVE_BAD_LINES) {
+                        throw e;
+                    }
+                    warnings.add("记录解析失败已跳过: " + e.getMessage());
+                    continue;
+                }
+                consecutiveBadLines = 0;
+                if (record == null) {
+                    break;
+                }
                 records.add(record);
             }
         }
@@ -270,7 +318,7 @@ public final class ZoneFileEditor {
                 yield new CNAMERecord(owner, DClass.IN, ttl, target);
             }
             case "PTR" -> new PTRRecord(owner, DClass.IN, ttl, targetName(content));
-            case "TXT" -> new TXTRecord(owner, DClass.IN, ttl, txtContent(content));
+            case "TXT" -> new TXTRecord(owner, DClass.IN, ttl, txtStrings(content));
             case "MX" -> {
                 MxValue mx = parseMx(content);
                 yield new MXRecord(owner, DClass.IN, ttl, mx.priority(), mx.target());
@@ -358,7 +406,9 @@ public final class ZoneFileEditor {
 
     /**
      * 将 CIDR 转为网段视图目录名，例如 {@code 192.168.1.0/24 -> v4_192.168.1.0_24}。
-     * IPv6 冒号替换为下划线；主机位会被清零。
+     * IPv4 冒号/点原样编码；IPv6 先按 RFC 5952 压缩再冒号替换为下划线，
+     * 例如 {@code 2001:db8::/32 -> v6_2001_db8__32}；主机位会被清零。
+     * 存量非压缩风格目录名仍可被 {@code ViewDirectoryName.parse} 读出，不做迁移。
      *
      * @param raw CIDR 文本
      * @return 视图目录名
@@ -394,12 +444,83 @@ public final class ZoneFileEditor {
             network[fullBytes] = (byte) (network[fullBytes] & (0xFF << (8 - remainingBits)));
         }
         try {
-            String address = InetAddress.getByAddress(network).getHostAddress();
+            String address;
+            if (parsed.version() == 4) {
+                address = InetAddress.getByAddress(network).getHostAddress();
+            } else {
+                String compact = compactIpv6(network);
+                // 全零网络（::/0 等）保持未压缩列写，避免 "::" 与目录分隔符 _
+                // 叠加出连续下划线，令 ViewDirectoryName.parse 无法还原（round-trip红线）。
+                address = "::".equals(compact)
+                        ? InetAddress.getByAddress(network).getHostAddress()
+                        : compact;
+            }
             String encoded = address.replace(':', '_');
             return (parsed.version() == 4 ? "v4_" : "v6_") + encoded + "_" + prefix;
         } catch (UnknownHostException e) {
             throw new IllegalArgumentException("CIDR 地址无法规范化", e);
         }
+    }
+
+    /**
+     * RFC 5952 风格小写压缩 IPv6（字节级运算，不使用字符串切分）。
+     * 仅最长全零段（长度 &gt;= 2 组）压缩为 {@code ::}，与 ViewDirectoryName
+     * 注释约定的目录名（如 {@code v6_2001_db8__32}）对齐；
+     * 实现在诊断目录 Ipv6Compact 10 例自测全 PASS 后平移。
+     */
+    static String compactIpv6(byte[] b) {
+        int[] groups = new int[8];
+        for (int i = 0; i < 8; i++) {
+            groups[i] = ((b[2 * i] & 0xFF) << 8) | (b[2 * i + 1] & 0xFF);
+        }
+        int bestStart = -1;
+        int bestLen = 0;
+        int curStart = -1;
+        int curLen = 0;
+        for (int i = 0; i < 8; i++) {
+            if (groups[i] == 0) {
+                if (curStart < 0) {
+                    curStart = i;
+                }
+                curLen++;
+            } else {
+                if (curLen > bestLen) {
+                    bestStart = curStart;
+                    bestLen = curLen;
+                }
+                curStart = -1;
+                curLen = 0;
+            }
+        }
+        if (curLen > bestLen) {
+            bestStart = curStart;
+            bestLen = curLen;
+        }
+        StringBuilder out = new StringBuilder();
+        if (bestLen < 2) {
+            for (int i = 0; i < 8; i++) {
+                if (i > 0) {
+                    out.append(':');
+                }
+                out.append(Integer.toHexString(groups[i]));
+            }
+            return out.toString();
+        }
+        for (int i = 0; i < bestStart; i++) {
+            if (out.length() > 0) {
+                out.append(':');
+            }
+            out.append(Integer.toHexString(groups[i]));
+        }
+        out.append("::");
+        int tail = bestStart + bestLen;
+        for (int i = tail; i < 8; i++) {
+            if (i > tail) {
+                out.append(':');
+            }
+            out.append(Integer.toHexString(groups[i]));
+        }
+        return out.toString();
     }
 
     /**
@@ -656,6 +777,52 @@ public final class ZoneFileEditor {
         return out.toString();
     }
 
+    /**
+     * TXT 记录的 character-string 序列化（写入前防御性校验）：
+     * <ul>
+     *   <li>总长度（UTF-8 字节）超过 {@link #TXT_MAX_TOTAL_BYTES} 时直接抛
+     *       {@link IllegalArgumentException}（{@code ZoneController} 转为 400）；</li>
+     *   <li>总长度不超过 {@link #TXT_MAX_STRING_BYTES} 时保持单串（行为与旧版一致）；</li>
+     *   <li>否则按 code point 边界切分为多个不超过 255 字节的串，{@link TXTRecord}
+     *       以 BIND 标准的 {@code "第一段" "第二段"} 多引号形态写盘（RFC 1035 §3.3.1
+     *       允许 TXT rdata 携带多个 character-string），读取侧 dnsjava 原生支持
+     *       round-trip。按 code point 累计 UTF-8 字节数切分，中文等多字节字符
+     *       不会被拆成半个字符。</li>
+     * </ul>
+     *
+     * @param raw 用户输入的 TXT 原始文本（可含外层引号与 BIND 转义）
+     * @return 非空的 character-string 序列
+     * @throws IllegalArgumentException 空内容或超出总长度上限
+     */
+    static List<String> txtStrings(String raw) {
+        String text = txtContent(raw);
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > TXT_MAX_TOTAL_BYTES) {
+            throw new IllegalArgumentException(
+                    "TXT 内容总长度 " + bytes.length + " 字节超过上限 " + TXT_MAX_TOTAL_BYTES);
+        }
+        if (bytes.length <= TXT_MAX_STRING_BYTES) {
+            return List.of(text);
+        }
+        List<String> parts = new ArrayList<>();
+        int start = 0;
+        int accumulated = 0;
+        for (int i = 0; i < text.length(); ) {
+            int codePoint = text.codePointAt(i);
+            int width = new String(Character.toChars(codePoint))
+                    .getBytes(StandardCharsets.UTF_8).length;
+            if (accumulated + width > TXT_MAX_STRING_BYTES) {
+                parts.add(text.substring(start, i));
+                start = i;
+                accumulated = 0;
+            }
+            accumulated += width;
+            i += Character.charCount(codePoint);
+        }
+        parts.add(text.substring(start));
+        return List.copyOf(parts);
+    }
+
     private static Name targetName(String value) throws IOException {
         String target = value.endsWith(".") ? value : value + ".";
         return Name.fromString(target);
@@ -666,11 +833,59 @@ public final class ZoneFileEditor {
         if (parsed == null || parsed.version() != version) {
             throw new IllegalArgumentException(version == 4 ? "非法 IPv4 地址" : "非法 IPv6 地址");
         }
+        if (version == 6 && isIpv4Compatible(parsed.bytes())) {
+            // RFC 4291 §2.5.5.1 已废弃 IPv4-compatible 形态，注册处必须丢弃，
+            // 否则同一逻辑地址会以 v4 / v6 两种身份进入视图匹配与应答编码。
+            throw new IllegalArgumentException(
+                    "非法 IPv6 地址：IPv4-compatible 形态（::x.x.x.x）已废弃，请使用点分 IPv4 或 ::ffff: 前缀: " + value);
+        }
         try {
             return InetAddress.getByAddress(parsed.bytes());
         } catch (UnknownHostException e) {
             throw new IllegalArgumentException("IP 地址无法转换", e);
         }
+    }
+
+    /** RFC 4291 特殊地址 ::1（不属于 IPv4-compatible 块，RFC 明示不受废弃条款影响）。 */
+    private static final byte[] IPV6_LOOPBACK = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    };
+
+    /**
+     * 是否属于已废弃的 IPv4-compatible 块（高 96 位全零且尾 32 位承载 IPv4）。
+     * 特殊地址 {@code ::}（全零）与 {@code ::1}（回环）按 RFC 不计入本块。
+     */
+    static boolean isIpv4Compatible(byte[] b) {
+        for (int i = 0; i < 12; i++) {
+            if (b[i] != 0) {
+                return false;
+            }
+        }
+        boolean allZeroTail = b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 0;
+        return !allZeroTail && !Arrays.equals(b, IPV6_LOOPBACK);
+    }
+
+    /**
+     * 新建记录缺省 TTL 取值：优先使用本区 SOA Minimum，无 SOA / 不可读 / 越界时
+     * 回退 {@link #DEFAULT_TTL}；本方法绝不抛异常（文件缺失与损坏由写路径统一报错）。
+     *
+     * @param file   zone 文件
+     * @param origin zone origin
+     * @return 缺省 TTL 秒数
+     */
+    public static int zoneDefaultTtl(Path file, Name origin) {
+        try {
+            for (Record record : read(file, origin)) {
+                if (record instanceof SOARecord soa) {
+                    long minimum = soa.getMinimum();
+                    return minimum >= 1 && minimum <= Integer.MAX_VALUE
+                            ? (int) minimum : DEFAULT_TTL;
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            return DEFAULT_TTL;
+        }
+        return DEFAULT_TTL;
     }
 
     private static String relativeName(Name owner, Name origin) {
@@ -691,7 +906,10 @@ public final class ZoneFileEditor {
             return a.getAddress().getHostAddress();
         }
         if (type == RecordType.AAAA && record instanceof AAAARecord a) {
-            return a.getAddress().getHostAddress();
+            // 与 ZoneFileParser.valueOf 同口径：IPv4-mapped 经 getHostAddress 退化为
+            // 点分 IPv4 文本会同时破坏应答编码与 PUT records 编辑回路，rdataToString
+            // 保留 ::ffff: 前缀形态（普通 v6 文本不变，IPv4 不回归）。
+            return a.rdataToString();
         }
         if (type == RecordType.CNAME && record instanceof CNAMERecord cname) {
             return normalizeName(cname.getTarget());

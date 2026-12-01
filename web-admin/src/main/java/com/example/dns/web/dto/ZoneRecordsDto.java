@@ -20,10 +20,20 @@ import java.util.List;
  * @param zoneName 区名
  * @param view     所属视图目录
  * @param records  记录列表（不可变）
+ * @param warnings 坏行警告（解析失败已跳过的记录描述，如外部导入的超长 TXT）；
+ *                 空列表表示全部记录均正常解析。警告只提示、不阻断——
+ *                 Zone 的读写接口绝不因个别毒化记录整体瘫痪
  */
-public record ZoneRecordsDto(String zoneName, String view, List<ZoneRecordDto> records) {
+public record ZoneRecordsDto(String zoneName, String view,
+                             List<ZoneRecordDto> records, List<String> warnings) {
 
     public ZoneRecordsDto {
         records = records == null ? List.of() : List.copyOf(records);
+        warnings = warnings == null ? List.of() : List.copyOf(warnings);
+    }
+
+    /** 兼容旧调用方：无警告的记录集。 */
+    public ZoneRecordsDto(String zoneName, String view, List<ZoneRecordDto> records) {
+        this(zoneName, view, records, List.of());
     }
 }

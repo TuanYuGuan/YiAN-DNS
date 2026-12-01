@@ -81,11 +81,14 @@ public final class WebAdminServer implements AdminServer {
     private final UpstreamStateResetter upstreamStateResetter;
     private final com.example.dns.storage.SqlitePersistenceService sqlitePersistence;
     private final Executor executor;
+    /** Zone 写锁注入（测试用）；null 时 start() 自建。 */
+    private final ReentrantLock zoneWriteLock;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
 
     private WebAdminServer(Builder builder) {
         this.bindAddress = builder.bindAddress;
+        this.zoneWriteLock = builder.zoneWriteLock;
         this.configManager = Objects.requireNonNull(builder.configManager, "configManager");
         this.metrics = Objects.requireNonNull(builder.metrics, "metrics");
         this.performanceMetrics = builder.performanceMetrics;
@@ -117,8 +120,15 @@ public final class WebAdminServer implements AdminServer {
         // SQLite 持久化服务（可为 null：未启用时审计注入自动跳过、查询接口 503）
         final com.example.dns.storage.AuditLogService auditLog =
                 sqlitePersistence == null ? null : sqlitePersistence.auditLog();
-        HttpRouter router = new HttpRouter(auth);
-        new AuthController(auth, auditLog).register(router);
+        // 安全事件审计过滤器：401（登录失败）/403（越权探测）/防刷告警写入审计 VIP 通道；
+        // 未启用持久化时为 null，全部埋点退化为无操作
+        final com.example.dns.web.auth.SecurityAuditFilter securityAudit =
+                auditLog == null ? null
+                        : new com.example.dns.web.auth.SecurityAuditFilter(auditLog, auth);
+        HttpRouter router = securityAudit == null
+                ? new HttpRouter(auth)
+                : new HttpRouter(auth, true, securityAudit);
+        new AuthController(auth, auditLog, securityAudit).register(router);
         new StatusController(configManager, auth, startedAtEpochMs,
                 true, bindAddress.getAddress().getHostAddress(), portOrNull(), cache).register(router);
         new QueryLogController(queryLog).register(router);
@@ -131,7 +141,7 @@ public final class WebAdminServer implements AdminServer {
         }
         new PluginController(plugins).register(router);
         new ConfigController(configManager, auth, auditLog).register(router);
-        new MetricsController(metrics, queryLog).register(router);
+        new MetricsController(metrics, queryLog, connectionTracker).register(router);
         new PerformanceMetricsController(performanceMetrics).register(router);
         new ConnectionsController(connectionTracker).register(router);
         new MaintenanceController(queryLog, metrics, performanceMetrics,
@@ -141,9 +151,12 @@ public final class WebAdminServer implements AdminServer {
         new UpstreamController(upstreamStateResetter).register(router);
         // 本地 Zone：状态查询 + .zone 文件上传（ZoneManager 为空时接口返回 503）
         // DDNS：Basic 鉴权动态更新 A/AAAA（与 ZoneController 共享同一把 Zone 写锁，防并发写同一文件）
-        ReentrantLock zoneWriteLock = new ReentrantLock();
-        new ZoneController(zoneManager, zoneWriteLock).register(router);
-        new DdnsController(zoneManager, configManager, zoneWriteLock).register(router);
+        // 写锁可注入（测试用）：占住注入锁即可端到端验证 503 SERVICE_BUSY 防死锁降级
+        ReentrantLock zoneWriteLock = this.zoneWriteLock != null
+                ? this.zoneWriteLock : new ReentrantLock();
+        new ZoneController(zoneManager, zoneWriteLock, auditLog, auth).register(router);
+        new DdnsController(zoneManager, configManager, zoneWriteLock,
+                auditLog, securityAudit).register(router);
         // 综合日志：操作/错误/运行/慢日志查询 + 运行时阈值设置（持久化未启用时 503）
         new LogQueryController(sqlitePersistence, auth).register(router);
         router.anonymous("GET", "/", this::dashboard);
@@ -259,6 +272,16 @@ public final class WebAdminServer implements AdminServer {
         private Runnable shutdownHandler;
         private UpstreamStateResetter upstreamStateResetter;
         private com.example.dns.storage.SqlitePersistenceService sqlitePersistence;
+        private ReentrantLock zoneWriteLock;
+
+        /**
+         * 注入 Zone 写锁（测试用）：缺省自建；注入后 ZoneController 与 DdnsController
+         * 共享该锁，测试占住它即可端到端验证 503 SERVICE_BUSY 防死锁降级。
+         */
+        public Builder zoneWriteLock(ReentrantLock value) {
+            this.zoneWriteLock = value;
+            return this;
+        }
 
         private Builder(InetSocketAddress bindAddress) {
             this.bindAddress = bindAddress;

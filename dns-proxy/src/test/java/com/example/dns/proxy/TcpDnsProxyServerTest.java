@@ -273,4 +273,143 @@ class TcpDnsProxyServerTest {
             }
         }
     }
+
+    // ===== Slowloris 防御（绝对存活时间 + 连接准入闸门）回归 =====
+
+    /**
+     * Test scenario: Slowloris 攻击者连接后只发 1 个字节（半截长度前缀）并保持——
+     * 绝对存活时间（maxRequestSeconds=1）到点必须强制断开，绝不允许"无限续命"。
+     */
+    @Test
+    void slowlorisHalfPrefixConnectionKilledByAbsoluteTimeout() throws Exception {
+        ConnectionsTracker tracker = new ConnectionsTracker();
+        TcpDnsProxyServer server = new TcpDnsProxyServer(
+                new InetSocketAddress("127.0.0.1", 0), handler(RESPONSE, false),
+                tracker, 1, null);
+        server.start();
+        try (Socket socket = connect(server)) {
+            socket.getOutputStream().write(new byte[] {0x00});
+            socket.getOutputStream().flush();
+
+            long startNanos = System.nanoTime();
+            socket.setSoTimeout(5_000);
+            int read = socket.getInputStream().read();
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+
+            assertEquals(-1, read, "慢速连接（半截报文不发完）必须在绝对时限后被服务端关闭");
+            assertTrue(elapsedMs < 2_500, "必须在 maxRequest 窗口附近断开而不是挂死: "
+                    + elapsedMs + "ms");
+            assertTrue(elapsedMs >= 500, "窗口未到点不得提前断开: " + elapsedMs + "ms");
+        } finally {
+            server.stop();
+        }
+    }
+
+    /**
+     * Test scenario: 连接准入闸门（单 IP 限额 2）——前两条连接占满后，
+     * 第三条连接必须被服务端立即关闭（进入下游计数之前拒绝）。
+     */
+    @Test
+    void perIpConnectionLimitRejectsExcessConnections() throws Exception {
+        ConnectionGuard guard = new ConnectionGuard(2, 100, null);
+        TcpDnsProxyServer server = new TcpDnsProxyServer(
+                new InetSocketAddress("127.0.0.1", 0), handler(RESPONSE, false),
+                null, 10, guard);
+        server.start();
+        Socket first = null;
+        Socket second = null;
+        try {
+            first = connect(server);
+            second = connect(server);
+            // 前两条连接保持打开（占用限额）
+            try (Socket third = connect(server)) {
+                third.setSoTimeout(3_000);
+                assertEquals(-1, third.getInputStream().read(),
+                        "超过单 IP 限额的第三条连接必须被立即拒绝关闭");
+            }
+        } finally {
+            closeQuietlySocket(first);
+            closeQuietlySocket(second);
+            server.stop();
+        }
+    }
+
+    /**
+     * Test scenario: 正常客户端 Keep-Alive 复用不受绝对时限误杀——
+     * 第一个报文完整收发后，空闲 1.5 秒（> maxRequestSeconds=1）再发第二个报文仍正常应答。
+     */
+    @Test
+    void keepAliveReuseNotKilledByAbsoluteTimeout() throws Exception {
+        TcpDnsProxyServer server = new TcpDnsProxyServer(
+                new InetSocketAddress("127.0.0.1", 0), handler(RESPONSE, false),
+                null, 1, null);
+        server.start();
+        try (Socket socket = connect(server)) {
+            writeQuery(socket, new byte[] {1, 2});
+            assertArrayEquals(RESPONSE, readResponse(socket), "首个报文必须正常应答");
+
+            Thread.sleep(1_500);
+            writeQuery(socket, new byte[] {3, 4});
+            assertArrayEquals(RESPONSE, readResponse(socket),
+                    "报文间隔超过绝对时限的 Keep-Alive 复用不得被误杀（IDLE 窗口语义）");
+        } finally {
+            server.stop();
+        }
+    }
+
+    /**
+     * Test scenario: MiMO 二阶修复回归——payload 字节滴灌续命（红队 PoC 实测 30.1s 存活）。
+     * 攻击者快速发长度前缀后每 150ms 喂 1 字节 payload：旧实现 readFully 只在 payload
+     * 开始时设一次 soTimeout，内部逐字节读每次都在窗口内返回，绝对死线形同虚设；
+     * 修复后每次 read 前重算 remaining，死线（2s）到点立即强杀。
+     */
+    @Test
+    void slowPayloadByteDripKilledByAbsoluteDeadline() throws Exception {
+        TcpDnsProxyServer server = new TcpDnsProxyServer(
+                new InetSocketAddress("127.0.0.1", 0), handler(RESPONSE, false),
+                null, 2, null);
+        server.start();
+        try (Socket socket = connect(server)) {
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            // 快速发长度前缀（payload 声明 40 字节），随后每 150ms 喂 1 字节
+            out.writeShort(40);
+            out.flush();
+            long startNanos = System.nanoTime();
+            socket.setSoTimeout(6_000);
+            for (int i = 0; i < 40; i++) {
+                try {
+                    out.write(0x41);
+                    out.flush();
+                } catch (IOException brokenPipe) {
+                    break; // 服务端已强杀连接（预期），继续写会断管
+                }
+                Thread.sleep(150);
+            }
+            int read;
+            try {
+                read = socket.getInputStream().read();
+            } catch (java.net.SocketException killed) {
+                // Windows 特性：服务端强杀后客户端仍在对端已关闭的 socket 上滴灌写入，
+                // 触发 RST 后读表现为"软件中止已建立的连接"（SocketException）而非 EOF——
+                // 该异常本身就是强杀达成的证据，与 EOF 语义等价
+                read = -1;
+            }
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+
+            assertEquals(-1, read, "payload 字节滴灌必须在绝对死线（2s）后被强杀断开");
+            assertTrue(elapsedMs >= 1_500 && elapsedMs < 4_500,
+                    "必须在绝对死线附近断开（而非拖满 6s 滴灌周期）: " + elapsedMs + "ms");
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void closeQuietlySocket(Socket socket) {
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
 }

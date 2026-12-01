@@ -53,6 +53,8 @@ public final class ZoneFileParser {
     public static final long MAX_FILE_BYTES = 32L * 1024 * 1024;
     /** 单个文件记录条数上限：50 万。 */
     public static final int MAX_RECORDS = 500_000;
+    /** 容错解析允许的连续坏行上限：超过说明文件整体损坏，中止解析防死循环。 */
+    static final int MAX_CONSECUTIVE_BAD_LINES = 256;
     private static final String ZONE_SUFFIX = ".zone";
 
     /**
@@ -93,8 +95,27 @@ public final class ZoneFileParser {
              InputStream in = new BufferedInputStream(raw);
              Master master = new Master(in, initialOrigin, -1)) {
             master.disableIncludes();
-            Record record;
-            while ((record = master.nextRecord()) != null) {
+            int consecutiveBadLines = 0;
+            while (true) {
+                Record record;
+                try {
+                    record = master.nextRecord();
+                } catch (TextParseException e) {
+                    // 单行毒化（如超长 TXT 单串 > 255 字节）跳过该行继续：
+                    // 绝不允许一条坏记录清空整个 Zone 导致全域 NXDOMAIN（rcode=3）。
+                    // 连续坏行超限说明文件整体损坏而非单点问题，中止解析防死循环。
+                    if (++consecutiveBadLines > MAX_CONSECUTIVE_BAD_LINES) {
+                        problems.add("连续解析错误超过 " + MAX_CONSECUTIVE_BAD_LINES
+                                + " 行，中止解析该文件: " + e.getMessage());
+                        break;
+                    }
+                    problems.add("记录解析失败已跳过: " + e.getMessage());
+                    continue;
+                }
+                consecutiveBadLines = 0;
+                if (record == null) {
+                    break;
+                }
                 if (records.size() >= MAX_RECORDS) {
                     problems.add("记录数超过 " + MAX_RECORDS + " 条上限，后续记录已忽略");
                     break;
@@ -124,7 +145,7 @@ public final class ZoneFileParser {
                         valueOf(record, type)));
             }
         } catch (IOException | RuntimeException e) {
-            // 语法错误/读错误：整文件失败，避免半区数据污染权威视图
+            // 磁盘 IO / 非语法类异常仍整文件失败，避免半区数据污染权威视图
             problems.add("解析失败: " + e.getMessage());
             return new ParsedZoneFile(derived, List.of(), problems);
         }
@@ -178,7 +199,11 @@ public final class ZoneFileParser {
             return a.getAddress().getHostAddress();
         }
         if (type == RecordType.AAAA && record instanceof AAAARecord aaaa) {
-            return aaaa.getAddress().getHostAddress();
+            // IPv4-mapped（::ffff:a.b.c.d）经 getAddress().getHostAddress() 会退化为
+            // 点分 IPv4 文本（类型仍是 AAAA），导致编码层 Record.fromString(AAAA, …)
+            // 必抛、权威应答静默丢记录；rdataToString 保留 dnsjava 可无损回读形态，
+            // 普通 IPv6 输出文本与旧实现逐字符一致（实测），IPv4 路径零影响。
+            return aaaa.rdataToString();
         }
         if (type == RecordType.CNAME && record instanceof CNAMERecord cname) {
             return normalizeName(cname.getTarget());

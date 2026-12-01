@@ -35,7 +35,13 @@ public final class MetricsController {
             "dns.query.total", "dns.query.blocked", "dns.query.rewritten",
             "dns.query.cache.hit", "dns.query.dropped", "dns.query.filter.allow",
             "dns.query.filter.respond", "dns.response.dropped",
-            "dns.upstream.queries", "dns.upstream.failures");
+            "dns.upstream.queries", "dns.upstream.failures",
+            // 审计 VIP 队列累计丢弃数：等保合规指标，>0 即应触发 Prometheus 告警
+            //（由 AuditLogService 丢弃回调经 dns-proxy 装配桥接到 MetricsRegistry）
+            "dns.audit.dropped_total",
+            // 连接准入闸门（Slowloris/连接耗尽防御）：拒绝与强杀累计，
+            // dns.connections.active 为 gauge 型瞬时值，从 ConnectionsTracker 读出后并入 counters
+            "dns.connections.rejected", "dns.connections.slowloris_killed");
 
     private static final List<ProtocolCounter> PROTOCOLS = List.of(
             new ProtocolCounter("UDP", "UDP"),
@@ -50,10 +56,18 @@ public final class MetricsController {
 
     private final MetricsRegistry metrics;
     private final QueryLogService queryLog;
+    /** 各协议活跃连接追踪（TCP/DoT/DoH open/close 成对）；null 时 active 恒 0。 */
+    private final com.example.dns.metrics.ConnectionsTracker connections;
 
     public MetricsController(MetricsRegistry metrics, QueryLogService queryLog) {
+        this(metrics, queryLog, null);
+    }
+
+    public MetricsController(MetricsRegistry metrics, QueryLogService queryLog,
+                             com.example.dns.metrics.ConnectionsTracker connections) {
         this.metrics = metrics;
         this.queryLog = queryLog;
+        this.connections = connections;
     }
 
     public void register(HttpRouter router) {
@@ -65,6 +79,10 @@ public final class MetricsController {
         for (String name : KNOWN_COUNTERS) {
             counters.put(name, metrics.getCounterValue(name));
         }
+        // dns.connections.active 是 gauge 型瞬时值（当前活跃连接总数），
+        // 从 ConnectionsTracker 读出后并入 counters 快照统一下发
+        counters.put("dns.connections.active",
+                connections == null ? 0L : connections.totalActive());
         double avgLatency = 0.0;
         double qps = 0.0;
         double upstreamAvgLatencyMs = 0.0;

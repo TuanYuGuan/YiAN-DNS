@@ -48,7 +48,7 @@ class ZoneFileParserTest {
     }
 
     @Test
-    void 语法错误不抛出且整文件兜底(@TempDir Path dir) throws Exception {
+    void 单行毒化跳过且其余记录保留(@TempDir Path dir) throws Exception {
         String broken = """
                 $TTL 3600
                 $ORIGIN example.com.
@@ -57,9 +57,34 @@ class ZoneFileParserTest {
                 """;
         ParsedZoneFile parsed = ZoneTestSupport.parse(dir, "example.com.zone", broken);
 
-        assertFalse(parsed.usable());
-        assertTrue(parsed.records().isEmpty());
-        assertFalse(parsed.problems().isEmpty());
+        // 2026-12-01 超长 TXT 毒化修复：单行解析失败跳过该行并记 problems，
+        // 其余记录照常服务；不再整文件失败清空整个 Zone（全域 NXDOMAIN 锁死）。
+        assertTrue(parsed.usable());
+        assertEquals(1, parsed.records().size());
+        assertEquals(RecordType.A, parsed.records().get(0).type());
+        assertEquals("www.example.com", parsed.records().get(0).owner());
+        assertTrue(parsed.problems().stream().anyMatch(p -> p.contains("解析失败已跳过")));
+    }
+
+    @Test
+    void 超长TXT坏行跳过且其余记录保留(@TempDir Path dir) throws Exception {
+        // 单 character-string 300 字节：RFC 1035 §3.3.1 上限 255，dnsjava 解析必抛
+        String oversized = "x".repeat(300);
+        String zone = "$TTL 3600\n"
+                + "$ORIGIN example.com.\n"
+                + "@ IN SOA ns1.example.com. admin.example.com. ( 1 3600 600 86400 300 )\n"
+                + "bad IN TXT \"" + oversized + "\"\n"
+                + "good IN A 192.0.2.10\n";
+        ParsedZoneFile parsed = ZoneTestSupport.parse(dir, "example.com.zone", zone);
+
+        assertTrue(parsed.usable(), "坏行不得清空整个 Zone");
+        assertTrue(parsed.records().stream().anyMatch(r ->
+                r.type() == RecordType.A && r.owner().equals("good.example.com")),
+                "坏行之后的记录必须保留");
+        assertTrue(parsed.records().stream().noneMatch(r -> r.type() == RecordType.TXT),
+                "毒化 TXT 必须被跳过");
+        assertTrue(parsed.problems().stream().anyMatch(p -> p.contains("解析失败已跳过")),
+                "必须记录坏行警告");
     }
 
     @Test

@@ -13,8 +13,11 @@
 package com.example.dns.web.controller;
 
 import com.example.dns.config.DnsConfigManager;
+import com.example.dns.storage.AuditLogService;
+import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
+import com.example.dns.web.http.ServiceBusyException;
 import com.example.dns.web.zone.ZoneFileEditor;
 import com.example.dns.zone.IpAddress;
 import com.example.dns.zone.ViewDirectoryName;
@@ -38,6 +41,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 
@@ -69,10 +73,16 @@ import java.util.stream.Stream;
 public final class DdnsController {
 
     private static final String ZONE_SUFFIX = ".zone";
+    /** Zone 写锁超时秒数：持锁线程磁盘 I/O 卡死时快速失败降级，防管理面假死。 */
+    private static final long WRITE_LOCK_TIMEOUT_SECONDS = 3;
 
     private final ZoneManager zoneManager;
     private final DnsConfigManager configManager;
     private final ReentrantLock writeLock;
+    /** 审计 VIP 通道（可为 null：未启用 SQLite 持久化时跳过审计）。 */
+    private final AuditLogService auditLog;
+    /** 安全事件审计过滤器（可为 null）：Basic 鉴权失败经此写入 LOGIN_FAILED + 防刷计数。 */
+    private final SecurityAuditFilter securityAudit;
 
     /**
      * @param zoneManager   本地 Zone 管理器；null 表示功能未启用，接口返回 503
@@ -81,9 +91,26 @@ public final class DdnsController {
      */
     public DdnsController(ZoneManager zoneManager, DnsConfigManager configManager,
                           ReentrantLock writeLock) {
+        this(zoneManager, configManager, writeLock, null, null);
+    }
+
+    /**
+     * 带审计注入的完整构造器。
+     *
+     * @param zoneManager   本地 Zone 管理器；null 表示功能未启用，接口返回 503
+     * @param configManager 配置管理器（动态读取 Web 管理员凭据）
+     * @param writeLock     与 {@link ZoneController} 共享的 Zone 写锁
+     * @param auditLog      审计 VIP 通道；null 时跳过 DDNS_UPDATE 审计（未启用持久化）
+     * @param securityAudit 安全事件审计过滤器；null 时 Basic 401 不写 LOGIN_FAILED/防刷
+     */
+    public DdnsController(ZoneManager zoneManager, DnsConfigManager configManager,
+                          ReentrantLock writeLock, AuditLogService auditLog,
+                          SecurityAuditFilter securityAudit) {
         this.zoneManager = zoneManager;
         this.configManager = Objects.requireNonNull(configManager, "configManager");
         this.writeLock = Objects.requireNonNull(writeLock, "writeLock");
+        this.auditLog = auditLog;
+        this.securityAudit = securityAudit;
     }
 
     /** 注册路由（Basic 鉴权在本 Controller 内处理，不走 HttpRouter 的 Bearer 会话）。 */
@@ -135,13 +162,27 @@ public final class DdnsController {
         try {
             Name origin = Name.fromString(target.origin() + ".");
             Name owner = Name.fromString(domain + ".");
-            writeLock.lock();
+            // 写锁带超时获取：与 ZoneController.withWriteLock 同款防死锁降级，
+            // 持锁线程因磁盘 I/O 卡死时 DDNS 快速失败 503，绝不无限期排队。
+            boolean acquired;
+            try {
+                acquired = writeLock.tryLock(WRITE_LOCK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ServiceBusyException("系统正忙，请稍后重试");
+            }
+            if (!acquired) {
+                throw new ServiceBusyException("系统正忙，请稍后重试");
+            }
             try {
                 ZoneFileEditor.updateAddressRecord(target.file(), origin, owner, address);
                 zoneManager.reload();
             } finally {
                 writeLock.unlock();
             }
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
+            return;
         } catch (NoSuchElementException e) {
             respondError(exchange, 403, "RECORD_NOT_PERMITTED",
                     "只允许更新已存在的 A/AAAA 记录: " + e.getMessage());
@@ -153,19 +194,41 @@ public final class DdnsController {
             respondError(exchange, 400, "INVALID_RECORD_UPDATE", e.getMessage());
             return;
         } catch (NoSuchFileException e) {
-            respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 文件不存在: " + e.getMessage());
+            // 404 脱敏：NoSuchFileException.getMessage() 就是服务器绝对路径，绝不回显
+            respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 文件不存在");
             return;
         } catch (IOException e) {
-            respondError(exchange, 500, "DDNS_UPDATE_FAILED",
-                    "更新 Zone 记录失败: " + e.getMessage());
+            respondError(exchange, 500, "DDNS_UPDATE_FAILED", "更新 Zone 记录失败("
+                    + e.getClass().getSimpleName() + ")");
             return;
         }
+        // 等保审计：DDNS 修改成功必须留痕（此前动态解析被篡改后 audit_logs 无任何记录，
+        // 攻击者可无痕改写 A/AAAA——现在写 DDNS_UPDATE 到审计 VIP 通道，异步落库）
+        auditSuccess(exchange, domain, ipText, view, target.origin());
         HttpRouter.respondJson(exchange, 200, Map.of(
                 "status", "success",
                 "domain", domain,
                 "ip", ipText,
                 "view", view,
                 "zone", target.origin()));
+    }
+
+    /**
+     * 记录 DDNS_UPDATE 审计（非阻塞 offer，绝不拖慢响应）：
+     * {@code user=管理员账号, clientIp=请求来源, action=DDNS_UPDATE,
+     * target=域名, detail="Domain: xxx, IP: x.x.x.x, View: default, Zone: xxx"}。
+     * 凭据与密码绝不写入任何字段。
+     */
+    private void auditSuccess(HttpExchange exchange, String domain,
+                              String ipText, String view, String zoneOrigin) {
+        if (auditLog == null) {
+            return;
+        }
+        String username = configManager.current().web().adminUsername();
+        String clientIp = SecurityAuditFilter.clientIpOf(exchange);
+        auditLog.record(username, clientIp, "DDNS_UPDATE", domain,
+                "Domain: " + domain + ", IP: " + ipText + ", View: " + view
+                        + ", Zone: " + zoneOrigin);
     }
 
     /**
@@ -241,6 +304,13 @@ public final class DdnsController {
                     && constantTimeEquals(web.adminPassword(), credentials[1])) {
                 return true;
             }
+        }
+        if (securityAudit != null) {
+            // 等保审计：Basic 401 写入 LOGIN_FAILED（只记尝试的用户名，绝不记密码），
+            // 并累计同 IP 失败次数——DDNS 端点是暴力破解的经典目标
+            securityAudit.onLoginFailed(exchange,
+                    credentials == null ? null : credentials[0],
+                    "Basic 鉴权失败（凭据缺失或密码错误）");
         }
         exchange.getResponseHeaders().add("WWW-Authenticate", "Basic realm=\"YiANDNS\"");
         HttpRouter.respondJson(exchange, 401, ApiError.of("UNAUTHORIZED", "Basic 鉴权失败"));

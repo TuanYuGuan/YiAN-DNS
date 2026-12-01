@@ -13,6 +13,7 @@
 package com.example.dns.web.http;
 
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -56,14 +57,31 @@ public final class HttpRouter {
     private final List<TemplateRoute> templateRoutes = new CopyOnWriteArrayList<>();
     private final AuthService auth;
     private final boolean devCors;
+    /**
+     * 安全事件审计过滤器（可为 null：未启用 SQLite 持久化时无审计）。
+     * 负责把路由层的 401（Bearer 校验失败）与 403（业务越权拒绝）写入审计 VIP 通道。
+     */
+    private final SecurityAuditFilter securityAudit;
 
     public HttpRouter(AuthService auth) {
         this(auth, true);
     }
 
     public HttpRouter(AuthService auth, boolean devCors) {
+        this(auth, devCors, null);
+    }
+
+    /**
+     * 带安全审计的构造器。
+     *
+     * @param auth          认证服务
+     * @param devCors       是否开启开发态 CORS
+     * @param securityAudit 安全事件审计过滤器；null 时行为与旧构造器完全一致
+     */
+    public HttpRouter(AuthService auth, boolean devCors, SecurityAuditFilter securityAudit) {
         this.auth = auth;
         this.devCors = devCors;
+        this.securityAudit = securityAudit;
     }
 
     public HttpRouter get(String path, Handler handler) {
@@ -163,6 +181,11 @@ public final class HttpRouter {
                 return;
             }
             if (route.requiresAuth() && !isAuthorized(exchange)) {
+                // 等保审计：Bearer 缺失/失效的 401 必须留痕（暴力破解探测的常见信号）
+                if (securityAudit != null) {
+                    securityAudit.onLoginFailed(exchange, null,
+                            "Bearer 令牌缺失或无效（requiresAuth 路由）");
+                }
                 respondJson(exchange, 401, ApiError.of("UNAUTHORIZED",
                         "未登录或 token 已过期"));
                 return;
@@ -172,8 +195,24 @@ public final class HttpRouter {
                 params.putAll(pathParams); // 路径参数优先，覆盖同名 query 参数
             }
             route.handler().handle(exchange, params);
+            // 等保审计：处理器返回后检查响应码，403（越权探测/业务拒绝）写入审计
+            if (securityAudit != null) {
+                securityAudit.afterHandler(exchange);
+            }
+        } catch (ServiceBusyException e) {
+            // 写锁竞争超时的统一兜底（各 Controller 正常应已捕获映射 503）：
+            // 漏 catch 到这里时同样按 503 降级，绝不让管理面请求假死挂起
+            respondJson(exchange, 503, ApiError.of("SERVICE_BUSY",
+                    e.getMessage() == null ? "系统正忙，请稍后重试" : e.getMessage()));
         } catch (Exception e) {
-            respondJson(exchange, 500, ApiError.of("INTERNAL_ERROR", e.getClass().getSimpleName() + ": " + e.getMessage()));
+            // 500 兜底脱敏（信息泄露红线）：异常 getMessage() 可能回显文件系统绝对
+            // 路径（如 ENAMETOOLONG 的 FileSystemException），绝不下发前端；
+            // 详细堆栈只写本地 ERROR 日志
+            System.err.println("[ERROR] 未处理异常 " + exchange.getRequestURI().getPath()
+                    + ": " + e);
+            e.printStackTrace(System.err);
+            respondJson(exchange, 500,
+                    ApiError.of("INTERNAL_ERROR", e.getClass().getSimpleName()));
         } finally {
             exchange.close();
         }

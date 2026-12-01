@@ -12,7 +12,9 @@
 
 package com.example.dns.proxy.secure;
 
+import com.example.dns.config.DnsConfig;
 import com.example.dns.metrics.ConnectionsTracker;
+import com.example.dns.proxy.ConnectionGuard;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.DnsServerHandler;
 import com.example.dns.proxy.ListenBinding;
@@ -48,6 +50,7 @@ import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
 import io.netty.handler.codec.http2.Http2FrameCodec;
 import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
+import io.netty.handler.codec.http2.Http2Settings;
 import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2HeadersFrame;
 import io.netty.handler.codec.http2.Http2MultiplexHandler;
@@ -72,6 +75,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -101,12 +105,24 @@ public final class DoHServer implements SecureDnsServer {
             Set.of(ApplicationProtocolNames.HTTP_2, ApplicationProtocolNames.HTTP_1_1);
     private static final AttributeKey<String> ALPN_NO_COMMON_PROTOCOL =
             AttributeKey.valueOf("doh.alpn.noCommonProtocol");
+    /**
+     * 单条 HTTP/2 连接最大并发流数（RFC 7540 §5.1.2 SETTINGS_MAX_CONCURRENT_STREAMS）：
+     * 防止单个连接同时开启无数 Stream 挂起耗尽流表（Slowloris 的 HTTP/2 变体）。
+     */
+    public static final int DEFAULT_MAX_CONCURRENT_STREAMS = 100;
 
     private final InetSocketAddress bindAddress;
     private final DnsServerHandler handler;
     private final TlsMaterial tlsMaterial;
     private final String path;
     private final int idleSeconds;
+    /**
+     * 绝对存活时间（秒，{@code server.maxRequestTime}，默认 10）：单 Stream 从开启到
+     * 收齐请求（含 Body）的时限，超时 RST_STREAM 该流但不关闭整条 HTTP/2 连接。
+     */
+    private final int maxRequestSeconds;
+    /** 连接准入闸门（单 IP/全局并发限流）；null 时跳过频控（测试/嵌入兼容）。 */
+    private final ConnectionGuard connectionGuard;
     private final ConnectionsTracker connections;
     private final PredictiveVirtualThreadGuard guard;
     /** DoH 数据面闸门拒绝累计计数（无锁，跨连接/stream 共享，热路径只递增）。 */
@@ -152,6 +168,15 @@ public final class DoHServer implements SecureDnsServer {
                 minTlsVersion, guard);
     }
 
+    /** Slowloris 防御便捷构造：默认空闲超时 + 流级绝对超时 + 连接准入闸门（生产装配入口）。 */
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, ConnectionsTracker connections,
+                     String minTlsVersion, PredictiveVirtualThreadGuard guard,
+                     int maxRequestSeconds, ConnectionGuard connectionGuard) {
+        this(bindAddress, handler, tlsMaterial, path, DEFAULT_IDLE_SECONDS, connections,
+                minTlsVersion, guard, maxRequestSeconds, connectionGuard);
+    }
+
     public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
                      ConnectionsTracker connections) {
@@ -173,11 +198,30 @@ public final class DoHServer implements SecureDnsServer {
                      TlsMaterial tlsMaterial, String path, int idleSeconds,
                      ConnectionsTracker connections, String minTlsVersion,
                      PredictiveVirtualThreadGuard guard) {
+        this(bindAddress, handler, tlsMaterial, path, idleSeconds, connections, minTlsVersion,
+                guard, DnsConfig.ServerConfig.DEFAULT_MAX_REQUEST_TIME_SECONDS, null);
+    }
+
+    /**
+     * Slowloris 防御全参构造器：在预测性闸门之外启用 HTTP/2 流级绝对超时与
+     * 连接准入闸门（单 IP/全局并发限流），参数均可注入便于测试。
+     *
+     * @param maxRequestSeconds 单 Stream 绝对存活时间（秒）；非正数回退默认 10 秒
+     * @param connectionGuard   连接准入闸门；null 时跳过频控
+     */
+    public DoHServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, String path, int idleSeconds,
+                     ConnectionsTracker connections, String minTlsVersion,
+                     PredictiveVirtualThreadGuard guard,
+                     int maxRequestSeconds, ConnectionGuard connectionGuard) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.path = normalizePath(path);
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
+        this.maxRequestSeconds = maxRequestSeconds <= 0
+                ? DnsConfig.ServerConfig.DEFAULT_MAX_REQUEST_TIME_SECONDS : maxRequestSeconds;
+        this.connectionGuard = connectionGuard;
         this.connections = connections;
         this.guard = guard;
         this.minTlsVersion = TlsPolicy.normalize(
@@ -211,15 +255,21 @@ public final class DoHServer implements SecureDnsServer {
                                 // 握手后由 ApplicationProtocolNegotiationHandler 记录告警并关闭，避免静默丢弃。
                                 .addLast("ssl", newAlpnSslHandler(sslContext, channel))
                                 .addLast("tlsLogger", new TlsHandshakeLogger("DoH"))
-                                .addLast("connTracker", new ConnectionTrackingHandler(connections))
+                                .addLast("connTracker", new ConnectionTrackingHandler(
+                                        connections, connectionGuard))
                                 .addLast("idle", new IdleStateHandler(idleSeconds, 0, 0))
                                 .addLast("idleCloser", new IdleCloserHandler())
                                 .addLast(new ApplicationProtocolNegotiationHandler(ApplicationProtocolNames.HTTP_1_1) {
                                     @Override
                                     protected void configurePipeline(ChannelHandlerContext ctx, String protocol) {
                                         if (ApplicationProtocolNames.HTTP_2.equals(protocol)) {
+                                            // maxConcurrentStreams：服务端 SETTINGS 显式限制单连接
+                                            // 并发流数（默认 100），杜绝单连接无限开流挂起
                                             ctx.pipeline().addLast("http2",
-                                                    Http2FrameCodecBuilder.forServer().build());
+                                                    Http2FrameCodecBuilder.forServer()
+                                                            .initialSettings(Http2Settings.defaultSettings()
+                                                                    .maxConcurrentStreams(DEFAULT_MAX_CONCURRENT_STREAMS))
+                                                            .build());
                                             ctx.pipeline().addLast("multiplex", new Http2MultiplexHandler(
                                                     new ChannelInitializer<Channel>() {
                                                         @Override
@@ -227,7 +277,9 @@ public final class DoHServer implements SecureDnsServer {
                                                             streamChannel.pipeline().addLast(
                                                                     new DoHStreamHandler(handler, path,
                                                                             queryExecutor, guard,
-                                                                            rejectedQueries));
+                                                                            rejectedQueries,
+                                                                            maxRequestSeconds * 1000L,
+                                                                            connectionGuard));
                                                         }
                                                     }));
                                             // 连接级 HTTP/2 异常（如 preface 非法）记录限流日志后关闭，避免 Netty 尾部堆栈刷屏
@@ -247,6 +299,25 @@ public final class DoHServer implements SecureDnsServer {
                                             // HTTP/1.1（含未协商 ALPN 的客户端）：RFC 8484 允许 HTTP/1.1 与 HTTP/2
                                             ctx.pipeline().addLast(new HttpServerCodec());
                                             ctx.pipeline().addLast(new HttpObjectAggregator(MAX_MESSAGE_LENGTH + 8192));
+                                            // MiMO 二阶修复：HTTP/1.1 绝对超时守卫。挂载点说明：
+                                            // ①必须在 HttpObjectAggregator 之后——只有聚合完成的
+                                            //   完整请求才会传播到本守卫，半截 Header 不会触发任何
+                                            //   窗口重置，10 秒内发不完 Headers 即 ctx.close()
+                                            //   （堵死"半截 Header 挂死连接"，IdleStateHandler 30s
+                                            //   空闲语义无法覆盖该攻击）；挂载发生在 TLS/ALPN 协商
+                                            //   完成之后（configurePipeline 回调），弱网下的正常握手
+                                            //   绝不被误杀（任务红线达成）；
+                                            // ②HTTP/2 路径不需要本守卫：DoHStreamHandler 的流级
+                                            //   绝对超时（10s，流开启即计时，Headers 迟到同样 RST）
+                                            //   已覆盖，且 Netty 约束 Http2MultiplexHandler 必须紧跟
+                                            //   Http2FrameCodec，连接级无法插入感知流帧的 handler；
+                                            // ③guard 传 null：连接级准入由上游 ConnectionTrackingHandler
+                                            //   统一管理，避免重复计数。
+                                            ctx.pipeline().addLast("h1AbsoluteTimeout",
+                                                    new AbsoluteTimeoutHandler("DoH-H1",
+                                                            maxRequestSeconds * 1000L,
+                                                            AbsoluteTimeoutHandler.DEFAULT_FRAME_GAP_MILLIS,
+                                                            null));
                                             ctx.pipeline().addLast(new DoHHttp1Handler(handler, path, queryExecutor, guard,
                                                     rejectedQueries));
                                             return;
@@ -415,17 +486,28 @@ public final class DoHServer implements SecureDnsServer {
         }
     }
 
-    /** TCP 连接级活跃数追踪：channelActive/Inactive 对应一条客户端 TLS 连接的开与关。 */
+    /** TCP 连接级活跃数追踪 + 连接准入闸门：channelActive/Inactive 对应一条客户端 TLS 连接的开与关。 */
     private static final class ConnectionTrackingHandler extends ChannelInboundHandlerAdapter {
 
         private final ConnectionsTracker connections;
+        private final ConnectionGuard connectionGuard;
 
-        ConnectionTrackingHandler(ConnectionsTracker connections) {
+        ConnectionTrackingHandler(ConnectionsTracker connections, ConnectionGuard connectionGuard) {
             this.connections = connections;
+            this.connectionGuard = connectionGuard;
         }
 
         @Override
         public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            // 连接准入闸门：单 IP/全局超限拒绝——不向下游传播 active，
+            // 下游连接计数不登记，随 ctx.close() 直接回收
+            if (connectionGuard != null
+                    && ctx.channel().remoteAddress() instanceof InetSocketAddress address) {
+                if (!connectionGuard.tryAccept(address.getAddress().getHostAddress(), "DoH")) {
+                    ctx.close();
+                    return;
+                }
+            }
             if (connections != null) {
                 connections.open("DoH");
             }
@@ -436,6 +518,10 @@ public final class DoHServer implements SecureDnsServer {
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
             if (connections != null) {
                 connections.close("DoH");
+            }
+            if (connectionGuard != null
+                    && ctx.channel().remoteAddress() instanceof InetSocketAddress address) {
+                connectionGuard.release(address.getAddress().getHostAddress());
             }
             super.channelInactive(ctx);
         }
@@ -454,19 +540,66 @@ public final class DoHServer implements SecureDnsServer {
         private final ExecutorService executor;
         private final PredictiveVirtualThreadGuard guard;
         private final AtomicLong rejectedQueries;
+        /** 单 Stream 绝对存活时间（毫秒）：超时 RST_STREAM 该流，连接保留。 */
+        private final long maxRequestMillis;
+        private final ConnectionGuard connectionGuard;
 
+        /** 流级绝对超时任务：Netty 原生 schedule，绝不 Thread.sleep 轮询。 */
+        private ScheduledFuture<?> streamKillTask;
+        private String clientIp;
 
         private boolean bodyExpected;
         private boolean completed;
         private ByteBuf bodyBuffer;
 
         DoHStreamHandler(DnsServerHandler handler, String path, ExecutorService executor,
-                         PredictiveVirtualThreadGuard guard, AtomicLong rejectedQueries) {
+                         PredictiveVirtualThreadGuard guard, AtomicLong rejectedQueries,
+                         long maxRequestMillis, ConnectionGuard connectionGuard) {
             this.handler = handler;
             this.path = path;
             this.executor = executor;
             this.guard = guard;
             this.rejectedQueries = rejectedQueries;
+            this.maxRequestMillis = maxRequestMillis;
+            this.connectionGuard = connectionGuard;
+        }
+
+        @Override
+        public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            // 流开启即进入绝对存活窗口：10 秒内必须收齐完整请求（含 Body），
+            // 否则 RST_STREAM 该流——不关闭整条 HTTP/2 连接（不误杀正常浏览器）
+            if (ctx.channel().parent() != null
+                    && ctx.channel().parent().remoteAddress() instanceof InetSocketAddress address) {
+                clientIp = address.getAddress().getHostAddress();
+            }
+            scheduleStreamKill(ctx);
+            super.channelActive(ctx);
+        }
+
+        /** 开启（或重置）本流的绝对超时窗口。 */
+        private void scheduleStreamKill(ChannelHandlerContext ctx) {
+            cancelStreamTimeout();
+            streamKillTask = ctx.executor().schedule(
+                    () -> killStream(ctx), maxRequestMillis, TimeUnit.MILLISECONDS);
+        }
+
+        private void cancelStreamTimeout() {
+            if (streamKillTask != null) {
+                streamKillTask.cancel(false);
+                streamKillTask = null;
+            }
+        }
+
+        /** 流级绝对超时命中：RST_STREAM（关闭 stream channel 由 Http2MultiplexHandler 转为 RST），连接不断。 */
+        private void killStream(ChannelHandlerContext ctx) {
+            if (completed) {
+                return;
+            }
+            if (connectionGuard != null) {
+                connectionGuard.slowlorisKilled(clientIp, "DoH",
+                        maxRequestMillis / 1000 + " 秒内未收齐请求（流级绝对超时）");
+            }
+            ctx.close();
         }
 
         @Override
@@ -608,6 +741,7 @@ public final class DoHServer implements SecureDnsServer {
                 return;
             }
             completed = true;
+            cancelStreamTimeout();
             Http2Headers headers = new DefaultHttp2Headers()
                     .status(HttpResponseStatus.OK.codeAsText())
                     .set(HttpHeaderNames.CONTENT_TYPE, DNS_MEDIA_TYPE)
@@ -619,6 +753,7 @@ public final class DoHServer implements SecureDnsServer {
 
         private void completeWithStatus(ChannelHandlerContext ctx, HttpResponseStatus status) {
             completed = true;
+            cancelStreamTimeout();
             Http2Headers headers = new DefaultHttp2Headers()
                     .status(status.codeAsText())
                     .set(HttpHeaderNames.CONTENT_LENGTH, "0");
@@ -627,6 +762,7 @@ public final class DoHServer implements SecureDnsServer {
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            cancelStreamTimeout();
             releaseBody();
             super.channelInactive(ctx);
         }

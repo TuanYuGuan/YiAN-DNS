@@ -595,6 +595,13 @@ async function loadRecords() {
   try {
     const data = await fetchZoneRecords(zone.view, zone.name)
     records.value = Array.isArray(data?.records) ? data.records : []
+    // 坏行警告：后端容错跳过解析失败的记录（如外部导入的超长 TXT）后，
+    // 在前端显式提示剩余记录可能不完整，绝不静默
+    const warnings = Array.isArray(data?.warnings) ? data.warnings : []
+    if (warnings.length > 0) {
+      ElMessage.warning('已跳过 ' + warnings.length
+        + ' 条解析失败的记录: ' + warnings[0])
+    }
   } catch (e) {
     records.value = []
     ElMessage.error(e.message || '加载 Zone 记录失败')

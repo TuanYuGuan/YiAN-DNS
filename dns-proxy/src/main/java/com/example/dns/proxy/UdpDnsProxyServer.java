@@ -12,7 +12,14 @@
 
 package com.example.dns.proxy;
 
+import com.example.dns.core.codec.DnsjavaCodec;
 import com.example.dns.proxy.concurrent.PredictiveVirtualThreadGuard;
+
+import org.xbill.DNS.Flags;
+import org.xbill.DNS.Header;
+import org.xbill.DNS.Message;
+import org.xbill.DNS.OPTRecord;
+import org.xbill.DNS.Section;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -27,6 +34,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * 解析 → DnsExchange 流水线 → 编码，再回写到来源地址。
  * 每个查询在独立虚拟线程中处理；注入预测性闸门后，先取得许可再创建虚拟线程，
  * 许可不足时立即回写 SERVFAIL，绝不先创建线程再拒绝。
+ *
+ * <p><b>UDP 响应截断（RFC 1035 §4.1.1 / RFC 6891 §6.1.2）：</b>回写前按
+ * {@link #truncateForUdp(byte[], byte[])} 校验报文长度——客户端未携带 EDNS0 时
+ * 上限 512 字节，携带 EDNS0 时上限为其声明的 payload size；超限时置位
+ * {@code Flags.TC} 并剥离 Answer/Authority 段（保留 Question 与 OPT），
+ * 提示客户端改走 TCP 重查。仅作用于 UDP 出口，TCP/DoT/DoH/DoQ 不受影响。</p>
  */
 public final class UdpDnsProxyServer implements DnsProxyServer {
 
@@ -36,6 +49,12 @@ public final class UdpDnsProxyServer implements DnsProxyServer {
      * 防止洪峰下同步日志把云服务器系统盘 I/O 打满。
      */
     private static final long REJECTED_LOG_INTERVAL = 10_000L;
+
+    /**
+     * 经典 DNS UDP 单报文上限（RFC 1035 §2.3.4 / §4.2.1）：客户端未携带 EDNS0
+     * 时应答超过该长度必须置 TC=1（RFC 6891 §6.1.2 同口径）。
+     */
+    static final int UDP_MAX_MESSAGE = 512;
 
     private final InetSocketAddress bindAddress;
     private final DnsServerHandler handler;
@@ -158,11 +177,90 @@ public final class UdpDnsProxyServer implements DnsProxyServer {
         if (encoded == null || !running || socket.isClosed()) {
             return;
         }
+        byte[] wire = truncateForUdp(encoded, payload);
+        if (wire == null || !running || socket.isClosed()) {
+            return;
+        }
         try {
-            DatagramPacket out = new DatagramPacket(encoded, encoded.length, client);
+            DatagramPacket out = new DatagramPacket(wire, wire.length, client);
             socket.send(out);
         } catch (IOException e) {
             // 回写失败（客户端不可达等）：忽略
         }
+    }
+
+    /**
+     * RFC 1035 §4.1.1 / RFC 6891 §6.1.2 的 UDP 出口长度守卫。
+     *
+     * <p>规则：</p>
+     * <ul>
+     *   <li>应答 {@code <= 512} 字节：原样返回（经典 DNS 单包上限，无需处理）；</li>
+     *   <li>应答 {@code > 512} 且原始查询未携带 EDNS0（或 payload size 声明
+     *       {@code <= 512}）：上限按 512 处理；</li>
+     *   <li>查询携带 EDNS0 且声明 {@code > 512}：上限按声明值处理；</li>
+     *   <li>应答超过上限：通过 {@code header.setFlag(Flags.TC)} 按位置位截断标志
+     *       （不重建 Header，QR/RD/AA/RA 等既有标志零破坏），并剥离 Answer/Authority
+     *       段记录，保留 Question 与 OPT（EDNS），压缩后回发；客户端收到 TC=1 后
+     *       按 RFC 1035 §4.2.1 改走 TCP 重查。</li>
+     * </ul>
+     *
+     * <p>极端情形兜底：剥离后若 Question 本身仍超过上限（owner 名接近 255 字节
+     * 上限的畸形查询），退化为仅含 12 字节头的最小 TC 应答，保证客户端始终能
+     * 收到明确的"请走 TCP"信号而不是超时。</p>
+     *
+     * <p>包级可见以便 dns-proxy 模块内单元测试直接覆盖各分支。</p>
+     *
+     * @param encoded       流水线编码出的完整应答报文
+     * @param originalQuery 客户端原始查询报文（用于探测 EDNS0 payload size）
+     * @return 实际回写的报文；入参非法时原样返回
+     */
+    static byte[] truncateForUdp(byte[] encoded, byte[] originalQuery) {
+        if (encoded == null || encoded.length <= UDP_MAX_MESSAGE) {
+            return encoded;
+        }
+        int limit = UDP_MAX_MESSAGE;
+        if (originalQuery != null) {
+            try {
+                OPTRecord opt = new Message(originalQuery).getOPT();
+                if (opt != null) {
+                    // 与 DnsjavaCodec 的 EDNS0 协商口径一致：payload 取客户端声明值
+                    // 钳制到 [512, 4096]，防声明 65535 诱导巨型 UDP 报文（IP 分片）
+                    limit = Math.min(
+                            Math.max(opt.getPayloadSize(), UDP_MAX_MESSAGE),
+                            DnsjavaCodec.MAX_EDNS_PAYLOAD);
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // 查询报文无法回读（理论不可达，decodeQuery 已验证过）：按无 EDNS 的 512 上限处理
+            }
+        }
+        if (encoded.length <= limit) {
+            return encoded;
+        }
+        try {
+            Message response = new Message(encoded);
+            Header header = response.getHeader();
+            // dnsjava 原生按位操作：只置 TC 位，QR/RD/AA/RA/rcode 等全部保留
+            header.setFlag(Flags.TC);
+            response.removeAllRecords(Section.ANSWER);
+            response.removeAllRecords(Section.AUTHORITY);
+            byte[] truncated = response.toWire();
+            return truncated.length <= limit ? truncated : headerOnlyTruncated(header);
+        } catch (IOException e) {
+            // 应答 wire 无法回读（理论不可达）：宁可回发超长原报文，也不能静默丢包
+            return encoded;
+        }
+    }
+
+    /** 极端兜底：仅 12 字节头的最小 TC 应答（保留 ID/AA/rcode 与 TC=1）。 */
+    private static byte[] headerOnlyTruncated(Header source) {
+        Message minimal = new Message(source.getID());
+        Header header = minimal.getHeader();
+        header.setFlag(Flags.QR);
+        header.setFlag(Flags.TC);
+        if (source.getFlag(Flags.AA)) {
+            header.setFlag(Flags.AA);
+        }
+        header.setRcode(source.getRcode());
+        return minimal.toWire();
     }
 }

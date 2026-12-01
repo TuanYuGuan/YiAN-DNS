@@ -109,4 +109,32 @@ class AuthServiceTest {
         assertNotNull(auth.validate(s2.token()));
         assertEquals(1, auth.activeSessions());
     }
+
+    @Test
+    @org.junit.jupiter.api.DisplayName("时序侧信道防御：用户名不存在与密码错误的响应耗时差 < 20ms")
+    void loginTimingIsConstantForExistingAndMissingUsers() {
+        AuthService auth = new AuthService("admin", "admin-pw");
+        // 预热：JIT 编译与 SecretKeyFactory 首次初始化的抖动不应计入测量
+        auth.login("admin", "admin-pw");
+        auth.login("no-such-user", "warmup-pw");
+        auth.login("admin", "warmup-wrong");
+
+        // 存在的用户 + 密码错误：走真实哈希的完整 PBKDF2
+        long existingWrongPassword = measureLogin(auth, "admin", "definitely-wrong");
+        // 不存在的用户：必须同样执行一次完整 PBKDF2（诱饵哈希），耗时不得显著偏短
+        long missingUser = measureLogin(auth, "no-such-user", "definitely-wrong");
+
+        long delta = Math.abs(existingWrongPassword - missingUser);
+        org.junit.jupiter.api.Assertions.assertTrue(delta < 20,
+                "「用户名不存在」与「密码错误」的耗时差必须 < 20ms（时序侧信道枚举防御），"
+                        + "实际 existingWrongPassword=" + existingWrongPassword
+                        + "ms, missingUser=" + missingUser + "ms, delta=" + delta + "ms");
+    }
+
+    /** 单次 login 的耗时测量（毫秒，纳秒精度取整）。 */
+    private static long measureLogin(AuthService auth, String user, String password) {
+        long start = System.nanoTime();
+        auth.login(user, password);
+        return (System.nanoTime() - start) / 1_000_000L;
+    }
 }

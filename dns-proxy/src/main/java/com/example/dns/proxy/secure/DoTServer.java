@@ -12,7 +12,9 @@
 
 package com.example.dns.proxy.secure;
 
+import com.example.dns.config.DnsConfig;
 import com.example.dns.metrics.ConnectionsTracker;
+import com.example.dns.proxy.ConnectionGuard;
 import com.example.dns.proxy.DnsGatewayApplication;
 import com.example.dns.proxy.ListenBinding;
 import com.example.dns.proxy.DnsServerHandler;
@@ -71,6 +73,13 @@ public final class DoTServer implements SecureDnsServer {
     private final DnsServerHandler handler;
     private final TlsMaterial tlsMaterial;
     private final int idleSeconds;
+    /**
+     * 绝对存活时间（秒，{@code server.maxRequestTime}，默认 10）：连接建立后必须在
+     * 该时限内收齐完整请求帧，否则强制断开（Slowloris"无限续命"防御核心）。
+     */
+    private final int maxRequestSeconds;
+    /** 连接准入闸门（单 IP/全局并发限流）；null 时跳过频控（测试/嵌入兼容）。 */
+    private final ConnectionGuard connectionGuard;
     private final ConnectionsTracker connections;
     private final PredictiveVirtualThreadGuard guard;
     private final String minTlsVersion;
@@ -105,6 +114,15 @@ public final class DoTServer implements SecureDnsServer {
                 guard);
     }
 
+    /** Slowloris 防御便捷构造：默认空闲超时 + 绝对存活时间 + 连接准入闸门（生产装配入口）。 */
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, ConnectionsTracker connections, String minTlsVersion,
+                     PredictiveVirtualThreadGuard guard, int maxRequestSeconds,
+                     ConnectionGuard connectionGuard) {
+        this(bindAddress, handler, tlsMaterial, DEFAULT_IDLE_SECONDS, connections, minTlsVersion,
+                guard, maxRequestSeconds, connectionGuard);
+    }
+
     public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections) {
         this(bindAddress, handler, tlsMaterial, idleSeconds, connections, DEFAULT_MIN_TLS_VERSION, null);
@@ -124,10 +142,28 @@ public final class DoTServer implements SecureDnsServer {
                      TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
                      String minTlsVersion,
                      PredictiveVirtualThreadGuard guard) {
+        this(bindAddress, handler, tlsMaterial, idleSeconds, connections, minTlsVersion, guard,
+                DnsConfig.ServerConfig.DEFAULT_MAX_REQUEST_TIME_SECONDS, null);
+    }
+
+    /**
+     * Slowloris 防御全参构造器：在预测性闸门之外启用绝对存活时间守卫与
+     * 连接准入闸门（单 IP/全局并发限流），三个参数均可注入便于测试。
+     *
+     * @param maxRequestSeconds 绝对存活时间（秒）；非正数回退默认 10 秒
+     * @param connectionGuard   连接准入闸门；null 时跳过频控
+     */
+    public DoTServer(InetSocketAddress bindAddress, DnsServerHandler handler,
+                     TlsMaterial tlsMaterial, int idleSeconds, ConnectionsTracker connections,
+                     String minTlsVersion, PredictiveVirtualThreadGuard guard,
+                     int maxRequestSeconds, ConnectionGuard connectionGuard) {
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress");
         this.handler = Objects.requireNonNull(handler, "handler");
         this.tlsMaterial = Objects.requireNonNull(tlsMaterial, "tlsMaterial");
         this.idleSeconds = idleSeconds <= 0 ? DEFAULT_IDLE_SECONDS : idleSeconds;
+        this.maxRequestSeconds = maxRequestSeconds <= 0
+                ? DnsConfig.ServerConfig.DEFAULT_MAX_REQUEST_TIME_SECONDS : maxRequestSeconds;
+        this.connectionGuard = connectionGuard;
         this.connections = connections;
         this.guard = guard;
         this.minTlsVersion = TlsPolicy.normalize(
@@ -164,6 +200,10 @@ public final class DoTServer implements SecureDnsServer {
                                 .addLast("frameDecoder", new LengthFieldBasedFrameDecoder(
                                         MAX_MESSAGE_LENGTH, 0, 2, 0, 2))
                                 .addLast("framePrepender", new LengthFieldPrepender(2))
+                                // 绝对存活时间守卫：放在 frameDecoder 之后——只有"完整帧读齐"
+                                // 才会触发 channelRead 重置窗口，半截字节不续命（Slowloris 防御）
+                                .addLast("absoluteTimeout", new AbsoluteTimeoutHandler("DoT",
+                                        maxRequestSeconds * 1000L, connectionGuard))
                                 .addLast("dns", new DoTQueryHandler(handler, queryExecutor, connections, guard,
                                 rejectedQueries));
                     }
@@ -321,6 +361,10 @@ public final class DoTServer implements SecureDnsServer {
             InetSocketAddress client = (InetSocketAddress) ctx.channel().remoteAddress();
             Runnable task = () -> {
                 byte[] encoded = handler.process(payload, client, "DoT");
+                // 请求处理完成（无论回包还是丢弃）：切回 Keep-Alive 空闲窗口——
+                // fire 必须在 IO 线程执行（此处是虚拟线程），经 executor 派发回事件循环
+                ctx.executor().execute(() -> ctx.pipeline().fireUserEventTriggered(
+                        AbsoluteTimeoutHandler.REQUEST_COMPLETE_EVENT));
                 if (encoded == null) {
                     return;
                 }

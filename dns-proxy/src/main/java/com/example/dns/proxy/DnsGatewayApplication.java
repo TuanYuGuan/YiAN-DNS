@@ -170,6 +170,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
     /** SQLite 持久化门面（统计/解析日志/操作日志 + 保留期清理）；打开失败时为 null（降级内存）。 */
     private com.example.dns.storage.SqlitePersistenceService sqliteStorage;
     private ConnectionsTracker connections;
+    /** 连接准入闸门（TCP/DoT/DoH 共享同一实例，全局熔断口径跨协议统一）；Slowloris 防御。 */
+    private ConnectionGuard connectionGuard;
     private PredictiveVirtualThreadGuard queryGuard;
     private QueryLogService queryLog;
     private List<DnsPlugin> plugins = List.of();
@@ -246,6 +248,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
             metrics = new InMemoryMetricsRegistry();
             performanceMetrics = new PerformanceMetrics();
             connections = new ConnectionsTracker();
+            // 连接准入闸门（Slowloris/连接耗尽防御）：单 IP ≤50、全局 ≤10000，
+            // TCP/DoT/DoH 三个入口共享同一实例（拒绝与强杀指标跨协议统一）
+            connectionGuard = new ConnectionGuard(metrics);
 
             // 2.1 全局预测性虚拟线程闸门：UDP/DoT/DoH/DoQ 的“每查询一条虚拟线程”
             //     共享同一许可池；TCP/YiANLink 是每连接一条线程，不纳入按查询准入。
@@ -388,7 +393,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             if (server.tcpPort() > 0) {
                 tcpServer = new TcpDnsProxyServer(
                         serverListenAddress(server, server.tcpPort()),
-                        handler, connections);
+                        handler, connections, server.maxRequestTime(), connectionGuard);
                 try {
                     tcpServer.start();
                 } catch (IOException e) {
@@ -810,6 +815,13 @@ public final class DnsGatewayApplication implements AutoCloseable {
                                     DnsConfig.StorageConfig.DEFAULT_AUDIT_LOG_RETENTION))
                     .statsCollector(this::collectStatsSnapshot)
                     .statsRestorer(this::applyStatsSnapshot)
+                    // 审计 VIP 通道丢弃回调 → 指标注册表 dns.audit.dropped_total：
+                    // 等保合规要求审计丢弃必须可感知、可告警（每丢弃一条回调一次，计数器 +1）
+                    .auditDropListener(total -> {
+                        if (metrics != null) {
+                            metrics.incrementCounter("dns.audit.dropped_total");
+                        }
+                    })
                     .open();
         } catch (IOException | java.sql.SQLException e) {
             System.err.println("[WARN] SQLite 持久化未启用（查询日志降级为纯内存）: " + e.getMessage());
@@ -1104,7 +1116,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
         IOException last = null;
         for (int i = 0; i < 10; i++) {
             TcpDnsProxyServer tcp = new TcpDnsProxyServer(
-                    serverListenAddress(server, server.tcpPort()), handler, connections);
+                    serverListenAddress(server, server.tcpPort()), handler, connections,
+                    server.maxRequestTime(), connectionGuard);
             try {
                 tcp.start();
                 return tcp;
@@ -1331,14 +1344,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
             dotServer = new DoTServer(
                     serverListenAddress(server, dot.port()),
                     handler, tlsMaterial, connections, minTlsVersion,
-                    queryGuard);
+                    queryGuard, server.maxRequestTime(), connectionGuard);
             dotServer.start();
         }
         if (doh.enabled()) {
             dohServer = new DoHServer(
                     serverListenAddress(server, doh.port()),
                     handler, tlsMaterial, doh.path(), connections, minTlsVersion,
-                    queryGuard);
+                    queryGuard, server.maxRequestTime(), connectionGuard);
             dohServer.start();
         }
         if (doq.enabled()) {

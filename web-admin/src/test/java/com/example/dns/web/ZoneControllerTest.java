@@ -39,6 +39,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -61,6 +62,8 @@ class ZoneControllerTest {
     private HttpClient client;
     private String baseUrl;
     private String token;
+    /** 注入 WebAdminServer 的 Zone 写锁：503 防死锁降级用例须占住它复现锁竞争。 */
+    private final ReentrantLock zoneWriteLock = new ReentrantLock();
 
     @BeforeEach
     void setUp() throws Exception {
@@ -83,6 +86,7 @@ class ZoneControllerTest {
                 .ruleService(new RuleService(tempDir.resolve("user-rules.tsv")))
                 .connectionTracker(new ConnectionsTracker())
                 .zoneManager(zoneManager)
+                .zoneWriteLock(zoneWriteLock)
                 .build();
         server.start();
         client = HttpClient.newHttpClient();
@@ -468,6 +472,68 @@ class ZoneControllerTest {
     }
 
     @Test
+    void REVERSE区名守卫与部分委托区放行() throws Exception {
+        HttpResponse<String> badHex = send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "2001-db8.ip6.arpa", "view", "default", "type", "REVERSE")));
+        assertEquals(400, badHex.statusCode());
+        assertEquals("INVALID_REVERSE_ZONE", json(badHex).get("code"));
+
+        HttpResponse<String> badSuffix = send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "home.example", "view", "default", "type", "REVERSE")));
+        assertEquals(400, badSuffix.statusCode());
+        assertEquals("INVALID_REVERSE_ZONE", json(badSuffix).get("code"));
+
+        HttpResponse<String> badOctet = send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "999.in-addr.arpa", "view", "default", "type", "REVERSE")));
+        assertEquals(400, badOctet.statusCode());
+        assertEquals("INVALID_REVERSE_ZONE", json(badOctet).get("code"));
+
+        HttpResponse<String> partial = send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "1.100.in-addr.arpa", "view", "default", "type", "REVERSE")));
+        assertEquals(200, partial.statusCode(), "RFC 2317 部分委托反向区必须放行");
+
+        HttpResponse<String> full = send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1"
+                        + ".0.0.2.ip6.arpa", "view", "default", "type", "REVERSE")));
+        assertEquals(200, full.statusCode(), "32-nibble ip6.arpa 全形区名必须放行");
+
+        HttpResponse<String> forward = send("POST", "/api/v1/zones", JsonSupport.write(Map.of(
+                "zoneName", "fwd.example", "view", "default", "type", "FORWARD")));
+        assertEquals(200, forward.statusCode(), "FORWARD 区不受 REVERSE 守卫影响");
+    }
+
+    @Test
+    void 视图创建语义查重拦截旧形态目录() throws Exception {
+        Files.createDirectories(zoneManager.zonesDirectory()
+                .resolve("v6_2001_db8_0_0_0_0_0_0_32"));
+        HttpResponse<String> response = send("POST", "/api/v1/zones/views",
+                JsonSupport.write(Map.of("cidr", "2001:db8::/32", "displayName", "campus v6")));
+        assertEquals(409, response.statusCode());
+        assertEquals("VIEW_EXISTS", json(response).get("code"));
+        assertFalse(Files.exists(zoneManager.zonesDirectory().resolve("v6_2001_db8___32")),
+                "不得再建同前缀的压缩形态目录（ViewTree 静默遮蔽的根因防护）");
+    }
+
+    @Test
+    void 缺省TTL新建记录继承SOAMinimum() throws Exception {
+        Path file = zoneManager.zonesDirectory().resolve("default").resolve("soat.example.zone");
+        Files.writeString(file, """
+                $TTL 3600
+                $ORIGIN soat.example.
+                @ IN SOA ns1.soat.example. admin.soat.example. ( 1 3600 600 86400 600 )
+                  IN NS ns1.soat.example.
+                """, StandardCharsets.UTF_8);
+        zoneManager.reload();
+        HttpResponse<String> added = send("POST",
+                "/api/v1/zones/default/soat.example/records",
+                "{\"name\":\"www\",\"type\":\"AAAA\",\"value\":\"2001:db8::1\"}");
+        assertEquals(200, added.statusCode(), json(added).toString());
+        String text = Files.readString(file);
+        assertTrue(text.matches("(?s).*www\\.soat\\.example\\.\\s+600\\s+IN\\s+AAAA.*"),
+                "缺省 TTL 应继承本区 SOA Minimum=600 而非硬编码 300: " + text);
+    }
+
+    @Test
     void 非法CIDR不能创建视图() throws Exception {
         HttpResponse<String> response = send("POST", "/api/v1/zones/views",
                 JsonSupport.write(Map.of("cidr", "not-a-cidr", "displayName", "x")));
@@ -825,5 +891,84 @@ class ZoneControllerTest {
     private static Map<?, ?> json(HttpResponse<String> response) throws Exception {
         return JsonSupport.read(new ByteArrayInputStream(
                 response.body().getBytes(StandardCharsets.UTF_8)), Map.class);
+    }
+
+    // ===== 2026-12-01 RC2 红队矩阵三项 P2 修复回归 =====
+
+    @Test
+    void zone名称过长加后缀超255返回400() throws Exception {
+        // 251 字符 = 4 个 62 字符 label（每个 ≤63 合法）：251 + ".zone"(5) = 256 字节，
+        // 超过操作系统 255 字节文件名上限，必须在建区入口 400 拦截
+        String oversized = ("a".repeat(62) + ".").repeat(3) + "a".repeat(62);
+        assertEquals(251, oversized.length(), "前置：合法多 label 但总长超限");
+        HttpResponse<String> response = send("POST", "/api/v1/zones",
+                JsonSupport.write(Map.of("zoneName", oversized,
+                        "view", "default", "type", "FORWARD")));
+
+        assertEquals(400, response.statusCode());
+        Map<?, ?> body = json(response);
+        assertEquals("INVALID_ZONE_NAME", body.get("code"));
+        assertEquals("Zone 名称过长，加上 .zone 后缀后超过文件系统限制", body.get("message"));
+        assertFalse(Files.exists(zoneManager.zonesDirectory()
+                        .resolve("default").resolve(oversized + ".zone")),
+                "超长名称不得触发任何磁盘写入");
+    }
+
+    @Test
+    void 磁盘IO失败500响应不泄露服务器绝对路径() throws Exception {
+        // 把 zones 根目录替换为普通文件：createZone 的 Files.createDirectories 必然
+        // 抛 FileSystemException（其 getMessage() 含 tempDir 绝对路径）——
+        // 验证 500 响应已脱敏，绝不回显路径
+        Path zones = zoneManager.zonesDirectory();
+        Path backup = zones.resolveSibling("zones-test-bak");
+        Files.move(zones, backup);
+        Files.writeString(zones, "not-a-directory");
+        try {
+            HttpResponse<String> response = send("POST", "/api/v1/zones",
+                    JsonSupport.write(Map.of("zoneName", "leak.example",
+                            "view", "default", "type", "FORWARD")));
+
+            assertEquals(500, response.statusCode());
+            Map<?, ?> body = json(response);
+            assertEquals("ZONE_WRITE_FAILED", body.get("code"));
+            String message = String.valueOf(body.get("message"));
+            assertFalse(message.contains(tempDir.toString()),
+                    "500 响应绝不能回显服务器绝对路径: " + message);
+        } finally {
+            Files.deleteIfExists(zones);
+            Files.move(backup, zones);
+        }
+    }
+
+    @Test
+    void 写锁被长期占用时503快速降级() throws Exception {
+        // 模拟持锁线程磁盘 I/O 卡死：3 秒 tryLock 超时后必须 503 SERVICE_BUSY
+        // 快速失败，绝不无限期排队导致管理面假死
+        zoneWriteLock.lock();
+        Thread holder = new Thread(() -> {
+            try {
+                Thread.sleep(6_000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                zoneWriteLock.unlock();
+            }
+        });
+        holder.start();
+        try {
+            long startNanos = System.nanoTime();
+            HttpResponse<String> response = send("POST", "/api/v1/zones",
+                    JsonSupport.write(Map.of("zoneName", "busy.example",
+                            "view", "default", "type", "FORWARD")));
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+
+            assertEquals(503, response.statusCode());
+            assertEquals("SERVICE_BUSY", json(response).get("code"));
+            assertTrue(elapsedMs < 5_000,
+                    "必须在锁超时后快速失败而不是挂死: " + elapsedMs + "ms");
+        } finally {
+            holder.interrupt();
+            holder.join(1_000);
+        }
     }
 }

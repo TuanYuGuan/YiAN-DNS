@@ -13,6 +13,9 @@
 package com.example.dns.web.controller;
 
 import com.example.dns.api.RecordType;
+import com.example.dns.storage.AuditLogService;
+import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.ZoneCreateRequest;
 import com.example.dns.web.dto.ZoneMoveRequest;
@@ -26,8 +29,10 @@ import com.example.dns.web.dto.ZoneViewRenameRequest;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
 import com.example.dns.web.http.MultipartParser;
+import com.example.dns.web.http.ServiceBusyException;
 import com.example.dns.web.zone.ViewDisplayNames;
 import com.example.dns.web.zone.ZoneFileEditor;
+import com.example.dns.zone.CidrBlock;
 import com.example.dns.zone.ViewDirectoryName;
 import com.example.dns.zone.ZoneData;
 import com.example.dns.zone.ZoneManager;
@@ -41,16 +46,19 @@ import org.xbill.DNS.TextParseException;
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 
@@ -82,9 +90,17 @@ public final class ZoneController {
     /** 单个 zone 文件上传上限：8 MiB。 */
     public static final int MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
     private static final String ZONE_SUFFIX = ".zone";
+    /** 操作系统单文件名上限（Windows/ext4 等）：255 字节。 */
+    public static final int OS_MAX_FILE_NAME_BYTES = 255;
+    /** Zone 写锁超时秒数：持锁线程磁盘 I/O 卡死时快速失败降级 503，防管理面假死。 */
+    private static final long WRITE_LOCK_TIMEOUT_SECONDS = 3;
 
     private final ZoneManager zoneManager;
     private final ReentrantLock writeLock;
+    /** 审计 VIP 通道（可为 null：未启用 SQLite 持久化时跳过审计）。 */
+    private final AuditLogService auditLog;
+    /** 认证服务（用于从 Bearer 会话反解操作者用户名）；可为 null。 */
+    private final AuthService auth;
 
     /**
      * @param zoneManager 本地 Zone 管理器；null 表示功能未启用，接口返回 503
@@ -99,8 +115,23 @@ public final class ZoneController {
      *                    避免并发写同一个 .zone 文件
      */
     public ZoneController(ZoneManager zoneManager, ReentrantLock writeLock) {
+        this(zoneManager, writeLock, null, null);
+    }
+
+    /**
+     * 带审计注入的完整构造器。
+     *
+     * @param zoneManager 本地 Zone 管理器；null 表示功能未启用，接口返回 503
+     * @param writeLock   Zone 文件写锁
+     * @param auditLog    审计 VIP 通道；null 时跳过 ZONE_UPDATE 审计（未启用持久化）
+     * @param auth        认证服务（反解 Bearer 会话用户名）；可为 null（回退记录 admin）
+     */
+    public ZoneController(ZoneManager zoneManager, ReentrantLock writeLock,
+                          AuditLogService auditLog, AuthService auth) {
         this.zoneManager = zoneManager;
         this.writeLock = Objects.requireNonNull(writeLock, "writeLock");
+        this.auditLog = auditLog;
+        this.auth = auth;
     }
 
     /** 注册路由（Bearer 鉴权由 HttpRouter 统一处理）。 */
@@ -150,7 +181,7 @@ public final class ZoneController {
             respondError(exchange, 400, "INVALID_UPLOAD", e.getMessage());
             return;
         } catch (IOException e) {
-            respondError(exchange, 500, "UPLOAD_FAILED", "读取上传内容失败: " + e.getMessage());
+            respondError(exchange, 500, "UPLOAD_FAILED", ioFailure("读取上传内容", e));
             return;
         }
 
@@ -178,16 +209,22 @@ public final class ZoneController {
                 zoneManager.reload();
                 return null;
             });
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
+            return;
         } catch (IOException e) {
             try {
                 Files.deleteIfExists(temp);
             } catch (IOException ignored) {
             }
-            respondError(exchange, 500, "UPLOAD_FAILED", "写入 Zone 文件失败: " + e.getMessage());
+            respondError(exchange, 500, "UPLOAD_FAILED", ioFailure("写入 Zone 文件", e));
             return;
         }
         HttpRouter.respondJson(exchange, 200,
                 new ZoneUploadResultDto(true, view, fileName, buildStatus()));
+        // 等保审计：Zone 文件导入是全量覆盖写，必须留痕
+        audit(exchange, view + "/" + fileName,
+                "Zone: " + fileName + ", Action: upload, View: " + view);
     }
 
     private void createZone(HttpExchange exchange, Map<String, String> query) throws IOException {
@@ -212,6 +249,23 @@ public final class ZoneController {
             respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
             return;
         }
+        // 文件名总长度前置校验：normalizeZoneName 的 253 字符上限允许 zoneName
+        // + ".zone" 达 258 字节，超过操作系统 255 字节文件名上限时会由底层 NIO 抛出
+        // ENAMETOOLONG（FileSystemException 消息含服务器绝对路径）——必须在入参
+        // 阶段拦截，既避免 500 又杜绝路径泄露（信息泄露红线）。
+        if (zoneName.length() + ZONE_SUFFIX.length() > OS_MAX_FILE_NAME_BYTES) {
+            respondError(exchange, 400, "INVALID_ZONE_NAME",
+                    "Zone 名称过长，加上 .zone 后缀后超过文件系统限制");
+            return;
+        }
+        try {
+            // B2 守卫：REVERSE 区名必须 arpa 后缀且前缀段形制合法，杜绝建出恒 NXDOMAIN 的反向区；
+            // 纯字符串校验，位于任何磁盘写入之前（等价「进锁前拒绝」，避免经写锁 catch 丢失专用错误码）。
+            validateReverseZoneName(zoneName, type);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_REVERSE_ZONE", e.getMessage());
+            return;
+        }
         Path file = zoneFile(view, zoneName);
         try {
             boolean created = withWriteLock(() -> {
@@ -229,12 +283,17 @@ public final class ZoneController {
         } catch (IllegalArgumentException e) {
             respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
             return;
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
+            return;
         } catch (IOException e) {
-            respondError(exchange, 500, "ZONE_WRITE_FAILED", "创建 Zone 失败: " + e.getMessage());
+            respondError(exchange, 500, "ZONE_WRITE_FAILED", ioFailure("创建 Zone", e));
             return;
         }
         HttpRouter.respondJson(exchange, 200, Map.of(
                 "ok", true, "zoneName", zoneName, "view", view, "type", type));
+        // 等保审计：新建 Zone 留痕（此前 Zone 写操作在 audit_logs 无任何记录）
+        audit(exchange, zoneName, "Zone: " + zoneName + ", Action: create, View: " + view);
     }
 
     private void deleteZone(HttpExchange exchange, Map<String, String> query) throws IOException {
@@ -264,12 +323,16 @@ public final class ZoneController {
                 respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 不存在: " + zoneName);
                 return;
             }
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
+            return;
         } catch (IOException e) {
-            respondError(exchange, 500, "ZONE_DELETE_FAILED", "删除 Zone 失败: " + e.getMessage());
+            respondError(exchange, 500, "ZONE_DELETE_FAILED", ioFailure("删除 Zone", e));
             return;
         }
         HttpRouter.respondJson(exchange, 200, Map.of(
                 "ok", true, "zoneName", zoneName, "view", view));
+        audit(exchange, zoneName, "Zone: " + zoneName + ", Action: delete, View: " + view);
     }
 
     private void listRecords(HttpExchange exchange, Map<String, String> query) throws IOException {
@@ -296,7 +359,7 @@ public final class ZoneController {
         } catch (IllegalArgumentException e) {
             respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
         } catch (IOException e) {
-            respondError(exchange, 500, "ZONE_READ_FAILED", "读取 Zone 失败: " + e.getMessage());
+            respondError(exchange, 500, "ZONE_READ_FAILED", ioFailure("读取 Zone", e));
         }
     }
 
@@ -315,6 +378,7 @@ public final class ZoneController {
         String zoneName;
         Name origin;
         Name owner;
+        Path file;
         Record record;
         try {
             view = normalizeView(query.get("view"));
@@ -325,8 +389,10 @@ public final class ZoneController {
                 // Controller 前置校验 MX 格式（Editor 内部仍会再次严格校验）
                 ZoneFileEditor.validateMx(request.value());
             }
-            record = ZoneFileEditor.newRecord(owner, request.type(), request.ttl(),
-                    request.value(), origin);
+            file = zoneFile(view, zoneName);
+            // C：缺省 TTL 继承本区 SOA Minimum（显式值优先；文件缺失时维持原语义）
+            record = ZoneFileEditor.newRecord(owner, request.type(),
+                    effectiveTtl(request.ttl(), file, origin), request.value(), origin);
         } catch (IllegalArgumentException e) {
             respondError(exchange, 400, "INVALID_RECORD", e.getMessage());
             return;
@@ -334,7 +400,7 @@ public final class ZoneController {
             respondError(exchange, 400, "INVALID_RECORD", "记录名称非法: " + e.getMessage());
             return;
         }
-        Path file = zoneFile(view, zoneName);
+
         try {
             ZoneRecordsDto records = withWriteLock(() -> {
                 if (!Files.isRegularFile(file)) {
@@ -345,12 +411,16 @@ public final class ZoneController {
                 return readRecords(file, zoneName, view);
             });
             HttpRouter.respondJson(exchange, 200, records);
+            audit(exchange, zoneName, "Zone: " + zoneName + ", Action: addRecord, View: "
+                    + view + ", Record: " + request.name() + " " + request.type());
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
         } catch (NoSuchElementException e) {
             respondError(exchange, 404, "ZONE_NOT_FOUND", e.getMessage());
         } catch (IllegalArgumentException e) {
             respondError(exchange, 409, "RECORD_CONFLICT", e.getMessage());
         } catch (IOException e) {
-            respondError(exchange, 500, "RECORD_WRITE_FAILED", "写入记录失败: " + e.getMessage());
+            respondError(exchange, 500, "RECORD_WRITE_FAILED", ioFailure("写入记录", e));
         }
     }
 
@@ -393,10 +463,14 @@ public final class ZoneController {
                 return readRecords(file, zoneName, view);
             });
             HttpRouter.respondJson(exchange, 200, records);
+            audit(exchange, zoneName, "Zone: " + zoneName + ", Action: deleteRecord, View: "
+                    + view + ", Record: " + query.get("name") + " " + query.get("type"));
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
         } catch (NoSuchElementException e) {
             respondError(exchange, 404, "RECORD_NOT_FOUND", e.getMessage());
         } catch (IOException e) {
-            respondError(exchange, 500, "RECORD_DELETE_FAILED", "删除记录失败: " + e.getMessage());
+            respondError(exchange, 500, "RECORD_DELETE_FAILED", ioFailure("删除记录", e));
         }
     }
 
@@ -441,12 +515,14 @@ public final class ZoneController {
             respondError(exchange, 400, "PROTECTED_RECORD", "SOA/NS 为区骨架记录，不允许修改");
             return;
         }
+        Path file = zoneFile(view, zoneName);
         try {
             if (type == RecordType.MX) {
                 ZoneFileEditor.validateMx(request.value());
             }
-            replacement = ZoneFileEditor.newRecord(owner, type.name(), request.ttl(),
-                    request.value(), origin);
+            // C：缺省 TTL 同样继承本区 SOA Minimum，写回时逐条带显式 TTL 保证兼容
+            replacement = ZoneFileEditor.newRecord(owner, type.name(),
+                    effectiveTtl(request.ttl(), file, origin), request.value(), origin);
         } catch (IllegalArgumentException e) {
             respondError(exchange, 400, "INVALID_RECORD", e.getMessage());
             return;
@@ -454,7 +530,6 @@ public final class ZoneController {
             respondError(exchange, 400, "INVALID_RECORD", "记录名称非法: " + e.getMessage());
             return;
         }
-        Path file = zoneFile(view, zoneName);
         if (!Files.isRegularFile(file)) {
             respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 不存在: " + zoneName);
             return;
@@ -467,12 +542,16 @@ public final class ZoneController {
                 return readRecords(file, zoneName, view);
             });
             HttpRouter.respondJson(exchange, 200, records);
+            audit(exchange, zoneName, "Zone: " + zoneName + ", Action: updateRecord, View: "
+                    + view + ", Record: " + request.name() + " " + request.type());
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
         } catch (NoSuchElementException e) {
             respondError(exchange, 404, "RECORD_NOT_FOUND", e.getMessage());
         } catch (IllegalArgumentException e) {
             respondError(exchange, 409, "RECORD_CONFLICT", e.getMessage());
         } catch (IOException e) {
-            respondError(exchange, 500, "RECORD_UPDATE_FAILED", "更新记录失败: " + e.getMessage());
+            respondError(exchange, 500, "RECORD_UPDATE_FAILED", ioFailure("更新记录", e));
         }
     }
 
@@ -541,12 +620,17 @@ public final class ZoneController {
                 }
                 return;
             }
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
+            return;
         } catch (IOException e) {
-            respondError(exchange, 500, "ZONE_MOVE_FAILED", "移动 Zone 失败: " + e.getMessage());
+            respondError(exchange, 500, "ZONE_MOVE_FAILED", ioFailure("移动 Zone", e));
             return;
         }
         HttpRouter.respondJson(exchange, 200, Map.of(
                 "ok", true, "zoneName", zoneName, "fromView", view, "targetView", targetView));
+        audit(exchange, zoneName, "Zone: " + zoneName + ", Action: move, FromView: "
+                + view + ", TargetView: " + targetView);
     }
 
     private void createView(HttpExchange exchange, Map<String, String> query) throws IOException {
@@ -580,10 +664,13 @@ public final class ZoneController {
             respondError(exchange, 400, "INVALID_VIEW", "视图路径越界");
             return;
         }
+        CidrBlock wanted = ViewDirectoryName.parse(view);
         try {
             String finalDisplayName = displayName;
             boolean created = withWriteLock(() -> {
-                if (Files.exists(directory)) {
+                // B3 语义查重：同名目录之外，任何可解析的 v4_/v6_ 目录若与本 CIDR
+                // 前缀逐字节相同也拒绝创建（存量非压缩风格目录同样命中）。
+                if (Files.exists(directory) || hasSamePrefixView(root, wanted)) {
                     return false;
                 }
                 Files.createDirectories(directory);
@@ -597,13 +684,59 @@ public final class ZoneController {
                 respondError(exchange, 409, "VIEW_EXISTS", "视图已存在: " + view);
                 return;
             }
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
+            return;
         } catch (IOException e) {
-            respondError(exchange, 500, "VIEW_CREATE_FAILED", "创建视图失败: " + e.getMessage());
+            respondError(exchange, 500, "VIEW_CREATE_FAILED", ioFailure("创建视图", e));
             return;
         }
         HttpRouter.respondJson(exchange, 200, Map.of(
                 "ok", true, "view", view,
                 "displayName", displayName == null ? view : displayName));
+        audit(exchange, view, "Zone: " + view + ", Action: createView, DisplayName: "
+                + (displayName == null ? view : displayName));
+    }
+
+    /**
+     * 判断 root 下是否已有目录与 wanted 构成同一 CIDR 前缀（B3 语义查重）。
+     * 必须逐字节比较 {@code ip().bytes()}：{@code IpAddress} 为含 byte[] 分量的 record，
+     * 其 {@code equals}/{@code CidrBlock.equals} 对数组是引用语义，直接判重恒 false。
+     */
+    private static boolean hasSamePrefixView(Path root, CidrBlock wanted) throws IOException {
+        if (wanted == null) {
+            return false;
+        }
+        try (Stream<Path> stream = Files.list(root)) {
+            for (Path dir : stream.toList()) {
+                if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                CidrBlock existing = ViewDirectoryName.parse(dir.getFileName().toString());
+                if (existing != null && sameCidr(existing, wanted)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean sameCidr(CidrBlock a, CidrBlock b) {
+        return a.prefixLength() == b.prefixLength()
+                && a.ip().version() == b.ip().version()
+                && Arrays.equals(a.ip().bytes(), b.ip().bytes());
+    }
+
+    /**
+     * 新建/修改记录的缺省 TTL（C 修复）：未显式指定且 Zone 文件存在时继承该区
+     * SOA Minimum（{@link ZoneFileEditor#zoneDefaultTtl}）；显式指定或文件缺失
+     * 维持原语义（newRecord 内置 {@code DEFAULT_TTL} 兜底）。
+     */
+    private static Integer effectiveTtl(Integer requested, Path file, Name origin) {
+        if (requested != null || !Files.isRegularFile(file)) {
+            return requested;
+        }
+        return ZoneFileEditor.zoneDefaultTtl(file, origin);
     }
 
     /**
@@ -662,13 +795,17 @@ public final class ZoneController {
         } catch (IllegalArgumentException e) {
             respondError(exchange, 400, "INVALID_DISPLAY_NAME", e.getMessage());
             return;
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
+            return;
         } catch (IOException e) {
-            respondError(exchange, 500, "VIEW_RENAME_FAILED", "重命名视图失败: " + e.getMessage());
+            respondError(exchange, 500, "VIEW_RENAME_FAILED", ioFailure("重命名视图", e));
             return;
         }
         HttpRouter.respondJson(exchange, 200, Map.of(
                 "ok", true, "view", view,
                 "displayName", ViewDisplayNames.displayName(root, view)));
+        audit(exchange, view, "Zone: " + view + ", Action: renameView, DisplayName: " + displayName);
     }
 
     private void deleteViewZones(HttpExchange exchange, Map<String, String> query) throws IOException {
@@ -733,15 +870,28 @@ public final class ZoneController {
             HttpRouter.respondJson(exchange, 200, Map.of(
                     "ok", true, "view", view,
                     "deleted", result.deleted(), "viewDeleted", result.viewDeleted()));
+            audit(exchange, view, "Zone: " + view + ", Action: deleteView, Deleted: "
+                    + result.deleted() + ", ViewDeleted: " + result.viewDeleted());
+        } catch (ServiceBusyException e) {
+            respondError(exchange, 503, "SERVICE_BUSY", e.getMessage());
         } catch (IOException e) {
-            respondError(exchange, 500, "VIEW_DELETE_FAILED", "删除视图 Zone 失败: " + e.getMessage());
+            respondError(exchange, 500, "VIEW_DELETE_FAILED", ioFailure("删除视图 Zone", e));
         }
     }
 
-    private ZoneRecordsDto readRecords(Path file, String zoneName, String view) throws IOException {
+    /**
+     * 读取 Zone 记录并转 DTO：坏行（如外部导入的超长 TXT）经
+     * {@link ZoneFileEditor#read(Path, Name, List)} 容错跳过并收集警告，
+     * 随记录集一起返回给前端提示——绝不因单条毒化记录让整个 Zone 的
+     * 读取接口 500。
+     */
+    private ZoneRecordsDto readRecords(Path file, String zoneName, String view)
+            throws IOException {
         Name origin = origin(zoneName);
-        List<Record> records = ZoneFileEditor.read(file, origin);
-        return new ZoneRecordsDto(zoneName, view, ZoneFileEditor.toDtos(records, origin));
+        List<String> warnings = new ArrayList<>();
+        List<Record> records = ZoneFileEditor.read(file, origin, warnings);
+        return new ZoneRecordsDto(zoneName, view,
+                ZoneFileEditor.toDtos(records, origin), warnings);
     }
 
     private ZoneStatusDto buildStatus() {
@@ -826,6 +976,45 @@ public final class ZoneController {
         return view;
     }
 
+    /**
+     * REVERSE 区名守卫（B2）：必须以 {@code .in-addr.arpa} / {@code .ip6.arpa} 结尾，
+     * 且后缀之前的前缀段逐标签形制合法（ip6 单十六进制字符、in-addr 0..255 十进制），
+     * 杜绝 {@code 2001-db8.ip6.arpa}、漏段等建出恒 NXDOMAIN 的无效反向区。
+     * 不硬性要求 32 nibble / 4 组八位组——部分委托反向区（RFC 2317 等）合法，必须放行。
+     */
+    private static void validateReverseZoneName(String zoneName, String type) {
+        if (!"REVERSE".equals(type)) {
+            return;
+        }
+        if (zoneName.endsWith(".ip6.arpa")) {
+            int nibbles = zoneName.length() - ".ip6.arpa".length();
+            if (nibbles <= 0) {
+                throw new IllegalArgumentException("ip6.arpa 反向区名必须以十六进制半字节段开头");
+            }
+            for (String label : zoneName.substring(0, nibbles).split("\\.")) {
+                if (label.length() != 1 || Character.digit(label.charAt(0), 16) < 0) {
+                    throw new IllegalArgumentException("ip6.arpa 前缀段标签必须为单个十六进制字符: " + label);
+                }
+            }
+            return;
+        }
+        if (zoneName.endsWith(".in-addr.arpa")) {
+            String octets = zoneName.substring(0, zoneName.length() - ".in-addr.arpa".length());
+            if (octets.isEmpty()) {
+                throw new IllegalArgumentException("in-addr.arpa 反向区名必须以十进制段开头");
+            }
+            for (String label : octets.split("\\.")) {
+                if (label.isEmpty() || label.length() > 3
+                        || label.chars().anyMatch(c -> c < '0' || c > '9')
+                        || Integer.parseInt(label) > 255) {
+                    throw new IllegalArgumentException("in-addr.arpa 前缀段标签必须为 0..255 十进制: " + label);
+                }
+            }
+            return;
+        }
+        throw new IllegalArgumentException("REVERSE 区的区名必须以 .in-addr.arpa 或 .ip6.arpa 结尾");
+    }
+
     private static String normalizeZoneType(String raw) {
         String type = raw == null || raw.isBlank()
                 ? "FORWARD" : raw.trim().toUpperCase(Locale.ROOT);
@@ -856,12 +1045,72 @@ public final class ZoneController {
     }
 
     private <T> T withWriteLock(WriteAction<T> action) throws IOException {
-        writeLock.lock();
+        // 写锁带超时获取（防死锁降级）：无参 lock() 在持锁线程因磁盘 I/O 卡死时
+        // 会让后续全部写请求（含 DDNS 与 Zone 修改）无限期排队，管理面假死。
+        boolean acquired;
+        try {
+            acquired = writeLock.tryLock(WRITE_LOCK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ServiceBusyException("系统正忙，请稍后重试");
+        }
+        if (!acquired) {
+            throw new ServiceBusyException("系统正忙，请稍后重试");
+        }
         try {
             return action.run();
         } finally {
             writeLock.unlock();
         }
+    }
+
+    /**
+     * 500 错误响应脱敏：文件系统异常（如 ENAMETOOLONG 的 FileSystemException）的
+     * {@code getMessage()} 回显服务器绝对路径，绝不下发前端（信息泄露红线）。
+     * 响应只携带操作文案与异常简单类名，详细堆栈仅写入本地 ERROR 日志。
+     *
+     * @param operation 用户可读的操作名（如「创建 Zone」）
+     * @param e         底层异常
+     * @return 脱敏后的响应消息
+     */
+    private static String ioFailure(String operation, Exception e) {
+        System.err.println("[ERROR] " + operation + "失败: " + e);
+        e.printStackTrace(System.err);
+        return operation + "失败(" + e.getClass().getSimpleName() + ")";
+    }
+
+    /**
+     * 记录 ZONE_UPDATE 审计（非阻塞 offer，绝不拖慢写操作响应）：
+     * {@code user=Bearer 会话用户名, clientIp=请求来源, action=ZONE_UPDATE,
+     * target=Zone/视图名, detail="Zone: xxx, Action: xxx"}。
+     * Zone 写操作是权威解析数据的唯一变更入口，任何创建/修改/删除/移动都必须留痕，
+     * 否则攻击者篡改解析记录后将无迹可查（等保「安全审计」红线）。
+     *
+     * @param exchange 当前请求（用于反解用户名与客户端 IP）
+     * @param target   作用对象（Zone 名或视图 ID）
+     * @param details  附加描述（形如 {@code Zone: xxx, Action: create}）
+     */
+    private void audit(HttpExchange exchange, String target, String details) {
+        if (auditLog == null) {
+            return;
+        }
+        auditLog.record(resolveUsername(exchange), SecurityAuditFilter.clientIpOf(exchange),
+                "ZONE_UPDATE", target, details);
+    }
+
+    /**
+     * 反解操作者用户名：优先 Bearer 会话（{@code HttpRouter.bearerToken}）；
+     * 会话缺失/失效时回退 {@code admin}（本管理面单管理员模型下的安全默认值）。
+     */
+    private String resolveUsername(HttpExchange exchange) {
+        String token = HttpRouter.bearerToken(exchange);
+        if (auth != null && token != null) {
+            AuthService.Session session = auth.validate(token);
+            if (session != null) {
+                return session.username();
+            }
+        }
+        return "admin";
     }
 
     private static void moveAtomically(Path source, Path target) throws IOException {

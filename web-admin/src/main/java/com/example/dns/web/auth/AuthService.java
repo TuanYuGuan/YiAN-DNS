@@ -45,9 +45,36 @@ public final class AuthService {
         return username;
     }
 
+    /**
+     * 时序侧信道诱饵哈希（用户名不存在时替代真实哈希参与比对）：
+     * 与真实哈希同格式（pbkdf2$120000$…），保证 {@link PasswordHasher#matches}
+     * 无论走真哈希还是诱饵都执行一次完整 PBKDF2（120000 迭代）。
+     * 静态初始化一次，不产生每请求开销。
+     */
+    private static final String DECOY_HASH = PasswordHasher.hash("decoy-timing-guard");
+
+    /**
+     * 管理员登录（时序恒定版）。
+     * <p>
+     * <b>时序侧信道防御（MiMO 红队 P0）：</b>旧实现
+     * {@code user != null && verifyPassword(...)} 依赖 {@code &&} 短路——用户名不存在时
+     * 直接跳过约 100ms 的 PBKDF2 计算，攻击者可通过测量响应时间精准枚举有效用户名。
+     * 现在无论用户名是否存在，都强制执行一次完整 PBKDF2（用户名不存在时对
+     * {@link #DECOY_HASH} 诱饵哈希比对），成功/密码错/用户不存在三条路径的耗时差
+     * 收敛到毫秒级，彻底堵死时序探测。密码为 null 同样以空串参与计算，
+     * 避免 null 快速失败路径泄露信息。</p>
+     *
+     * @param user     尝试的用户名
+     * @param password 尝试的密码
+     * @return 会话；凭据不匹配（含用户名不存在）返回 null
+     */
     public Session login(String user, String password) {
         purgeExpired();
-        if (!constantTimeEquals(username, user) || !PasswordHasher.matches(password, passwordHash)) {
+        boolean usernameMatches = constantTimeEquals(username, user);
+        boolean passwordMatches = PasswordHasher.matches(
+                password == null ? "" : password,
+                usernameMatches ? passwordHash : DECOY_HASH);
+        if (!usernameMatches || !passwordMatches) {
             return null;
         }
         String token = newToken();

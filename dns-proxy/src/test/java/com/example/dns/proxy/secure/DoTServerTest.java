@@ -500,4 +500,163 @@ class DoTServerTest {
             return socket.getLocalPort();
         }
     }
+
+    /**
+     * Test scenario: Slowloris 攻击者完成 TLS 握手后只发 1 个字节（半截长度前缀）并保持——
+     * 绝对存活时间（maxRequestSeconds=1）到点必须强制断开。IdleStateHandler 的 30 秒
+     * 空闲语义会被这种"慢速滴灌"绕过，绝对时限不提供任何续命路径。
+     */
+    @Test
+    void slowlorisConnectionKilledByAbsoluteTimeout() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial(), 30, null, null, null, 1, null);
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(5_000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                out.writeByte(0x01);
+                out.flush();
+
+                long startNanos = System.nanoTime();
+                int read = socket.getInputStream().read();
+                long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+
+                assertEquals(-1, read, "慢速连接（半截报文不发完）必须在绝对时限后被强制断开");
+                assertTrue(elapsedMs < 2_500 && elapsedMs >= 300,
+                        "断开必须发生在 1 秒绝对窗口附近: " + elapsedMs + "ms");
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    /**
+     * Test scenario: 正常客户端 Keep-Alive 复用不受绝对时限误杀——完整收发一个请求后
+     * 空闲 1.5 秒（超过 maxRequestSeconds=1）再发第二个请求仍正常应答
+     * （绝对时限只针对"连了不发/发了半截"，空闲回收由 IdleStateHandler 30 秒承担）。
+     */
+    @Test
+    void keepAliveReuseNotKilledByAbsoluteTimeout() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial(), 30, null, null, null, 1, null);
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(5_000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+
+                Message first = buildQuery();
+                byte[] wire = first.toWire();
+                out.writeShort(wire.length);
+                out.write(wire);
+                out.flush();
+                int length = in.readUnsignedShort();
+                byte[] payload = new byte[length];
+                in.readFully(payload);
+                assertEquals(first.getHeader().getID(),
+                        new Message(payload).getHeader().getID(), "首个请求必须正常应答");
+
+                Thread.sleep(1_500);
+                Message second = buildQuery();
+                byte[] wire2 = second.toWire();
+                out.writeShort(wire2.length);
+                out.write(wire2);
+                out.flush();
+                int length2 = in.readUnsignedShort();
+                byte[] payload2 = new byte[length2];
+                in.readFully(payload2);
+                assertEquals(second.getHeader().getID(),
+                        new Message(payload2).getHeader().getID(),
+                        "报文间隔超过绝对时限的 Keep-Alive 复用不得被误杀（帧间窗口 5s 内放行）");
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    /**
+     * Test scenario: MiMO 二阶修复回归——帧间空洞（红队 PoC 实测 90.4s 存活）。
+     * 完整查询应答后静默超过帧间最大允许间隔（5s）：旧实现 REQUEST_COMPLETE 后
+     * 取消守卫、退化为 IdleStateHandler，攻击者帧间字节滴漏可无限保活；修复后
+     * 帧间窗口到点必须强制断开。
+     */
+    @Test
+    void silentKeepAliveAfterResponseKilledByFrameGapWindow() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial(), 30, null, null, null, 2, null);
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(9_000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+
+                Message first = buildQuery();
+                byte[] wire = first.toWire();
+                out.writeShort(wire.length);
+                out.write(wire);
+                out.flush();
+                int length = in.readUnsignedShort();
+                in.readFully(new byte[length]); // 响应收齐：进入帧间窗口（5s）
+
+                long startNanos = System.nanoTime();
+                int read = socket.getInputStream().read();
+                long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+
+                assertEquals(-1, read, "响应后静默超过帧间间隔（5s）必须被强制断开");
+                assertTrue(elapsedMs >= 3_500 && elapsedMs < 8_000,
+                        "断开必须发生在帧间窗口（5s）附近而不是 30s 空闲到点: " + elapsedMs + "ms");
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    /**
+     * Test scenario: 帧间窗口内的正常复用不受影响——响应后 3s（已超过
+     * maxRequestSeconds=1 的旧绝对窗口、但远小于 5s 帧间间隔）再发第二个请求
+     * 仍正常应答，证明帧间窗口的放行区间界定正确。
+     */
+    @Test
+    void reuseWithinFrameGapWindowStillWorks() throws Exception {
+        DoTServer server = new DoTServer(new InetSocketAddress("127.0.0.1", 0),
+                newHandler(), generateTlsMaterial(), 30, null, null, null, 1, null);
+        try {
+            server.start();
+            try (SSLSocket socket = openTrustingSocket(server.localAddress().getPort())) {
+                socket.setSoTimeout(5_000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+
+                Message first = buildQuery();
+                byte[] wire = first.toWire();
+                out.writeShort(wire.length);
+                out.write(wire);
+                out.flush();
+                int length = in.readUnsignedShort();
+                byte[] payload1 = new byte[length];
+                in.readFully(payload1);
+                assertEquals(first.getHeader().getID(),
+                        new Message(payload1).getHeader().getID(),
+                        "首个请求必须正常应答");
+
+                Thread.sleep(3_000);
+                Message second = buildQuery();
+                byte[] wire2 = second.toWire();
+                out.writeShort(wire2.length);
+                out.write(wire2);
+                out.flush();
+                int length2 = in.readUnsignedShort();
+                byte[] payload2 = new byte[length2];
+                in.readFully(payload2);
+                assertEquals(second.getHeader().getID(),
+                        new Message(payload2).getHeader().getID(),
+                        "帧间窗口（5s）内的 Keep-Alive 复用必须正常应答");
+            }
+        } finally {
+            server.stop();
+        }
+    }
 }

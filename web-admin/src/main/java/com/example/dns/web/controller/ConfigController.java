@@ -88,8 +88,10 @@ public final class ConfigController {
             HttpRouter.respondJson(exchange, 400,
                     ConfigUpdateResponse.failed(ValidationError.fromConfigErrors(e.errors())));
         } catch (ConfigPersistenceException e) {
+            // 详细原因（磁盘 IO 异常可能含绝对路径）只进审计落库，绝不回显前端（信息泄露红线）
             recordAudit(exchange, patch, "CONFIG_PERSIST_FAILED", "error: " + e.getMessage());
-            HttpRouter.respondJson(exchange, 500, ApiError.of("PERSIST_FAILED", e.getMessage()));
+            HttpRouter.respondJson(exchange, 500, ApiError.of("PERSIST_FAILED",
+                    "配置持久化失败(" + e.getClass().getSimpleName() + ")"));
         }
     }
 

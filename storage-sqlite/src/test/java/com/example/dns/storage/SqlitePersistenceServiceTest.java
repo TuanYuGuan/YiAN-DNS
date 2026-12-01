@@ -66,6 +66,27 @@ class SqlitePersistenceServiceTest {
         return builder.open();
     }
 
+    /**
+     * 与 {@link #newService} 相同但关闭启动即时清理：retention 用例先插入过期行再断言
+     * 删除计数，若允许后台 startup cleanup 并发首轮删除，虚拟线程调度时机决定谁删到行，
+     * 计数断言在「后台先删」时归 0（2026-12-01 全量回归确定性复现的竞态）。禁用后
+     * 清理只由测试线程显式触发，结果确定。
+     */
+    private SqlitePersistenceService newServiceDeterministic(long statsMs, long queryMs,
+                                                             long auditMs, Map<String, Double> stats)
+            throws IOException, SQLException {
+        SqlitePersistenceService.Builder builder = SqlitePersistenceService.builder()
+                .dbFile(tempDir.resolve("yiandns.db"))
+                .statisticsRetentionMillis(statsMs)
+                .queryLogRetentionMillis(queryMs)
+                .auditLogRetentionMillis(auditMs)
+                .cleanupOnStartup(false);
+        if (stats != null) {
+            builder.statsCollector(() -> stats);
+        }
+        return builder.open();
+    }
+
     @Test
     @DisplayName("连接初始化即开启 WAL；重复打开同一文件建表幂等、数据延续")
     void walEnabledAndDdlIdempotent() throws Exception {
@@ -130,7 +151,8 @@ class SqlitePersistenceServiceTest {
     @DisplayName("独立保留期：三表按各自阈值清理过期行，未过期保留，并执行空间回收")
     void retentionCleanupsAreIndependent() throws Exception {
         long now = System.currentTimeMillis();
-        service = newService(DAY_MS, 2 * DAY_MS, 3 * DAY_MS,
+        // 禁用 startup cleanup：删除计数只能来自本用例 147 行的显式 cleanupOnce（确定性）
+        service = newServiceDeterministic(DAY_MS, 2 * DAY_MS, 3 * DAY_MS,
                 Map.of(SqlitePersistenceService.KEY_COUNTER_PREFIX + "alive", 1.0d));
         // 先刷入未过期统计（updated_at=now），再插入过期行
         service.flushStatisticsNow();

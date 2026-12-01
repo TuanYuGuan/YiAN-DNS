@@ -133,7 +133,11 @@ public record DnsConfig(
      */
     public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
                                String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
-                               boolean udpEnabled, boolean ipv6Enabled, boolean recursionEnabled) {
+                               boolean udpEnabled, boolean ipv6Enabled, boolean recursionEnabled,
+                               int maxRequestTime) {
+        /** server.maxRequestTime 缺省值（秒）：连接建立到读完完整报文的绝对时限。 */
+        public static final int DEFAULT_MAX_REQUEST_TIME_SECONDS = 10;
+
         public ServerConfig {
             bindAddress = bindAddress == null || bindAddress.isBlank() ? "0.0.0.0" : bindAddress;
             hostname = hostname == null ? "" : hostname.trim();
@@ -144,6 +148,9 @@ public record DnsConfig(
             dot = dot == null ? DotConfig.defaults() : dot;
             doh = doh == null ? DohConfig.defaults() : doh;
             doq = doq == null ? DoqConfig.defaults() : doq;
+            // 绝对超时钳制：非正数回退默认 10 秒（防误配 0 关闭防御）
+            maxRequestTime = maxRequestTime <= 0
+                    ? DEFAULT_MAX_REQUEST_TIME_SECONDS : maxRequestTime;
         }
 
         /** 旧 10 参构造器：默认关闭 IPv6（保持 v1.0.x 行为）、开启全局递归。 */
@@ -160,6 +167,14 @@ public record DnsConfig(
                             boolean udpEnabled, boolean ipv6Enabled) {
             this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq,
                     udpEnabled, ipv6Enabled, true);
+        }
+
+        /** 兼容 v1.1.0-RC2 及之前的 12 参构造器：绝对超时默认 10 秒。 */
+        public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
+                            String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
+                            boolean udpEnabled, boolean ipv6Enabled, boolean recursionEnabled) {
+            this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq,
+                    udpEnabled, ipv6Enabled, recursionEnabled, DEFAULT_MAX_REQUEST_TIME_SECONDS);
         }
 
         /** 旧 9 参构造器：默认启用 UDP 监听。 */

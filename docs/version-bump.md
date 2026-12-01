@@ -180,3 +180,99 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   空标签畸形报文（服务端正确回 FORMERR rcode=1），构造前必须 `rstrip('.')`。
 - 本轮未改动 API-Server，不涉及 API-Server 发布；根目录
   `dns-proxy-1.1.0-Beta3.jar` 为前轮发布产物，保留留档。
+
+### v1.1.0-RC2（2026-12-01）
+
+- **版本：1.1.0-RC2，代号 Marhaba 不变**（代号区间 1.0.0→1.2.20 由
+  `DnsGatewayApplication.releaseCodename` 区间判定自动覆盖，产品代码零改动；
+  代号覆盖测试新增 `1.1.0-RC2` 断言两行，`SystemInfoSamplerTest` 同步新增一行）。
+- **功能增量（IPv6 边界修复轮，白盒审计 B1–B4+C 全部落地）**：
+  ① B1：`ZoneFileParser/ZoneFileEditor.valueOf` AAAA 改 `rdataToString()`——
+  导入 zone 的 `IN AAAA ::ffff:a.b.c.d` 不再退化点分文本，应答编码
+  `Record.fromString` 回读无损，修复权威应答记录静默丢失；管理面该行编辑回路打通；
+  ② B2：`ZoneController.validateReverseZoneName`——REVERSE 建区强校验 arpa 后缀与
+  前缀段形制（ip6 单十六进制字符/in-addr 0..255），400 `INVALID_REVERSE_ZONE`，
+  RFC 2317 部分委托区放行；
+  ③ B3：`ZoneFileEditor.compactIpv6`（RFC 5952 字节级压缩）统一视图目录名
+  （实测形态 `v6_2001_db8___32`，`::` 尾段与分隔符叠加三下划线；全零网络回退
+  未压缩保证 `ViewDirectoryName.parse` round-trip）；`createView` 增加
+  `hasSamePrefixView`/`sameCidr` 逐字节语义查重（不依赖 byte[] 引用语义的 equals），
+  存量非压缩目录兼容读、同前缀 409；
+  ④ B4：`ZoneFileEditor.address()` 拒绝 IPv4-compatible（RFC 4291 §2.5.5.1），
+  排除特殊地址 `::` 与 `::1`；
+  ⑤ C：`zoneDefaultTtl` + `ZoneController.effectiveTtl`——新建/修改缺省 TTL
+  继承本区 SOA Minimum（写回仍逐条显式 TTL）。
+  ⑥ 附带：`SqlitePersistenceService.Builder.cleanupOnStartup(boolean)`（默认 true
+  生产语义不变）修复 retention 测试与启动即时清理的调度竞态。
+- **升版口径**：14 个 `pom.xml` + `package.json` + `README.md`/`README_en.md`
+  各 8 处版本行与 jar 名引用；`package-lock.json` 经 `npm install
+  --package-lock-only` 仅根 2 处更新至 `1.1.0-RC2`，依赖树零触及（version
+  形态全量合法校验通过）；RC1 残留 grep 仅本文档历史行。
+- **测试基线**：`build.ps1 clean package` 一次通过，全链 **810/0/0/0**
+  （web-admin **304/0** = 287 + IPv6 审计 14 + ZoneController 新增 3、
+  local-zone **37/0** = 30 + `ZoneIpv6BoundaryAuditTest` 7、dns-proxy **119/0**、
+  storage 12/0）。
+- **发布实证**：manifest `Main-Class`/`Implementation-Version: 1.1.0-RC2` 双项；
+  根 jar `dns-proxy-1.1.0-RC2.jar` 与 target SHA256 一致
+  （**5a21287a…3527db**，33,625,389 字节）；`original-*.jar` 清理；
+  javap 实证 `ZoneFileEditor.compactIpv6/isIpv4Compatible/zoneDefaultTtl`、
+  `ZoneController.validateReverseZoneName/hasSamePrefixView/effectiveTtl` +
+  `INVALID_REVERSE_ZONE` 常量、`SqlitePersistenceService.cleanupOnStartup`、
+  `ZoneFileParser` 常量池 `rdataToString` 均已入 jar；前端零改动复用
+  `index-Qn2KN533.js`。实跑（`TestServer/diag/rc2-packcheck/` + 53153/18080 +
+  dataDir 绝对路径隔离）横幅 `当前版本：v1.1.0-RC2 Marhaba`、Zone 2 区 7 记录装载；
+  **IPv6 端到端 23/23**：B1 mapped AAAA 应答 16 字节 wire 形态（修复前空答）+
+  导入 v6 记录继承 $TTL、PTR 回归、B2 六例（乱序/非 arpa/超 255 拒绝 +
+  16-nibble/RFC2317/FORWARD 放行）、B4 compat 拒绝与 `::1` 排除、C 缺省 TTL
+  三链路（响应/落盘/reload UDP 全 600）、B3 压缩目录 + 双向语义查重 409 +
+  无第二目录；临时文件零残留、端口已释放。
+- 本轮未改动 API-Server，不涉及 API-Server 发布；根目录
+  `dns-proxy-1.1.0-RC1.jar` 为前轮发布产物，保留留档。
+### v1.1.0-RC3（2026-12-01）
+
+- **版本：1.1.0-RC3，代号 Marhaba 不变**（区间判定自动覆盖，产品代码零改动）。
+- **功能增量（RC2 红队极限测试矩阵三轮修复，6 未防御项中 5 项收口）**：
+  - 修复轮一（UDP TC + TXT 毒化）：`UdpDnsProxyServer.truncateForUdp`——UDP 出口
+    按客户端 EDNS0 声明（无则 512）判定，超限 `Flags.TC` 原生按位置位并剥离
+    Answer/Authority（保留 Question+OPT）；`ZoneFileEditor` TXT 255 字节按 code point
+    切分（BIND `"a" "b"` 多串写盘）+ 4096 总上限 400；`ZoneFileParser/ZoneFileEditor.read`
+    坏行容错跳过 + `ZoneRecordsDto.warnings` 透传前端，`DnsjavaCodec.toDnsRecord`
+    失败打 WARN 不再静默；彻底修复"超长 TXT 单条记录毒化整个 Zone 管理面 500/NXDOMAIN"。
+  - 修复轮二（三项 P2）：createZone 文件名（zoneName+`.zone` ≤255）前置校验
+    400 `INVALID_ZONE_NAME` + 全部 500 响应脱敏（`ioFailure` helper、HttpRouter 兜底
+    只回异常类名，路径泄露红线）；EDNS0 应答 OPT 动态协商
+    `min(max(clientPayload,512),4096)`（废除硬编码 1232，UDP 出口截断口径同步钳制）；
+    `withWriteLock`/DDNS `tryLock(3s)` → `ServiceBusyException` → 503 `SERVICE_BUSY`
+    （写锁防死锁降级，`WebAdminServer.builder.zoneWriteLock` 可注入）。
+  - 修复轮三（Slowloris 防御四任务）：`server.maxRequestTime`（默认 10s）+
+    `AbsoluteTimeoutHandler`（Netty `ctx.executor().schedule()` 绝对存活时间，
+    `REQUEST_COMPLETE_EVENT` 切回 Keep-Alive 空闲，绝不 Thread.sleep 轮询）+
+    TCP REQUEST/IDLE 双窗口状态机；DoH `maxConcurrentStreams(100)` + 流级超时
+    RST_STREAM（不关整条 HTTP/2 连接）；`ConnectionGuard` 连接准入闸门
+    （单 IP ≤50 / 全局 ≤10000，TCP/DoT/DoH 共享实例，compute 原子计数、
+    空桶精确清理）；指标 `dns.connections.active/rejected/slowloris_killed` +
+    `[WARN] 发现慢速攻击/连接耗尽，强制断开 IP: x.x.x.x`。
+- **升版口径**：14 个 `pom.xml` + `package.json` + `package-lock.json`（2 处）+
+  `README.md`/`README_en.md` 各 8 处；Java 源内历史版本注释按口径保留；
+  `README_en.md` 此前未纳入 grep 白名单（--include=README.md 漏配），本轮已纳入。
+- **测试基线**：`build.ps1 clean package` 一次通过，dns-proxy **137/0**
+  （基线 126 + ConnectionGuardTest 6 + TCP/DoT Slowloris e2e 5）、
+  web-admin 318/0、local-zone 38/0、config 链 107/0，四模块闭包 **847/0**。
+- **发布实证**：manifest `Main-Class`/`Implementation-Version: 1.1.0-RC3` 双项；
+  根 jar `dns-proxy-1.1.0-RC3.jar` 与 target SHA256 一致
+  （**bf08a84b55fb47d7…66a97a5991fb44d805de438bfcca24b8e428**，33,647,682 字节）；
+  `original-*.jar` 清理；字节码实证 `ConnectionGuard/AbsoluteTimeoutHandler/
+  ServiceBusyException/DoHServer` 均入 jar；前端 `ZoneSettings.vue` warnings 提示
+  轮新增产物 `index-Cf_YJQV0.js`（2,215,997 字节）入 jar 且入口引用一致。
+  实跑（`TestServer/diag/rc3-release/` + 53153/18080 + maxRequestTime=3 +
+  dataDir 绝对路径隔离）横幅 `当前版本：v1.1.0-RC3 Marhaba`、Zone 1 区 3 记录装载；
+  **端到端冒烟 4/4**：Zone 权威查询 NOERROR（192.0.2.10）、EDNS0 4096 协商
+  （应答 OPT payload=4096 逐字节一致）、Slowloris 半截前缀连接 **3.03s 被强杀**
+  （`[WARN] 发现慢速攻击/连接耗尽，强制断开 IP: 127.0.0.1` 实证）、TCP 正常查询；
+  临时库 6 表 + `SERVICE_STARTED`（udp=53153, tcp=53153, web=18080）；临时库清理、
+  诊断目录 rc3-release 保留作证据。
+- 教训：手搓 DNS 冒烟脚本连续踩四处报文构造坑（ARCOUNT 误置 1、OPT 缺 RDLENGTH、
+  root NAME 双字节、期望串长度错）——三次误判产品有缺陷，均以 dnsjava/jshell
+  逐字节实证排除，脚本缺陷最终全部收敛为 4/4 PASS；产品零改动。
+- 本轮未改动 API-Server，不涉及 API-Server 发布；根目录
+  `dns-proxy-1.1.0-RC2.jar` 为前轮发布产物，保留留档。
