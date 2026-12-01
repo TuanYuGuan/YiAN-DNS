@@ -276,3 +276,51 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   逐字节实证排除，脚本缺陷最终全部收敛为 4/4 PASS；产品零改动。
 - 本轮未改动 API-Server，不涉及 API-Server 发布；根目录
   `dns-proxy-1.1.0-RC2.jar` 为前轮发布产物，保留留档。
+
+### v1.1.0-RC4（2026-12-01）
+
+- **版本：1.1.0-RC4，代号 Marhaba 不变**（区间判定自动覆盖，产品代码零改动）。
+- **功能增量（安全收口轮）**：
+  - 等保三 P0：`LoginRateLimiter` 429 登录频控（白名单豁免开关）、`AuthService`
+    防短路伪哈希（时序 <20ms 实证）、审计降级落盘 `audit_fallback.log` + 后台捞取；
+  - MiMO 二阶四 P1：TCP 字节级 `readByteGuarded` 死线 + `AbsoluteTimeoutHandler`
+    帧间 5s 窗口（唯一取消点=关闭流程）、DoH HTTP/1.1 挂守卫（h2 流级已覆盖不重复挂）、
+    `ConnectionGuard` IPv6 /64 聚合（HexFormat 无 split）+ 分级熔断
+    （软限 10000/桶 >5 拒 ≤5 放/硬顶 12000）+ WARN CAS 节流。
+- **测试基线**：`build.ps1 clean package` 一次通过，全链 web-admin **326/0**、
+  dns-proxy **149/0**、storage **15/0**；新增 EmbeddedChannel 5 例 +
+  ConnectionGuardTest 10 例 + TCP/DoT e2e。
+- **发布实证**：manifest `Implementation-Version: 1.1.0-RC4` 双项；根 jar 与 target
+  SHA256 一致（**61a7a34b…c2aacc**，33,658,954 字节）；字节码实证 8 项新逻辑入包
+  （含 `DoHServer$1$1` 深层嵌套类排查）；实跑 `TestServer/diag/rc4-release/`
+  横幅 + 落库验证通过。
+
+### v1.1.0 正式版（2026-12-01，第十五轮发布）
+
+- **版本：1.1.0（正式版，无预发布后缀），代号 Marhaba 不变**。1.0.0→1.2.20
+  代号区间判定对纯语义版本同样覆盖，`PredictiveVirtualThreadGuardCalibrationTest`
+  代号断言补齐 RC3/RC4 并新增正式版 `1.1.0` 两行（本轮源代码唯一改动点，
+  1.0.0-Beta 系列断言全部保留）。
+- **升版口径**：14 个 `pom.xml` + `package.json` + `package-lock.json` +
+  `README.md`/`README_en.md` 各 8 处版本行与 jar 名引用（`dns-proxy-1.1.0.jar`、
+  manifest `1.1.0`、Docker tag `1.1.0`）；Java 源内历史版本注释按口径保留
+  （RC4 字面全库零残留实证）；Wiki 按用户要求暂不动。
+- **功能增量**：无新增功能——正式版固化 RC1→RC4 四轮全部内容（Zone 区管理增强 /
+  IPv6 边界修复 / 红队矩阵三轮修复 / 等保三 P0 + MiMO 二阶四 P1 安全收口）。
+- **测试基线**：`build.ps1 clean package` 一次通过，web-admin **326/0**、
+  dns-proxy **149/0**（含 `releaseCodenameCoversBeta2Line` 正式版断言）、
+  config 链 107/0、local-zone 38/0。
+- **发布实证**：manifest `Main-Class`/`Implementation-Version: 1.1.0` 双项；
+  根 jar `dns-proxy-1.1.0.jar` 与 target SHA256 一致
+  （**d0f91c0503231dd7…75771a97b1a73a49d811f9ff76a82af90892**，33,658,851 字节）；
+  `original-*.jar` 清理；字节码实证 `ConnectionGuard`/`AbsoluteTimeoutHandler`/
+  `LoginRateLimiter`/`ServiceBusyException` 四类入 jar；前端零改动复用
+  `index-Cf_YJQV0.js`。实跑（`TestServer/diag/1.1.0-release/` + 53153/18080 +
+  maxRequestTime=3 + dataDir 绝对路径隔离）横幅 `当前版本：v1.1.0 Marhaba`、
+  Zone 1 区 3 记录装载；**端到端冒烟 4/4**：Zone 权威查询 NOERROR（192.0.2.10）、
+  EDNS0 4096 协商（应答 OPT payload=4096 逐字节一致）、Slowloris 半截前缀连接
+  **3.05s 被强杀**（`[WARN] 发现慢速攻击/连接耗尽，强制断开 IP: 127.0.0.1`）、
+  TCP 正常查询；临时库 6 表 + `SERVICE_STARTED`（udp=53153, tcp=53153,
+  web=18080）；临时库清理、诊断目录 1.1.0-release 保留作证据。
+- 本轮未改动 API-Server，不涉及 API-Server 发布；根目录
+  `dns-proxy-1.1.0-RC4.jar` 为前轮发布产物，保留留档（RC1–RC4 全系留档共存）。

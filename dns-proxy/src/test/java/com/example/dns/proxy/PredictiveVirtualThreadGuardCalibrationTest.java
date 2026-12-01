@@ -207,6 +207,16 @@ class PredictiveVirtualThreadGuardCalibrationTest {
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.0-RC2"));
         assertEquals("Your name lit up my world.",
                 DnsGatewayApplication.releaseTagline("1.1.0-RC2"));
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.0-RC3"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.1.0-RC3"));
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.0-RC4"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.1.0-RC4"));
+        // 正式版（无预发布后缀）同样落在代号区间内：v1.1.0 Marhaba 发布口径断言。
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.0"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.1.0"));
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.0.4-Beta1"));
     }
 }
