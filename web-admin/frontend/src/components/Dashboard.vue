@@ -34,6 +34,7 @@
             <el-menu-item index="settings:basic">基本设置</el-menu-item>
             <el-menu-item index="settings:service">DNS服务</el-menu-item>
             <el-menu-item index="settings:rules">管控规则</el-menu-item>
+            <el-menu-item index="settings:ai">AI Engine</el-menu-item>
             <el-menu-item index="settings:protocol">DNS协议</el-menu-item>
           </el-sub-menu>
           <el-menu-item index="zones">
@@ -52,6 +53,7 @@
             <el-icon><DataBoard /></el-icon>
             <span>查询日志</span>
           </el-menu-item>
+
       </el-menu>
 
       <div class="sidebar-footer">
@@ -159,6 +161,13 @@
             </el-col>
           </el-row>
 
+          <!-- 流量看板区块（fragment 组件）：客户端 IP Top5 + 真实 vs 预测对比。
+               必须包在 el-row(flex) 容器内，两个 :md=12 的 el-col 才会与上方
+               「请求域名排行 / 拦截域名排行」同栅格并排；缺 el-row 会退化为上下并列。 -->
+          <el-row :gutter="20" class="card-row">
+            <DashboardMetrics />
+          </el-row>
+
           <el-row :gutter="20" class="card-row">
             <el-col :xs="24">
               <div class="panel panel-auto">
@@ -182,6 +191,7 @@
 
         <DashboardLogs v-else-if="activeNav === 'log-board'" />
 
+
         <LogSettings v-else />
       </div>
     </main>
@@ -192,11 +202,12 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, markRaw } from 'vue'
 import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
-import { Histogram, Setting, Document, Connection, Location, DataBoard } from '@element-plus/icons-vue'
+import { Histogram, Setting, Document, Connection, Location, DataBoard, TrendCharts } from '@element-plus/icons-vue'
 import StatCard from './StatCard.vue'
 import ChartCard from './ChartCard.vue'
 import LogSettings from './LogSettings.vue'
 import DashboardLogs from './DashboardLogs.vue'
+import DashboardMetrics from './DashboardMetrics.vue'
 import SettingsPanel from './SettingsPanel.vue'
 import ApiSettings from './ApiSettings.vue'
 import ZoneSettings from './ZoneSettings.vue'

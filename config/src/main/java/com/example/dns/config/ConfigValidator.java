@@ -478,6 +478,10 @@ public final class ConfigValidator {
     }
 
     private static void validateFilter(DnsConfig.FilterConfig filter, List<ConfigError> errors) {
+        if (filter.aiDgaThreshold() <= 0.0 || filter.aiDgaThreshold() > 1.0) {
+            errors.add(new ConfigError("filter.aiDgaThreshold",
+                    "AI 疑似 DGA 阈值需在 (0,1] 之间: " + filter.aiDgaThreshold()));
+        }
         validatePathList("filter.blocklists", filter.blocklistPaths(), errors);
         validatePathList("filter.allowlists", filter.allowlistPaths(), errors);
         validatePathList("filter.rewrites", filter.rewritePaths(), errors);

@@ -394,21 +394,99 @@ public record DnsConfig(
     }
 
 
+    /**
+     * 过滤段配置。
+     *
+     * @param blocklistPaths 全局黑名单文件路径列表
+     * @param allowlistPaths 全局白名单文件路径列表
+     * @param rewritePaths   全局域名改写文件路径列表
+     * @param clients        客户端级规则（IP/CIDR 匹配）
+     * @param aiDgaEnabled   AI 疑似 DGA 检测开关（观察模式：仅落盘不拦截）
+     * @param aiDgaThreshold AI 检测落盘阈值，须 (0,1]，越界回退 0.90
+     * @param aiModelVersion 特征库版本偏好：{@code auto}（跟随云端最新）或
+     *                       语义化 {@code vX.Y.Z}、带代号后缀 {@code vX.Y.Z-Codename}
+     *                       （如 {@code v1.0.2-Lite}，网关应用指定版本）；
+     *                       null/空白/非法形态净化为 {@code auto}
+     * @param aiReportEnabled AI 疑似威胁云端上报开关（众包降噪闭环：高危判定后
+     *                        仅 {@code domain+probability} 异步入队上报，默认关闭）
+     * @param aiDgaMode      AI 引擎运行模式：{@code OBSERVE}（默认，仅告警不拦截）
+     *                        / {@code BLOCK}（高危 NXDOMAIN）；null 净化为 OBSERVE
+     */
     public record FilterConfig(
             List<String> blocklistPaths,
             List<String> allowlistPaths,
             List<String> rewritePaths,
-            List<ClientRules> clients
+            List<ClientRules> clients,
+            boolean aiDgaEnabled,
+            double aiDgaThreshold,
+            String aiModelVersion,
+            boolean aiReportEnabled,
+            AiDgaMode aiDgaMode
     ) {
+        /** AI 疑似 DGA 检测默认阈值：模型恶意概率超过该值才落盘（观察模式，绝不拦截）。 */
+        public static final double DEFAULT_AI_DGA_THRESHOLD = 0.90;
+
+        /** 特征库版本默认偏好：跟随云端最新发布。 */
+        public static final String DEFAULT_AI_MODEL_VERSION = "auto";
+
+        /** 语义化版本形态（与 API-Server AiModelStore 校验同口径，允许「-代号」后缀）。 */
+        private static final java.util.regex.Pattern AI_MODEL_VERSION_PATTERN =
+                java.util.regex.Pattern.compile("^v\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9]{1,32})?$");
+
         public FilterConfig {
             blocklistPaths = blocklistPaths == null ? List.of() : List.copyOf(blocklistPaths);
             allowlistPaths = allowlistPaths == null ? List.of() : List.copyOf(allowlistPaths);
             rewritePaths = rewritePaths == null ? List.of() : List.copyOf(rewritePaths);
             clients = clients == null ? List.of() : List.copyOf(clients);
+            if (!(aiDgaThreshold > 0.0 && aiDgaThreshold <= 1.0)) {
+                aiDgaThreshold = DEFAULT_AI_DGA_THRESHOLD;
+            }
+            String version = aiModelVersion == null ? "" : aiModelVersion.trim();
+            if (!DEFAULT_AI_MODEL_VERSION.equals(version)
+                    && !AI_MODEL_VERSION_PATTERN.matcher(version).matches()) {
+                version = DEFAULT_AI_MODEL_VERSION;
+            }
+            aiModelVersion = version;
+            aiDgaMode = aiDgaMode == null ? AiDgaMode.OBSERVE : aiDgaMode;
+        }
+
+        /** 兼容旧 8 参签名（无运行模式）：默认观察模式，绝不拦截。 */
+        public FilterConfig(List<String> blocklistPaths, List<String> allowlistPaths,
+                            List<String> rewritePaths, List<ClientRules> clients,
+                            boolean aiDgaEnabled, double aiDgaThreshold,
+                            String aiModelVersion, boolean aiReportEnabled) {
+            this(blocklistPaths, allowlistPaths, rewritePaths, clients, aiDgaEnabled,
+                    aiDgaThreshold, aiModelVersion, aiReportEnabled, AiDgaMode.OBSERVE);
+        }
+
+        /** 兼容旧 7 参签名（无上报开关）：云端上报默认关闭。 */
+        public FilterConfig(List<String> blocklistPaths, List<String> allowlistPaths,
+                            List<String> rewritePaths, List<ClientRules> clients,
+                            boolean aiDgaEnabled, double aiDgaThreshold,
+                            String aiModelVersion) {
+            this(blocklistPaths, allowlistPaths, rewritePaths, clients, aiDgaEnabled,
+                    aiDgaThreshold, aiModelVersion, false);
+        }
+
+
+        /** 兼容旧 6 参签名：版本偏好默认 {@code auto}。 */
+        public FilterConfig(List<String> blocklistPaths, List<String> allowlistPaths,
+                            List<String> rewritePaths, List<ClientRules> clients,
+                            boolean aiDgaEnabled, double aiDgaThreshold) {
+            this(blocklistPaths, allowlistPaths, rewritePaths, clients, aiDgaEnabled,
+                    aiDgaThreshold, DEFAULT_AI_MODEL_VERSION, false);
+        }
+
+        /** 兼容旧 4 参签名：AI 疑似 DGA 检测默认关闭、阈值 0.90。 */
+        public FilterConfig(List<String> blocklistPaths, List<String> allowlistPaths,
+                            List<String> rewritePaths, List<ClientRules> clients) {
+            this(blocklistPaths, allowlistPaths, rewritePaths, clients, false,
+                    DEFAULT_AI_DGA_THRESHOLD);
         }
 
         public static FilterConfig defaults() {
-            return new FilterConfig(List.of(), List.of(), List.of(), List.of());
+            return new FilterConfig(List.of(), List.of(), List.of(), List.of(), false,
+                    DEFAULT_AI_DGA_THRESHOLD);
         }
     }
 
@@ -603,6 +681,11 @@ public record DnsConfig(
         filterNode.put("blocklists", new ArrayList<>(filter.blocklistPaths()));
         filterNode.put("allowlists", new ArrayList<>(filter.allowlistPaths()));
         filterNode.put("rewrites", new ArrayList<>(filter.rewritePaths()));
+        filterNode.put("aiDgaEnabled", filter.aiDgaEnabled());
+        filterNode.put("aiDgaThreshold", filter.aiDgaThreshold());
+        filterNode.put("aiModelVersion", filter.aiModelVersion());
+        filterNode.put("aiReportEnabled", filter.aiReportEnabled());
+        filterNode.put("aiDgaMode", filter.aiDgaMode().name());
         List<Map<String, Object>> clientNodes = new ArrayList<>();
         for (ClientRules clientRules : filter.clients()) {
             Map<String, Object> clientNode = new LinkedHashMap<>();

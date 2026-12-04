@@ -26,9 +26,27 @@ export function reportTelemetryNow() {
   return request('/api/v1/license/telemetry/report', { method: 'POST' })
 }
 
-/** 按 API Key 拉取源拦截列表（叠加本地加载状态）。 */
+/** 按 API Key 拉取上游拦截源（叠加本地加载状态）。 */
 export function fetchLicenseSources() {
   return request('/api/v1/license/sources')
+}
+
+/** 上游拦截源自动更新配置（enabled / intervalDays / lastRunAt）。 */
+export function fetchSourceAutoUpdate() {
+  return request('/api/v1/license/sources/auto-update')
+}
+
+/** 保存自动更新开关与周期（1/7/30/90/180 天）。 */
+export function saveSourceAutoUpdate(enabled, intervalDays) {
+  return request('/api/v1/license/sources/auto-update', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled, intervalDays })
+  })
+}
+
+/** 立即同步一轮（目录刷新 + 已启用源重拉，异步触发）。 */
+export function refreshSourcesNow() {
+  return request('/api/v1/license/sources/refresh-now', { method: 'POST' })
 }
 
 /** 开启并加载源（下载 → 解析 → 编译 → 热替换）。 */

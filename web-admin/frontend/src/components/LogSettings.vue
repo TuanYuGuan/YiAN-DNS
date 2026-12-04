@@ -156,7 +156,63 @@
                        layout="total, prev, pager, next, jumper"
                        @current-change="changePage" />
       </el-tab-pane>
+      <!-- Tab 5：AI 疑似威胁（DGA 观察模式：模型置信概率超阈值的查询，仅观察落盘、绝不拦截） -->
+      <el-tab-pane label="AI 疑似威胁" name="ai_dga">
+        <div class="log-toolbar">
+          <el-select v-model="rangeKey" class="range-select" @change="changeRange">
+            <el-option v-for="option in RANGE_OPTIONS" :key="option.value"
+                       :label="option.label" :value="option.value" />
+          </el-select>
+          <el-input v-model="keyword" class="search-input" clearable
+                    placeholder="客户端 IP / 查询域名"
+                    @keyup.enter="search" />
+          <el-button type="primary" :loading="loading" @click="search">查询</el-button>
+          <span class="toolbar-hint">共 {{ total }} 条 · 每页 {{ PAGE_SIZE }} 条 · 观察模式（不拦截）</span>
+        </div>
+        <el-table v-loading="loading" :data="rows" size="small" border stripe
+                  class="log-table" empty-text="该时间范围内暂无 AI 疑似威胁">
+          <el-table-column label="时间" width="180">
+            <template #default="{ row }">{{ formatTime(row.timestamp) }}</template>
+          </el-table-column>
+          <el-table-column prop="clientIp" label="客户端 IP" width="180" show-overflow-tooltip />
+          <el-table-column prop="domain" label="查询域名" min-width="280" show-overflow-tooltip />
+          <el-table-column label="AI 置信概率" width="240">
+            <template #default="{ row }">
+              <div class="ai-prob-cell">
+                <el-progress :percentage="probabilityPercent(row.probability)"
+                             :stroke-width="12" :color="probabilityColor(row.probability)"
+                             :show-text="false" class="ai-prob-bar" />
+                <el-tag type="warning" size="small" effect="plain" class="ai-prob-tag">
+                  {{ probabilityText(row.probability) }}
+                </el-tag>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="90" fixed="right">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="openAiDetail(row)">详情</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-pagination class="log-pagination" background :total="total"
+                       :page-size="PAGE_SIZE" :current-page="page"
+                       layout="total, prev, pager, next, jumper"
+                       @current-change="changePage" />
+      </el-tab-pane>
     </el-tabs>
+
+    <!-- AI 疑似威胁详情抽屉（紫色系，与黑名单红色区分；明确标注"仅观察不拦截"） -->
+    <el-drawer v-model="aiDetailVisible" title="AI 疑似威胁详情" size="40%">
+      <el-descriptions :column="1" border size="small">
+        <el-descriptions-item label="判定时间">{{ formatTime(aiDetailRow?.timestamp) }}</el-descriptions-item>
+        <el-descriptions-item label="客户端 IP">{{ aiDetailRow?.clientIp || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="查询域名">{{ aiDetailRow?.domain || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="AI 置信概率">
+          <el-tag type="warning" effect="dark">{{ probabilityText(aiDetailRow?.probability) }}</el-tag>
+        </el-descriptions-item>
+        <el-descriptions-item label="处置说明">观察模式：仅记录，不拦截、不修改 DNS 响应</el-descriptions-item>
+      </el-descriptions>
+    </el-drawer>
   </div>
 </template>
 
@@ -186,6 +242,9 @@ const rows = ref([])
 const total = ref(0)
 const loading = ref(false)
 const savingSettings = ref(false)
+/** AI 疑似威胁详情抽屉状态。 */
+const aiDetailVisible = ref(false)
+const aiDetailRow = ref(null)
 
 const errorThreshold = ref('WARN')
 const slowThresholdMs = ref(500)
@@ -209,6 +268,32 @@ function formatTime(timestamp) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '-'
   return date.toLocaleString('zh-CN', { hour12: false })
+}
+
+/** AI 概率 → 进度条百分比（0~100 整数）。 */
+function probabilityPercent(probability) {
+  const value = Number(probability)
+  if (!Number.isFinite(value)) return 0
+  return Math.max(0, Math.min(100, Math.round(value * 100)))
+}
+
+/** AI 概率 → 文案（保留 1 位小数百分比）。 */
+function probabilityText(probability) {
+  const value = Number(probability)
+  if (!Number.isFinite(value)) return '-'
+  return `${(value * 100).toFixed(1)}%`
+}
+
+/** AI 概率 → 进度条颜色：高置信紫、次高橙，区别于黑名单红色。 */
+function probabilityColor(probability) {
+  const value = Number(probability)
+  return value >= 0.97 ? '#a855f7' : '#f59e0b'
+}
+
+/** 打开 AI 疑似威胁详情抽屉。 */
+function openAiDetail(row) {
+  aiDetailRow.value = row
+  aiDetailVisible.value = true
 }
 
 /** 操作详情：target + details 合并展示，避免丢失上下文。 */
@@ -455,5 +540,19 @@ onBeforeUnmount(() => {
 .slow-critical {
   color: #ef4444;
   font-weight: 600;
+}
+.ai-prob-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-prob-bar {
+  flex: 1;
+  min-width: 90px;
+}
+.ai-prob-tag {
+  font-variant-numeric: tabular-nums;
+  color: #7c3aed;
+  border-color: #d8b4fe;
 }
 </style>

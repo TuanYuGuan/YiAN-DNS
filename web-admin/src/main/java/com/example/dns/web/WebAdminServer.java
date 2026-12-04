@@ -32,9 +32,11 @@ import com.example.dns.web.controller.PluginController;
 import com.example.dns.web.controller.QueryLogController;
 import com.example.dns.web.controller.RuleController;
 import com.example.dns.web.controller.LicenseController;
+import com.example.dns.web.controller.MetricsPredictController;
 import com.example.dns.web.controller.StatusController;
 import com.example.dns.web.controller.SystemController;
 import com.example.dns.web.controller.SystemInfoController;
+import com.example.dns.web.controller.TrafficStatsController;
 import com.example.dns.web.controller.UpstreamController;
 import com.example.dns.web.controller.ZoneController;
 import com.example.dns.web.dto.ApiError;
@@ -80,6 +82,10 @@ public final class WebAdminServer implements AdminServer {
     private final Runnable shutdownHandler;
     private final UpstreamStateResetter upstreamStateResetter;
     private final com.example.dns.storage.SqlitePersistenceService sqlitePersistence;
+    /** MLP 流量趋势预测只读端口（dns-proxy 装配注入；null 时预测接口 503）。 */
+    private final com.example.dns.web.PredictionSource predictionSource;
+    /** AI Engine 运行时门面（可为 null：未装配时/status 降级端点仍注册）。 */
+    private final AiEngineFacade aiEngine;
     private final Executor executor;
     /** Zone 写锁注入（测试用）；null 时 start() 自建。 */
     private final ReentrantLock zoneWriteLock;
@@ -104,6 +110,8 @@ public final class WebAdminServer implements AdminServer {
         this.shutdownHandler = builder.shutdownHandler;
         this.upstreamStateResetter = builder.upstreamStateResetter;
         this.sqlitePersistence = builder.sqlitePersistence;
+        this.predictionSource = builder.predictionSource;
+        this.aiEngine = builder.aiEngine;
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
@@ -134,21 +142,27 @@ public final class WebAdminServer implements AdminServer {
         new QueryLogController(queryLog).register(router);
         new RuleController(ruleService).register(router);
         if (license != null) {
-            // v1 授权状态 + API 源拦截列表（组件由网关装配注入；缺省不挂载）
+            // v1 授权状态 + 上游拦截源（组件由网关装配注入；缺省不挂载）
             new LicenseController(license.settings(), license.client(), license.sources(),
-                    license.reporter())
+                    license.reporter(), license.autoUpdater())
                     .register(router);
         }
         new PluginController(plugins).register(router);
         new ConfigController(configManager, auth, auditLog).register(router);
         new MetricsController(metrics, queryLog, connectionTracker).register(router);
         new PerformanceMetricsController(performanceMetrics).register(router);
+        // MLP 流量趋势预测：实时快照 + 最近 24h 预测历史（引擎/SQLite 未注入时对应端点 503）
+        new MetricsPredictController(predictionSource, sqlitePersistence).register(router);
+        // 流量看板：GET /api/v1/stats（24h 小时真实解析量 + 客户端 IP Top5；未启用 SQLite 时 503）
+        new TrafficStatsController(sqlitePersistence).register(router);
         new ConnectionsController(connectionTracker).register(router);
         new MaintenanceController(queryLog, metrics, performanceMetrics,
                 sqlitePersistence, auth, auditLog).register(router);
         new SystemController(restartHandler, shutdownHandler, auth, auditLog).register(router);
         new SystemInfoController().register(router);
         new UpstreamController(upstreamStateResetter).register(router);
+        // AI Engine：状态/云端版本透传/立即对齐（facade 未装配时端点降级 200，不 404）
+        new com.example.dns.web.controller.AiEngineController(aiEngine).register(router);
         // 本地 Zone：状态查询 + .zone 文件上传（ZoneManager 为空时接口返回 503）
         // DDNS：Basic 鉴权动态更新 A/AAAA（与 ZoneController 共享同一把 Zone 写锁，防并发写同一文件）
         // 写锁可注入（测试用）：占住注入锁即可端到端验证 503 SERVICE_BUSY 防死锁降级
@@ -234,21 +248,54 @@ public final class WebAdminServer implements AdminServer {
     }
 
     /**
-     * 授权与 API 源组件组（网关装配注入）。
+     * 授权与上游拦截源组件组（网关装配注入）。
      *
-     * @param settings 授权设置存储（API Key / 遥测开关）
-     * @param client   API-Server 客户端（授权查询 / 目录拉取 / 遥测）
-     * @param sources  API 源拦截列表管理器（开关 / 缓存 / 热替换）
-     * @param reporter 遥测上报器（“立即上报”端点用）；为空时该端点返回 503
+     * @param settings    授权设置存储（API Key / 遥测开关）
+     * @param client      API-Server 客户端（授权查询 / 目录拉取 / 遥测）
+     * @param sources     上游拦截源管理器（开关 / 缓存 / 热替换）
+     * @param reporter    遥测上报器（“立即上报”端点用）；为空时该端点返回 503
+     * @param autoUpdater 上游拦截源自动更新调度器（开关+周期端点用）；为空时
+     *                    GET auto-update 回显默认、PUT/refresh 返回 503
      */
     public record LicenseComponents(LicenseSettingsStore settings, ApiLicenseClient client,
                                     ApiRuleSourceManager sources,
-                                    TelemetryReporter reporter) {
+                                    TelemetryReporter reporter,
+                                    com.example.dns.web.license.ApiAutoUpdater autoUpdater) {
 
-        /** 兼容构造：无遥测上报器。 */
+        /** 兼容构造：无遥测上报器与自动更新调度。 */
         public LicenseComponents(LicenseSettingsStore settings, ApiLicenseClient client,
                                  ApiRuleSourceManager sources) {
-            this(settings, client, sources, null);
+            this(settings, client, sources, null, null);
+        }
+
+        /** 兼容构造：无自动更新调度。 */
+        public LicenseComponents(LicenseSettingsStore settings, ApiLicenseClient client,
+                                 ApiRuleSourceManager sources, TelemetryReporter reporter) {
+            this(settings, client, sources, reporter, null);
+        }
+    }
+
+    /**
+     * AI Engine 运行时门面（网关装配注入；解耦 web-admin 对 dns-proxy 类型的依赖）。
+     *
+     * <p>全部字段由 dns-proxy 侧以 lambda 闭包捕获更新器/配置引用——web-admin 模块
+     * 仅消费 {@link java.util.function.Supplier} 抽象，不出现 dga 包类型。
+     * 组件 {@code null} 时端点降级（status 报 {@code available:false}，
+     * versions 返回空表）。</p>
+     *
+     * @param status       运行态快照（engineEnabled/threshold/pinnedVersion/
+     *                     localModelVersion/allowlistCount/allowlistLastSyncAt）
+     * @param versionsJson 云端特征库版本列表原始 JSON（never-null 约定：失败返回空表）
+     * @param triggerCheck 异步触发一轮版本/白名单对齐（管理端“应用”后立即生效；可 null）
+     */
+    public record AiEngineFacade(java.util.function.Supplier<java.util.Map<String, Object>> status,
+                                 java.util.function.Supplier<String> versionsJson,
+                                 Runnable triggerCheck) {
+
+        /** 两参便捷构造：无显式触发（周期自然对齐）。 */
+        public AiEngineFacade(java.util.function.Supplier<java.util.Map<String, Object>> status,
+                              java.util.function.Supplier<String> versionsJson) {
+            this(status, versionsJson, null);
         }
     }
 
@@ -272,6 +319,8 @@ public final class WebAdminServer implements AdminServer {
         private Runnable shutdownHandler;
         private UpstreamStateResetter upstreamStateResetter;
         private com.example.dns.storage.SqlitePersistenceService sqlitePersistence;
+        private com.example.dns.web.PredictionSource predictionSource;
+        private AiEngineFacade aiEngine;
         private ReentrantLock zoneWriteLock;
 
         /**
@@ -293,6 +342,21 @@ public final class WebAdminServer implements AdminServer {
          */
         public Builder sqlitePersistence(com.example.dns.storage.SqlitePersistenceService value) {
             this.sqlitePersistence = value;
+            return this;
+        }
+
+        /**
+         * MLP 流量趋势预测只读端口（dns-proxy 侧 {@code TrafficPredictionService} 实现注入）。
+         * 为 null 时 {@code /api/v1/metrics/predict} 返回 503 PREDICTION_UNAVAILABLE。
+         */
+        public Builder predictionSource(com.example.dns.web.PredictionSource value) {
+            this.predictionSource = value;
+            return this;
+        }
+
+        /** AI Engine 运行时门面（网关装配；null=端点降级不挂载失败）。 */
+        public Builder aiEngine(AiEngineFacade value) {
+            this.aiEngine = value;
             return this;
         }
 

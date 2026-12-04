@@ -131,6 +131,17 @@ public final class SlowLogService {
         return flusher.capacity();
     }
 
+    /**
+     * 清空慢日志：丢弃队列中未落盘条目 + {@code DELETE FROM slow_logs}
+     * （管理端「清除保存数据」联动，writeGuard 互斥，模式同
+     * {@code AuditLogService.clearAll()}）。
+     *
+     * @throws SQLException 删表失败（调用方转 500 提示）
+     */
+    public void clearAll() throws SQLException {
+        flusher.clearAll(dao::clear);
+    }
+
     /** 停止刷盘并排空队列。 */
     public void close() {
         flusher.close();

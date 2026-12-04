@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -59,6 +60,13 @@ public final class SqlitePersistenceService implements AutoCloseable {
     public static final long DEFAULT_STATS_INTERVAL_MS = 5_000L;
     /** 保留期清理周期（毫秒，每小时一次）。 */
     public static final long DEFAULT_CLEANUP_INTERVAL_MS = 3_600_000L;
+    /**
+     * metrics_hourly_traffic 保留（毫秒）= 14 天：
+     * 在线学习需要「7 天样本 + 7 天同时段特征回看」，取覆盖两倍的窗口。
+     */
+    public static final long METRICS_HOURLY_RETENTION_MS = 14L * 24 * 3_600_000L;
+    /** metrics_prediction 保留（毫秒）= 30 天：下一期前端画图窗口。 */
+    public static final long METRICS_PREDICTION_RETENTION_MS = 30L * 24 * 3_600_000L;
     /** ShutdownHook 让位时长：dns-proxy 主钩子先行完成有序 close 的等待窗口。 */
     private static final long SHUTDOWN_YIELD_MS = 1_500L;
 
@@ -70,10 +78,13 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final RuntimeLogDao runtimeLogDao;
     private final SlowLogDao slowLogDao;
     private final UnifiedLogDao unifiedLogDao;
+    private final MetricsPredictDao metricsPredictDao;
     private final AuditLogService auditLog;
     private final ErrorLogService errorLog;
     private final RuntimeLogService runtimeLog;
     private final SlowLogService slowLog;
+    private final AiDgaLogDao aiDgaLogDao;
+    private final AiDgaLogService aiDgaLog;
     private final UnifiedLogService unifiedLog;
     private final LogRuntimeSettings logSettings;
     private final SqliteQueryLogStore queryLogStore;
@@ -102,7 +113,9 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.errorLogDao = new ErrorLogDao();
         this.runtimeLogDao = new RuntimeLogDao();
         this.slowLogDao = new SlowLogDao();
+        this.aiDgaLogDao = new AiDgaLogDao();
         this.unifiedLogDao = new UnifiedLogDao();
+        this.metricsPredictDao = new MetricsPredictDao();
         this.statisticsRetentionMillis = builder.statisticsRetentionMillis;
         this.queryLogRetentionMillis = builder.queryLogRetentionMillis;
         this.auditLogRetentionMillis = builder.auditLogRetentionMillis;
@@ -125,6 +138,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
                 builder.runtimeLogQueueCapacity);
         this.slowLog = new SlowLogService(storage, slowLogDao, logSettings,
                 builder.slowLogQueueCapacity);
+        this.aiDgaLog = new AiDgaLogService(storage, aiDgaLogDao,
+                AiDgaLogService.DEFAULT_QUEUE_CAPACITY);
         this.unifiedLog = new UnifiedLogService(storage, unifiedLogDao);
         this.statsLoop = statsCollector == null ? null
                 : Thread.ofVirtual().name("sqlite-stats-flusher").start(this::statsLoopBody);
@@ -206,11 +221,23 @@ public final class SqlitePersistenceService implements AutoCloseable {
                 connection -> runtimeLogDao.deleteBefore(connection, logCutoff));
         int slowDeleted = storage.executeWrite(
                 connection -> slowLogDao.deleteBefore(connection, logCutoff));
+        // AI 疑似 DGA 威胁日志同样沿用「解析日志保留时长」作为时间清理口径（与解析/审计一致）
+        int aiDgaDeleted = storage.executeWrite(
+                connection -> aiDgaLogDao.deleteBefore(connection, logCutoff));
         // 行数硬上限：防止死循环报错/慢查询在保留期内就撑爆磁盘
         int errorTrimmed = storage.executeWrite(
                 connection -> errorLogDao.trimToMaxRows(connection, errorLogMaxRows));
         int slowTrimmed = storage.executeWrite(
                 connection -> slowLogDao.trimToMaxRows(connection, slowLogMaxRows));
+        // MLP 预测两表纳入同一轮清理：小时流量按 14 天窗口、预测行按 30 天画图窗口
+        long metricsHourlyCutoff = now - METRICS_HOURLY_RETENTION_MS;
+        long metricsPredictionCutoff = now - METRICS_PREDICTION_RETENTION_MS;
+        int metricsHourlyDeleted = storage.executeWrite(
+                connection -> metricsPredictDao.deleteHourTrafficBefore(
+                        connection, metricsHourlyCutoff));
+        int metricsPredictionsDeleted = storage.executeWrite(
+                connection -> metricsPredictDao.deletePredictionsBefore(
+                        connection, metricsPredictionCutoff));
         String vacuumMode = storage.vacuumOrIncremental();
         Map<String, Object> report = new LinkedHashMap<>();
         report.put("queryLogsDeleted", queryDeleted);
@@ -219,8 +246,11 @@ public final class SqlitePersistenceService implements AutoCloseable {
         report.put("errorLogsDeleted", errorDeleted);
         report.put("runtimeLogsDeleted", runtimeDeleted);
         report.put("slowLogsDeleted", slowDeleted);
+        report.put("aiDgaLogsDeleted", aiDgaDeleted);
         report.put("errorLogsTrimmed", errorTrimmed);
         report.put("slowLogsTrimmed", slowTrimmed);
+        report.put("metricsHourlyTrafficDeleted", metricsHourlyDeleted);
+        report.put("metricsPredictionsDeleted", metricsPredictionsDeleted);
         report.put("vacuum", vacuumMode);
         return report;
     }
@@ -245,9 +275,66 @@ public final class SqlitePersistenceService implements AutoCloseable {
         auditLog.clearAll();
     }
 
+    /**
+     * 清空综合日志四表（错误/运行/慢/AI 疑似威胁），管理端「清除保存数据」联动：
+     * 每表各自丢弃待落盘队列 + DELETE 整表（writeGuard 互斥，模式同
+     * {@link #clearAuditLogs()}）。四表否则只能等每小时保留期清理与行数上限，
+     * 用户无任何手动入口（v1.1.5-Beta2「AI 疑似威胁清不掉」根因修复）。
+     *
+     * @throws SQLException 任一表删除失败（调用方转 500 提示）
+     */
+    public void clearUnifiedLogs() throws SQLException {
+        errorLog.clearAll();
+        runtimeLog.clearAll();
+        slowLog.clearAll();
+        aiDgaLog.clearAll();
+    }
+
     /** 解析日志 SQLite store（v1.1.0-Beta3 起为 QueryLogService 的唯一持久化通道）。 */
     public SqliteQueryLogStore queryLogStore() {
         return queryLogStore;
+    }
+
+    // ================= 流量看板只读聚合（GET /api/v1/stats 与预测历史） =================
+
+    /**
+     * 时间窗内请求量最高的客户端 IP 榜（流量看板 Top5；query_logs 强制带时间约束）。
+     *
+     * @param sinceEpochMs 窗口起点（含，epoch 毫秒）
+     * @param limit        条数上限
+     * @return 按命中数降序的 IP 榜
+     * @throws SQLException 聚合失败
+     */
+    public List<QueryLogDao.ClientHit> topClientIps(long sinceEpochMs, int limit)
+            throws SQLException {
+        return storage.executeRead(connection ->
+                queryLogDao.topClients(connection, sinceEpochMs, limit));
+    }
+
+    /**
+     * 整点对齐的封口小时流量（流量看板 24h 真实解析量柱）。
+     *
+     * @param fromBucketMillisInclusive 起始整点毫秒（含）
+     * @return 整点毫秒 → 解析次数（升序）
+     * @throws SQLException 查询失败
+     */
+    public Map<Long, Long> loadHourTrafficSince(long fromBucketMillisInclusive)
+            throws SQLException {
+        return storage.executeRead(connection ->
+                metricsPredictDao.loadHourTrafficSince(connection, fromBucketMillisInclusive));
+    }
+
+    /**
+     * 目标小时 ≥ 下界的预测历史（同目标取最新一条，供看板对比图折线）。
+     *
+     * @param sinceTargetBucketMillis 目标小时下界（含，整点 epoch 毫秒）
+     * @return 按目标小时倒序的预测行
+     * @throws SQLException 查询失败
+     */
+    public List<MetricsPredictDao.PredictionRow> recentPredictions(long sinceTargetBucketMillis)
+            throws SQLException {
+        return storage.executeRead(connection ->
+                metricsPredictDao.recentPredictions(connection, sinceTargetBucketMillis, 24));
     }
 
     /** 操作日志异步刷盘服务。 */
@@ -268,6 +355,11 @@ public final class SqlitePersistenceService implements AutoCloseable {
     /** 慢日志异步刷盘服务（阈值由 {@link #logSettings()} 动态控制）。 */
     public SlowLogService slowLog() {
         return slowLog;
+    }
+
+    /** AI 疑似 DGA 威胁日志异步刷盘服务（观察模式，绝不拦截）。 */
+    public AiDgaLogService aiDgaLog() {
+        return aiDgaLog;
     }
 
     /**
@@ -319,6 +411,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
         map.put("statistics", statisticsRetentionMillis);
         map.put("queryLogs", queryLogRetentionMillis);
         map.put("auditLogs", auditLogRetentionMillis);
+        map.put("aiDgaLogs", queryLogRetentionMillis);
         return Map.copyOf(map);
     }
 
@@ -444,6 +537,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
         slowLog.close();
         errorLog.close();
         runtimeLog.close();
+        aiDgaLog.close();
         if (statsLoop != null) {
             statsLoop.interrupt();
             joinQuietly(statsLoop);

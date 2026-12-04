@@ -324,3 +324,115 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   web=18080）；临时库清理、诊断目录 1.1.0-release 保留作证据。
 - 本轮未改动 API-Server，不涉及 API-Server 发布；根目录
   `dns-proxy-1.1.0-RC4.jar` 为前轮发布产物，保留留档（RC1–RC4 全系留档共存）。
+### v1.1.5-Beta1（2026-12-02，第十六轮发布）
+
+- **版本：1.1.5-Beta1，代号 Marhaba 不变**（区间 1.0.0→1.2.20 自动覆盖；
+  代号覆盖测试新增 `1.1.5-Beta1` 断言两行
+  （`PredictiveVirtualThreadGuardCalibrationTest`）与
+  `SystemInfoSamplerTest` 一行，本轮源代码唯一改动点）。
+- **功能增量（三轮固化）**：
+  ① **MLP 流量趋势预测引擎**：7→16(ReLU)→1 纯 Java MLP（7 维小时级特征：
+  prev1h/recent3h_mean + sin/cos 小时与星期编码 + 7 天同时段均值，
+  全 Min-Max 归一化）、168 槽小时环形缓冲 + 600s QPS 差分环、低谷期
+  （5min QPS<10% 容量持续>5min）在线 SGD 重训练、高峰>30% 强制跳过、
+  `AtomicReference` 权重热替换；`GET /api/v1/metrics/predict` 实时快照。
+  ② **labelMax 自适应校准**：72h 冷启动逐拍刷新（Peak×1.5，FLOOR 10000）→
+  第 4 天冻结 → 每 7 天滚动校正（Mean×3.0）→ `prediction_meta` KV 表落盘
+  （label_max/last_calibration_time/history_start_time）+ `AtomicReference<Float>`
+  一步热替换，训练/推理同拍同尺；7 天窗口走 SQLite 聚合（COUNT/MAX/AVG 单条 SQL）。
+  ③ **流量看板**：`DashboardMetrics.vue`（左 1/3 客户端 IP Top5 渐变条形图、
+  右 2/3 真实 vs 预测柱线对比、echarts/core 按需引入、IPv6 截断 Tooltip 全量、
+  偏差百分比 Tooltip）+ `GET /api/v1/stats`（24h 小时真实量 + 客户端 IP Top 榜，
+  query_logs GROUP BY 强制时间谓词）+ `GET /api/v1/metrics/predict/history`
+  （metrics_prediction 同目标小时取最新）。
+- **升版口径**：14 个 `pom.xml` + `package.json` + `package-lock.json`
+  （经 `npm install --package-lock-only` 仅根 2 处更新至 `1.1.5-Beta1`，
+  依赖树零触及）+ `README.md`/`README_en.md` 各 8 处版本行与 jar 名引用
+  （`v1.1.5-Beta1 Marhaba`×3、jar 名×3、Docker tag、manifest 示例；
+  "v1.1.0-Beta3 起 JSONL 移除"等历史说明行与代号说明行中的语义版本示例同步更新）。
+- **测试基线**：`build.ps1 clean package` 一次通过（全链 14 模块 1.1.5-Beta1
+  BUILD SUCCESS、POWERSHELL_EXIT=0）：web-admin **329/0**、dns-proxy **189/0**、
+  storage **25/0**（本预发布版基线，含预测引擎 40 例 + labelMax 校准 6 例 +
+  看板数据层 2 例 + 看板端到端 3 例 + 代号断言两文件）。
+- **发布实证**：manifest `Main-Class`/`Implementation-Version: 1.1.5-Beta1`
+  双项；根 jar `dns-proxy-1.1.5-Beta1.jar` 与 target SHA256 一致
+  （**5deb58e6b9b35c7f…513f65358df7**，33,743,421 字节）；`original-*.jar` 清理；
+  字节码实证 `CalibrationEngine`（含 Action/CalibrationSource/MetricsPredictView）、
+  `SqlitePredictMetaDao`、`TrafficStatsController` 入包 +
+  常量串 `label_max`/`prediction_meta`；前端 `index-CYvCTXtu.js`
+  （2,221,618 字节，含「流量看板」×2、「请求客户端 IP 排行 Top5」）入包且
+  `static/index.html` 入口引用一致。
+  实跑（`TestServer/diag/1.1.5-beta1-release/` + 53153/18080 + dataDir 绝对路径
+  隔离）横幅 `当前版本：v1.1.5-Beta1 Marhaba` + `MLP 流量趋势预测引擎已装配`
+  + 低谷期重训练调度启动行；**端到端 6/6**：登录 → `GET /api/v1/stats` 200 空态
+  → `GET /api/v1/metrics/predict` 200 冷启动快照 →
+  `GET /api/v1/metrics/predict/history` 200 返回冷启动首预测点（预测落库链路
+  端到端打通）→ UDP 查询 example.com（recursionEnabled=false 下 REFUSED 为
+  正确行为，query_logs 落 1 行）→ 临时库 **9 张业务表齐全**
+  （6 老 + metrics_hourly_traffic/metrics_prediction/prediction_meta）、
+  `prediction_meta` 含 `history_start_time`、`SERVICE_STARTED`
+  （udp=53153, tcp=53153, web=18080）；`JAVA_EXIT=124`（timeout 保活）；
+  根目录历史残留 `tmp_ps_probe.ps1` 清理。
+- 本轮未改动 API-Server，不涉及 API-Server 发布；根目录 `dns-proxy-1.1.0.jar`
+  为前轮正式版产物保留留档（前轮 RC 系留档已由用户清理，根目录现存
+  1.1.0 + 1.1.5-Beta1 双 jar）。
+#### v1.1.5-Beta1 布局修订轮（2026-12-02 同日，同版本覆盖，当前有效）
+
+- 用户修订：「流量看板」不再作为独立菜单页面——两张卡片（请求客户端 IP Top5 +
+  真实 vs 预测对比）**嵌入首页状态视图**，位于「请求域名排行 Top5 / 拦截域名
+  排行 Top5 / 不同协议占比 / 上游查询次数和时延」四卡行之下、连接状态卡之上，
+  两卡 `el-col :md="12"` 半宽与上下卡片行栅格对齐；侧边栏「流量看板」菜单项与
+  `v-else-if` 页面挂载删除（`metrics-board` 前端产物 0 命中实证）。
+- 实现口径：`DashboardMetrics.vue` 重写为**多根 fragment 组件**（双 el-col 输出，
+  无页面外壳）；面板样式按首页 `.panel/.panel-title` 同值复刻进组件 scoped
+  （356px 固定高与上下四卡完全对齐；scoped 样式不穿透子组件，不可依赖父组件定义）；
+  ECharts 按需引入/数据流/生命周期逻辑不变；错误提示文案「流量看板数据加载失败」
+  →「流量统计数据加载失败」（UI 零「流量看板」字样，产物 grep 实证 0 命中）；
+  前端产物 `index-CYvCTXtu.js` → `index-DVOz9UY5.js`。
+- 打包一次遇 `UpstreamForwarderTest.parallelStrategyQueriesAllUpstreamsAndUsesFastestResponse`
+  并发抖动（expected 1 but was 0，该模块零改动）——单独重跑 17/17 PASS 实锤
+  环境抖动（第七轮同款处置），全链重跑 BUILD SUCCESS。
+- 根 jar 覆盖：新 SHA **13e3027da7dda2dc…**（前轮 5deb58e6…58df7 作废）；
+  jar 内容实证唯一前端 `index-DVOz9UY5.js` + 入口引用一致 + 「流量看板」×0 +
+  「请求客户端 IP 排行 Top5」×1 + CalibrationEngine 等三轮功能字节码回归在包；
+  manifest 双项不变。实跑（复用 1.1.5-beta1-release 诊断目录）：横幅
+  `v1.1.5-Beta1 Marhaba` + 三端点 200 + `/api/v1/stats` 的 IP Top5 榜
+  端到端带真实数据（`127.0.0.1 hits=1`，来自前轮 UDP 查询日志聚合）。
+### v1.1.5-Beta2（2026-12-02，第十七轮发布；API-Server 联动升 1.0.5）
+
+- **版本：1.1.5-Beta2，代号 Marhaba 不变**（区间 1.0.0→1.2.20 自动覆盖；
+  `PredictiveVirtualThreadGuardCalibrationTest` 新增 `1.1.5-Beta2` 断言两行 +
+  `SystemInfoSamplerTest` 一行）。**API-Server 同步升 1.0.5（代号 Cat-Xuan）**——
+  首次由本体发布轮联动发布，固化 1.0.0 后全部增量（AI 模型下发端点、
+  规则与数据三子模块、forceUpdate 强制回滚标记）。
+- **功能增量（联动部分）**：
+  ① API-Server：`AiModelVersionInfo` 增加 `forceUpdate` 字段（publish 指针
+  向下自动置 true）；`AiModelStore.compareVersions` 数值比较器（禁字典序）；
+  `GET /api/v1/admin/ai/model/list` 输出 `size` 别名 + `currentForceUpdate`；
+  ② dns-proxy：`AiModelMeta`/`AiModelUpdater` 强制回滚通道——云端
+  `forceUpdate=true` 且目标低于本地时跳过 SemVer 严格大于门槛直接热替换，
+  完成后打印 `[WARN] 接收到云端强制回滚指令，AI 模型已回退至 vX.Y.Z`
+  （等值/更高/本地缺失一律不走通道；新增回滚用例 3 例）。
+- **升版口径**：14 个 `pom.xml` + API-Server `pom`/`VERSION` 常量/README +
+  `package.json` + `npm install --package-lock-only`（lock 根 2 处实证、
+  依赖树零触及）+ `README.md`/`README_en.md` 版本行与 jar 名引用；
+  残留终检旧版本号 pom/README/package.json/lock 均 0 命中。
+- **测试基线**：`build.ps1 clean package` BUILD SUCCESS：web-admin **329/0**、
+  dns-proxy **232/0**、storage-sqlite **25/0**；API-Server `mvn clean package`
+  **247/0**。API-Server fat jar `yiandns-api-server-1.0.5.jar`（5,446,623 字节，
+  SHA **6e3e8205e0864c91…**）。
+- **发布实证**：本体 manifest `Main-Class` + `Implementation-Version: 1.1.5-Beta2`
+  与 API-Server `Implementation-Version: 1.0.5` 双项；根 jar
+  `dns-proxy-1.1.5-Beta2.jar`（33,802,737 字节，SHA **08ba342f0bb2cd6b…d8ef329e**）
+  与 target 逐字节一致（Beta1 留档共存）；`original-*.jar` 已清理。
+  实跑横幅：本体 `当前版本：v1.1.5-Beta2 Marhaba`
+  （`TestServer/diag/1.1.5-beta1-release/run-beta2-banner.log`）+
+  API-Server `YiANDNS-API-Server v1.0.5 Cat-Xuan`。
+- **过程缺陷修复（storage-sqlite 既有竞态）**：首轮全链构建
+  `LogStorageTest#rowLimitKeepsNewestAndDeletesOldest` 偶发 FAIL
+  （expected 20 but was 0）——根因：`cleanerLoopBody()` 启动即执行
+  `tryCleanup("startup")`，高负载下该清理被推迟到测试插入完成之后，
+  trim 由背景线程抢先完成，`cleanupOnce` 手动调用计数归 0（行数终值正确）；
+  单跑/双跑稳定 4/4 证实为负载时序型既有缺陷（本轮该模块零代码改动）。
+  修复照 `MetricsPredictDaoTest` 五处同款口径补上遗漏点：`newService()` 增加
+  `.cleanupOnStartup(false)`（产品代码与断言未动），双跑验证后全链重跑绿。

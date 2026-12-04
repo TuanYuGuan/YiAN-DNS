@@ -93,6 +93,21 @@ public final class ConfigNode {
         return value == null ? defaultValue : value;
     }
 
+    public double getDouble(String path, double defaultValue) {
+        Object value = get(path);
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        if (value instanceof String s) {
+            try {
+                return Double.parseDouble(s.trim());
+            } catch (NumberFormatException e) {
+                return defaultValue;
+            }
+        }
+        return defaultValue;
+    }
+
     public boolean getBoolean(String path, boolean defaultValue) {
         Object value = get(path);
         if (value instanceof Boolean b) {

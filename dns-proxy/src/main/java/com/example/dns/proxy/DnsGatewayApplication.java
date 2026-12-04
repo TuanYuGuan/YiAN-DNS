@@ -169,6 +169,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
     /** SQLite 持久化门面（统计/解析日志/操作日志 + 保留期清理）；打开失败时为 null（降级内存）。 */
     private com.example.dns.storage.SqlitePersistenceService sqliteStorage;
+    /** MLP 流量趋势预测引擎四件套：小时环形采集器 / 预测服务（PredictionSource 端口）/ 低谷期学习调度器 / labelMax 自适应校准引擎。 */
+    private com.example.dns.proxy.predict.TimeSeriesCollector timeSeriesCollector;
+    private com.example.dns.proxy.predict.TrafficPredictionService trafficPredictionService;
+    private com.example.dns.proxy.predict.MlpRetrainingScheduler mlpRetrainingScheduler;
+    private com.example.dns.proxy.predict.CalibrationEngine calibrationEngine;
     private ConnectionsTracker connections;
     /** 连接准入闸门（TCP/DoT/DoH 共享同一实例，全局熔断口径跨协议统一）；Slowloris 防御。 */
     private ConnectionGuard connectionGuard;
@@ -197,10 +202,24 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private ApiLicenseClient licenseClient;
     /** API 源拦截列表管理器：开关、缓存与子树热替换。 */
     private ApiRuleSourceManager apiRuleSources;
+    /** 上游拦截源自动更新调度器（开关+周期持久化，本机侧刷新已启用源）。 */
+    private com.example.dns.web.license.ApiAutoUpdater apiAutoUpdater;
     /** 客户端遥测上报器（15 分钟周期，默认关闭）。 */
     private TelemetryReporter telemetryReporter;
     private DnsServerHandler handler;
     private DnsHandlerPipeline pipeline;
+    /** AI 疑似 DGA 观察拦截器（仅落盘不拦截）；未启用时为 null。 */
+    private com.example.dns.proxy.dga.AiDgaFilterHandler aiDgaFilterHandler;
+    /** AI 模型推理引擎共享引用（观察拦截器与热更新器共用；AtomicReference 热替换无锁零等待）。 */
+    private java.util.concurrent.atomic.AtomicReference<com.example.dns.proxy.dga.CnnInferenceEngine> aiEngineRef;
+    /** AI 模型热更新器（启动异步检查 + 每 24h）；未启用时为 null。 */
+    private com.example.dns.proxy.dga.AiModelUpdater aiModelUpdater;
+    /** AI 拦截白名单拉取器（无版本热更，命中域名降噪豁免于 DGA 观察）。 */
+    private com.example.dns.proxy.dga.AiAllowlistUpdater aiAllowlistUpdater;
+    /** AI 疑似威胁云端众包上报器（filter.aiReportEnabled，默认关；有界队列异步批报）。 */
+    private com.example.dns.proxy.dga.AiThreatReporter aiThreatReporter;
+    /** 上报门槛未满足的最近一次原因（相同原因不重复 WARN，原因变化即再告警）。 */
+    private String aiReportGateReason;
     private DnsConfig appliedConfig;
     private UdpDnsProxyServer udpServer;
     private TcpDnsProxyServer tcpServer;
@@ -268,6 +287,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // 2.5 SQLite 持久化：建库建表（WAL、自动 DDL）+ 重启统计恢复；失败仅降级不阻断
             initSqlitePersistence(config);
 
+            // 2.6 MLP 流量趋势预测引擎：小时环形采集 + 整点推理落库 + 低谷期在线学习
+            //     （AtomicReference 热替换权重，主查询链路无锁零参与）；
+            //     任一初始化失败仅 WARN 降级——预测 API 503，不影响 DNS 解析与其他组件
+            initTrafficPrediction();
+
             // 3. 查询日志：文件存储不可用时降级为内存模式，不阻断启动
             initQueryLog(config);
 
@@ -328,6 +352,12 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // API 源开关/下载完成后走旁路重建：查询线程始终读旧快照，原子 swap 生效
             apiRuleSources.onChange(
                     () -> filterReload.requestRebuild("api-rule-sources-changed"));
+            // 5.7 上游拦截源自动更新（开关+1/7/30/90/180天，本机侧）：周期同步目录后
+            // 逐已启用源重走下载-编译-热替换；策略落盘 data/license 同目录
+            apiAutoUpdater = new com.example.dns.web.license.ApiAutoUpdater(
+                    licenseDir.resolve("api-auto-update.tsv"),
+                    licenseSettings, licenseClient, apiRuleSources);
+            apiAutoUpdater.start();
             // 覆盖 RuleService 构造期已完成的远程缓存加载/快速下载竞态
             filterReload.requestRebuild("startup");
 
@@ -357,6 +387,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
             zoneManager.reload();
             zoneManager.startWatching();
 
+            // 8.3 AI 疑似 DGA 观察引擎（绝不拦截；仅 filter.aiDgaEnabled=true 且 SQLite 可用时启用）
+            aiDgaFilterHandler = initAiDgaDetection(config);
+
             // 9. 查询流水线 + 编解码 + 消息处理器
             pipeline = new DnsHandlerPipeline(filterEngine, cache, forwarder,
                     PluginLoader.ofType(plugins, DnsRequestFilter.class),
@@ -366,6 +399,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // 全局递归开关：未命中本地 Zone 时是否作为递归服务器对外提供外部解析；
             // RA 位最终在 pipeline.finish() 出口按本开关与 Zone 命中情况统一校准
             pipeline.setRecursionEnabled(config.server().recursionEnabled());
+            if (aiDgaFilterHandler != null) {
+                pipeline.setAiDgaHandler(aiDgaFilterHandler);
+            }
             // 慢日志/错误日志：SQLite 启用时注入；热路径只做阈值判断 + 非阻塞入队
             if (sqliteStorage != null) {
                 pipeline.setSlowLogService(sqliteStorage.slowLog());
@@ -418,6 +454,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 if (filterReload != null) {
                     filterReload.requestRebuild("config.filter");
                 }
+                applyAiDga(cfg);
             });
 
             // 12. Web 管理面：独立端口独立线程池，enabled=false 时不启动
@@ -472,6 +509,30 @@ public final class DnsGatewayApplication implements AutoCloseable {
         if (sqliteStorage != null) {
             sqliteStorage.runtimeLog().info("SERVICE_STOPPING", "收到关闭请求，开始优雅停止");
         }
+        if (aiModelUpdater != null) {
+            try {
+                aiModelUpdater.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 AI 模型热更新器失败: " + e.getMessage());
+            }
+            aiModelUpdater = null;
+        }
+        if (aiAllowlistUpdater != null) {
+            try {
+                aiAllowlistUpdater.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 AI 白名单拉取器失败: " + e.getMessage());
+            }
+            aiAllowlistUpdater = null;
+        }
+        if (aiThreatReporter != null) {
+            try {
+                aiThreatReporter.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭 AI 威胁上报器失败: " + e.getMessage());
+            }
+            aiThreatReporter = null;
+        }
         if (webAdmin != null) {
             try {
                 webAdmin.stop();
@@ -479,6 +540,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 System.err.println("[WARN] 关闭 Web 管理端失败: " + e.getMessage());
             }
         }
+        // 先停预测引擎三线程（含后台 DB 写），SQLite 连接随后释放（逆序回滚约定）
+        closeTrafficPrediction();
         if (filterReload != null) {
             try {
                 filterReload.close();
@@ -494,6 +557,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 System.err.println("[WARN] 关闭遥测上报器失败: " + e.getMessage());
             }
             telemetryReporter = null;
+        }
+        if (apiAutoUpdater != null) {
+            try {
+                apiAutoUpdater.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 关闭上游拦截源自动更新器失败: " + e.getMessage());
+            }
+            apiAutoUpdater = null;
         }
         if (apiRuleSources != null) {
             try {
@@ -728,6 +799,45 @@ public final class DnsGatewayApplication implements AutoCloseable {
         return webAdmin;
     }
 
+    /** AI 模型热更新器（AI Engine 关闭/加载失败为 null，管理端判空退化）。 */
+    public com.example.dns.proxy.dga.AiModelUpdater aiModelUpdater() {
+        return aiModelUpdater;
+    }
+
+    /** AI 拦截白名单拉取器（未启用为 null）。 */
+    public com.example.dns.proxy.dga.AiAllowlistUpdater aiAllowlistUpdater() {
+        return aiAllowlistUpdater;
+    }
+
+    /**
+     * AI Engine 运行态快照（{@code AiEngineFacade} lambda 消费，web-admin
+     * {@code GET /api/v1/ai/engine/status} 数据源）。
+     *
+     * <p>字段口径：{@code available}=更新器已装配；{@code engineEnabled}/
+     * {@code threshold} 取观察拦截器实时状态；{@code pinnedVersion} 为配置生效
+     * 偏好（auto 或指定版本）；{@code localModelVersion} 为当前加载版本；
+     * {@code allowlistCount}/{@code allowlistLastSyncAt} 为白名单条目数与
+     * 最近同步时刻（设置页“白名单条目数”列）。未装配场景返回
+     * {@code available:false}，前端隐藏版本控件。</p>
+     */
+    java.util.Map<String, Object> aiEngineStatus() {
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        boolean assembled = aiModelUpdater != null;
+        out.put("available", assembled);
+        out.put("engineEnabled", aiDgaFilterHandler != null && aiDgaFilterHandler.enabled());
+        out.put("threshold", aiDgaFilterHandler == null ? 0.90 : aiDgaFilterHandler.threshold());
+        out.put("pinnedVersion", assembled ? aiModelUpdater.pinnedVersion() : "auto");
+        out.put("localModelVersion",
+                assembled && aiModelUpdater.localVersion() != null
+                        ? aiModelUpdater.localVersion() : "");
+        out.put("allowlistCount",
+                aiAllowlistUpdater == null ? 0 : aiAllowlistUpdater.entryCount());
+        out.put("allowlistLastSyncAt",
+                aiAllowlistUpdater == null || aiAllowlistUpdater.lastSyncAt() == null
+                        ? "" : aiAllowlistUpdater.lastSyncAt());
+        return out;
+    }
+
     public boolean isStarted() {
         return started.get() && !closed.get();
     }
@@ -835,6 +945,404 @@ public final class DnsGatewayApplication implements AutoCloseable {
             }
         } catch (java.sql.SQLException e) {
             System.err.println("[WARN] SQLite 统计恢复失败（新进程从零累计）: " + e.getMessage());
+        }
+    }
+
+    /**
+     * AI 疑似 DGA 观察引擎装配（<b>绝不拦截，只落盘观察</b>）。
+     *
+     * <p>启用条件：{@code filter.aiDgaEnabled=true} 且 SQLite 可用（否则无落盘通道，直接跳过）。
+     * 模型加载失败仅降级为不启用，绝不阻断网关启动。</p>
+     *
+     * <p><b>纯云端下发（v1.1.5-Beta2）</b>：jar 不再内置模型权重。无本地缓存时以
+     * <b>空引擎</b>照常挂载 handler/热更新器/白名单/上报链——AI 检测对查询安全放行，
+     * {@link com.example.dns.proxy.dga.AiModelUpdater} 从云端命中并热装载后自动生效，
+     * 全程免重启（修复旧链路「无内置模型 → 不挂载 → updater 永不启动 → 永远取不到」死锁）。</p>
+     *
+     * @param config 当前配置
+     * @return 观察拦截器；不满足条件或挂载失败返回 null
+     */
+    private com.example.dns.proxy.dga.AiDgaFilterHandler initAiDgaDetection(DnsConfig config) {
+        DnsConfig.FilterConfig filter = config.filter();
+        if (!filter.aiDgaEnabled()) {
+            if (filter.aiReportEnabled()) {
+                warnAiReportGate("filter.aiReportEnabled=true 依赖 filter.aiDgaEnabled=true"
+                        + "（上报样本来自 DGA 高危判定链），当前 aiDgaEnabled=false");
+            }
+            return null;
+        }
+        if (sqliteStorage == null) {
+            System.err.println("[WARN] AI 疑似 DGA 检测已开启，但 SQLite 未启用，观察日志无处落盘，跳过挂载");
+            if (filter.aiReportEnabled()) {
+                warnAiReportGate("SQLite 未启用导致 DGA 观察链未挂载，云端上报同链路不启用");
+            }
+            return null;
+        }
+        try {
+            java.nio.file.Path aiDir =
+                    AppPaths.resolveDataDir(config.storage().dataDir()).resolve("ai");
+            java.util.concurrent.atomic.AtomicReference<com.example.dns.proxy.dga.CnnInferenceEngine>
+                    engineRef;
+            try {
+                com.example.dns.proxy.dga.CnnModel model = loadLocalOrCachedModel(aiDir);
+                engineRef = new java.util.concurrent.atomic.AtomicReference<>(
+                        new com.example.dns.proxy.dga.CnnInferenceEngine(model));
+            } catch (java.io.IOException | RuntimeException e) {
+                // 空引擎挂载：inspect 判空即安全放行，云端命中后热生效
+                engineRef = new java.util.concurrent.atomic.AtomicReference<>(null);
+                System.err.println("[WARN] AI Engine 暂无可用模型（" + e.getMessage()
+                        + "）；绑定 API Key 后由云端下发自动热装载，装载前所有查询安全放行");
+            }
+            this.aiEngineRef = engineRef;
+            com.example.dns.proxy.dga.AiDgaFilterHandler handler =
+                    new com.example.dns.proxy.dga.AiDgaFilterHandler(engineRef,
+                            sqliteStorage.aiDgaLog(), true, filter.aiDgaThreshold());
+            handler.updateMode(filter.aiDgaMode());
+            startAiModelUpdater(engineRef, aiDir, filter.aiModelVersion());
+            startAiAllowlistUpdater(aiDir, handler);
+            startAiThreatReporter(handler, filter.aiReportEnabled());
+            if (filter.aiDgaMode() == com.example.dns.config.AiDgaMode.BLOCK) {
+                System.out.println("[WARN] AI 引擎运行于拦截模式：概率 > "
+                        + filter.aiDgaThreshold()
+                        + " 的查询直接返回 NXDOMAIN（云端白名单降噪豁免除外）");
+            } else {
+                System.out.println("AI 疑似 DGA 观察已启用（阈值 " + filter.aiDgaThreshold()
+                        + "，仅落盘 / 绝不拦截）");
+            }
+            return handler;
+        } catch (Throwable e) {
+            System.err.println("[WARN] AI 疑似 DGA 检测挂载失败，不启用: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 加载本地缓存模型（{@code data/ai/dga_cnn_model.json}）。
+     *
+     * <p><b>v1.1.5-Beta2 起 jar 不再内置模型权重</b>（纯云端下发模式）：缓存缺失
+     * 即抛异常，由 {@link #initAiDgaDetection} 降级为空引擎挂载，待
+     * {@link com.example.dns.proxy.dga.AiModelUpdater} 云端命中后热装载。</p>
+     *
+     * @param aiDir 客户端模型缓存目录（{@code data/ai}）
+     * @return 可用的不可变模型
+     * @throws java.io.IOException 本地缓存缺失或损坏
+     */
+    private com.example.dns.proxy.dga.CnnModel loadLocalOrCachedModel(java.nio.file.Path aiDir)
+            throws java.io.IOException {
+        java.nio.file.Path cachedModel = aiDir.resolve("dga_cnn_model.json");
+        java.nio.file.Path cachedMeta = aiDir.resolve("model_meta.txt");
+        if (java.nio.file.Files.isRegularFile(cachedModel)) {
+            com.example.dns.proxy.dga.CnnModel cached = com.example.dns.proxy.dga.CnnModelLoader.load(
+                    cachedModel,
+                    java.nio.file.Files.isRegularFile(cachedMeta) ? cachedMeta : null);
+            System.out.println("[INFO] 使用本地缓存 AI 模型: " + cachedModel);
+            return cached;
+        }
+        throw new java.io.IOException("本地无模型缓存（" + cachedModel
+                + "），等待云端下发热装载");
+    }
+
+    /**
+     * 启动 AI 模型热更新器（启动异步检查一次 + 每 24h；未绑定 API Key 时自动静默跳过）。
+     *
+     * @param modelVersion {@code filter.aiModelVersion}：auto 跟随最新，
+     *                     或指定语义化版本（应用后持续对齐该版本）
+     */
+    private void startAiModelUpdater(
+            java.util.concurrent.atomic.AtomicReference<com.example.dns.proxy.dga.CnnInferenceEngine> engineRef,
+            java.nio.file.Path aiDir, String modelVersion) {
+        if (aiModelUpdater != null) {
+            return;
+        }
+        try {
+            String baseUrl = System.getProperty("yiandns.aiModel.updateUrl",
+                    com.example.dns.proxy.dga.AiModelUpdater.DEFAULT_BASE_URL);
+            com.example.dns.proxy.dga.AiModelUpdater updater =
+                    new com.example.dns.proxy.dga.AiModelUpdater(engineRef,
+                            () -> licenseSettings == null ? "" : licenseSettings.current().apiKey(),
+                            baseUrl, aiDir, sqliteStorage == null ? null : sqliteStorage.auditLog(),
+                            metrics, 24);
+            updater.setPinnedVersion(modelVersion);
+            updater.start();
+            this.aiModelUpdater = updater;
+        } catch (RuntimeException e) {
+            System.err.println("[WARN] AI 模型热更新启动失败: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 启动 AI 拦截白名单拉取器（同域 baseUrl、每 24h ETag/304 协商；集合挂
+     * 观察拦截器做降噪豁免；未绑定 Key 静默跳过）。
+     */
+    private void startAiAllowlistUpdater(java.nio.file.Path aiDir,
+            com.example.dns.proxy.dga.AiDgaFilterHandler handler) {
+        if (aiAllowlistUpdater != null) {
+            handler.setAllowlist(aiAllowlistUpdater);
+            return;
+        }
+        try {
+            String baseUrl = System.getProperty("yiandns.aiModel.updateUrl",
+                    com.example.dns.proxy.dga.AiModelUpdater.DEFAULT_BASE_URL);
+            com.example.dns.proxy.dga.AiAllowlistUpdater updater =
+                    new com.example.dns.proxy.dga.AiAllowlistUpdater(
+                            () -> licenseSettings == null ? "" : licenseSettings.current().apiKey(),
+                            baseUrl, aiDir,
+                            sqliteStorage == null ? null : sqliteStorage.auditLog(),
+                            metrics, 24);
+            updater.start();
+            this.aiAllowlistUpdater = updater;
+            handler.setAllowlist(updater);
+        } catch (RuntimeException e) {
+            System.err.println("[WARN] AI 白名单拉取启动失败（不影响 DGA 观察）: "
+                    + e.getMessage());
+        }
+    }
+
+    /**
+     * 启动/同步 AI 疑似威胁云端众包上报器（同域 baseUrl）。
+     *
+     * <p><b>三条件门槛</b>（缺一即不实例化虚拟线程并打明确 WARN）：
+     * {@code filter.aiDgaEnabled=true}（调用方保证——上报挂载在 DGA 高危判定链上）、
+     * {@code filter.aiReportEnabled=true}、license API Key 已绑定。
+     * 开启后队列满丢弃、HTTP 5 秒短超时，绝不阻塞解析线程。</p>
+     */
+    private void startAiThreatReporter(
+            com.example.dns.proxy.dga.AiDgaFilterHandler handler, boolean reportEnabled) {
+        boolean keyBound = aiReportApiKeyBound();
+        boolean active = reportEnabled && keyBound;
+        if (reportEnabled && !keyBound) {
+            warnAiReportGate("API Key 未绑定，无上报端点凭据"
+                    + "（启用需 filter.aiDgaEnabled=true + filter.aiReportEnabled=true + API Key 三者齐备）；"
+                    + "绑定 Key 后重新保存 AI Engine 配置或重启网关即可生效");
+        }
+        if (aiThreatReporter != null) {
+            handler.setThreatReporter(aiThreatReporter);
+            aiThreatReporter.updateEnabled(active);
+            if (active) {
+                aiReportGateReason = null;
+            }
+            return;
+        }
+        try {
+            String baseUrl = System.getProperty("yiandns.aiModel.updateUrl",
+                    com.example.dns.proxy.dga.AiModelUpdater.DEFAULT_BASE_URL);
+            com.example.dns.proxy.dga.AiThreatReporter reporter =
+                    new com.example.dns.proxy.dga.AiThreatReporter(
+                            () -> licenseSettings == null ? "" : licenseSettings.current().apiKey(),
+                            baseUrl, metrics, active);
+            handler.setThreatReporter(reporter);
+            if (active) {
+                reporter.start();
+                aiReportGateReason = null;
+                System.out.println("[INFO] AI 疑似威胁云端上报已启用（5 分钟/100 条批量，"
+                        + "仅 domain+probability）");
+            }
+            this.aiThreatReporter = reporter;
+        } catch (RuntimeException e) {
+            System.err.println("[WARN] AI 威胁上报器启动失败（不影响 DGA 观察）: "
+                    + e.getMessage());
+        }
+    }
+
+    /** license API Key 是否已绑定（license 子系统异常按未绑定处理，绝不影响网关）。 */
+    private boolean aiReportApiKeyBound() {
+        try {
+            String key = licenseSettings == null ? null : licenseSettings.current().apiKey();
+            return key != null && !key.isBlank();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 上报门槛未满足的显式 WARN：相同原因不重复刷屏，原因变化（如改配置再保存）立即再告。
+     *
+     * @param reason 缺失条件描述
+     */
+    private void warnAiReportGate(String reason) {
+        if (reason.equals(aiReportGateReason)) {
+            return;
+        }
+        aiReportGateReason = reason;
+        System.err.println("[WARN] AI 疑似威胁上报不启用: " + reason);
+    }
+
+    /**
+     * filter 段热更新：同步 AI 疑似 DGA 检测的启用开关与阈值（含运行期首次开启时惰性挂载）。
+     *
+     * @param config 新配置
+     */
+    private synchronized void applyAiDga(DnsConfig config) {
+        DnsConfig.FilterConfig filter = config.filter();
+        // 特征库版本偏好热更新：auto/指定版本即刻同步到更新器并异步触发对齐
+        if (aiModelUpdater != null) {
+            aiModelUpdater.setPinnedVersion(filter.aiModelVersion());
+            aiModelUpdater.triggerCheck();
+        }
+        com.example.dns.proxy.dga.AiDgaFilterHandler handler = aiDgaFilterHandler;
+        if (!filter.aiDgaEnabled()) {
+            if (handler != null) {
+                handler.updateEnabled(false);
+            }
+            if (aiThreatReporter != null) {
+                aiThreatReporter.updateEnabled(false);
+            }
+            if (filter.aiReportEnabled()) {
+                warnAiReportGate("filter.aiReportEnabled=true 依赖 filter.aiDgaEnabled=true"
+                        + "（上报样本来自 DGA 高危判定链），当前 aiDgaEnabled=false");
+            }
+            return;
+        }
+        if (handler != null) {
+            handler.updateEnabled(true);
+            handler.updateThreshold(filter.aiDgaThreshold());
+            // 运行模式免重启热切换（保存即生效）：BLOCK↔OBSERVE 均打印切换轨迹
+            com.example.dns.config.AiDgaMode previousMode = handler.mode();
+            handler.updateMode(filter.aiDgaMode());
+            if (previousMode != handler.mode()) {
+                System.out.println(handler.mode()
+                        == com.example.dns.config.AiDgaMode.BLOCK
+                        ? "[WARN] AI 引擎已切换至拦截模式（高危 NXDOMAIN，白名单降噪豁免除外）"
+                        : "[INFO] AI 引擎已切换至观察模式（仅告警，绝不拦截）");
+            }
+            // 上报启用统一走三条件门槛（aiDgaEnabled 本分支已满足，内部再校验
+            // aiReportEnabled + API Key；缺项 WARN 去重，条件补齐后热生效零重启）
+            startAiThreatReporter(handler, filter.aiReportEnabled());
+            if (aiModelUpdater != null) {
+                // 配置里改了特征库版本偏好（auto/指定）：即刻同步并异步对齐
+                aiModelUpdater.setPinnedVersion(filter.aiModelVersion());
+                aiModelUpdater.triggerCheck();
+            }
+            return;
+        }
+        com.example.dns.proxy.dga.AiDgaFilterHandler created = initAiDgaDetection(config);
+        if (created != null) {
+            aiDgaFilterHandler = created;
+            if (pipeline != null) {
+                pipeline.setAiDgaHandler(created);
+            }
+        }
+    }
+
+    /**
+     * MLP 流量趋势预测引擎装配（start 第 2.6 步）：
+     * <ul>
+     *   <li>{@code TimeSeriesCollector}：168h 环形缓冲 + 600s QPS 差分环，
+     *       以 {@code dns.query.total} 累计值每秒差分——查询热路径零新增调用；</li>
+     *   <li>{@code MlpInferenceEngine}：加载 {@code /model/qps_mlp.json}（7→16 ReLU→1 线性），
+     *       权重经 {@code AtomicReference} 原子热替换，推理零分配零锁；</li>
+     *   <li>{@code TrafficPredictionService}：整点推理 + warning/confidence 快照发布
+     *       （{@code GET /api/v1/metrics/predict} 数据源）+ {@code metrics_prediction} 落库；</li>
+     *   <li>{@code MlpRetrainingScheduler}：低谷窗口（5 分钟 QPS &lt; 10% 容量且持续 5 分钟）
+     *       才允许在线重训练；&gt; 30% 容量高峰强制跳过。</li>
+     * </ul>
+     * SQLite 不可用时降级纯内存（不落库、不在线学习）；任何失败 WARN 后不挂载组件，
+     * 预测 API 返回 503，绝不阻断启动。
+     */
+    private void initTrafficPrediction() {
+        com.example.dns.proxy.predict.TimeSeriesCollector collector = null;
+        try {
+            collector = new com.example.dns.proxy.predict.TimeSeriesCollector(
+                    () -> metrics.getCounterValue("dns.query.total"),
+                    System::currentTimeMillis,
+                    0L);
+            com.example.dns.proxy.predict.SqlitePredictionAdapter adapter = null;
+            com.example.dns.proxy.predict.PredictionStore store =
+                    com.example.dns.proxy.predict.PredictionStore.NOOP;
+            com.example.dns.proxy.predict.MlpRetrainingScheduler.TrainingDataLoader dataLoader = null;
+            if (sqliteStorage != null) {
+                adapter = new com.example.dns.proxy.predict.SqlitePredictionAdapter(
+                        sqliteStorage.storage(),
+                        new com.example.dns.storage.MetricsPredictDao());
+                store = adapter;
+                dataLoader = adapter;
+            } else {
+                System.err.println("[WARN] SQLite 持久化不可用：MLP 预测为纯内存模式"
+                        + "（重启丢历史，低谷在线学习关闭）");
+            }
+            collector.setPredictionStore(store);
+            seedTrafficRing(collector, adapter);
+
+            com.example.dns.proxy.predict.MlpModel model =
+                    com.example.dns.proxy.predict.MlpModelLoader.loadDefault();
+            // labelMax 自适应校准：72h 冷启动整点刷新 → 冻结 → 每 168h 滚动校正（Mean×3），
+            // AtomicReference 一步热替换 + prediction_meta 落盘；无 SQLite 时纯内存状态机照常运转
+            calibrationEngine = new com.example.dns.proxy.predict.CalibrationEngine(
+                    model.labelMax(), adapter, System::currentTimeMillis);
+            com.example.dns.proxy.predict.MlpInferenceEngine engine =
+                    new com.example.dns.proxy.predict.MlpInferenceEngine(
+                            model, calibrationEngine::currentLabelMax);
+            trafficPredictionService = new com.example.dns.proxy.predict
+                    .TrafficPredictionService(collector, engine, store);
+            mlpRetrainingScheduler = new com.example.dns.proxy.predict
+                    .MlpRetrainingScheduler(collector, engine, dataLoader);
+            collector.start();
+            calibrationEngine.start();   // start 内先同步 restoreFromStore，再进入小时级刷新循环
+            trafficPredictionService.start();
+            mlpRetrainingScheduler.start();
+            timeSeriesCollector = collector;
+            System.out.println("[INFO] MLP 流量趋势预测引擎已装配：7→16(ReLU)→1 模型 "
+                    + com.example.dns.proxy.predict.MlpModelLoader.DEFAULT_RESOURCE
+                    + "，容量基准 " + (int) com.example.dns.proxy.predict
+                    .MlpRetrainingScheduler.CAPACITY_QPS + " QPS（低谷<10%、高峰>30%强制跳过）");
+        } catch (java.io.IOException | RuntimeException e) {
+            System.err.println("[WARN] MLP 预测引擎装配失败，未挂载（预测 API 返回 503，解析链路无影响）: "
+                    + e.getMessage());
+            if (trafficPredictionService != null) {
+                trafficPredictionService.close();
+                trafficPredictionService = null;
+            }
+            if (collector != null) {
+                collector.close();
+            }
+        }
+    }
+
+    /** 重启回灌：把库中最近 168 个已封口小时 seed 进环形缓冲（读失败自然为 null 跳过）。 */
+    private void seedTrafficRing(com.example.dns.proxy.predict.TimeSeriesCollector collector,
+                                 com.example.dns.proxy.predict.SqlitePredictionAdapter adapter) {
+        if (adapter == null) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        long sinceHour = nowMs / com.example.dns.proxy.predict.TimeSeriesCollector.HOUR_MILLIS
+                - com.example.dns.proxy.predict.TimeSeriesCollector.RING_CAPACITY;
+        collector.seedFromDb(adapter.loadHourTrafficSince(sinceHour), nowMs);
+    }
+
+    /** 逆序停Prediction引擎（幂等）：学习调度 → labelMax 校准 → 预测服务 → 小时采集，须先于 SQLite 断连。 */
+    private void closeTrafficPrediction() {
+        if (mlpRetrainingScheduler != null) {
+            try {
+                mlpRetrainingScheduler.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 停止 MLP 重训练调度失败: " + e.getMessage());
+            }
+            mlpRetrainingScheduler = null;
+        }
+        if (calibrationEngine != null) {
+            try {
+                calibrationEngine.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 停止 labelMax 校准引擎失败: " + e.getMessage());
+            }
+            calibrationEngine = null;
+        }
+        if (trafficPredictionService != null) {
+            try {
+                trafficPredictionService.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 停止流量预测服务失败: " + e.getMessage());
+            }
+            trafficPredictionService = null;
+        }
+        if (timeSeriesCollector != null) {
+            try {
+                timeSeriesCollector.close();
+            } catch (RuntimeException e) {
+                System.err.println("[WARN] 停止小时流量采集器失败: " + e.getMessage());
+            }
+            timeSeriesCollector = null;
         }
     }
 
@@ -1401,13 +1909,30 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .ruleService(ruleService)
                 .zoneManager(zoneManager)
                 .license(new WebAdminServer.LicenseComponents(
-                        licenseSettings, licenseClient, apiRuleSources, telemetryReporter))
+                        licenseSettings, licenseClient, apiRuleSources, telemetryReporter,
+                        apiAutoUpdater))
                 .cache(cache)
                 .connectionTracker(connections)
                 .restartHandler(this::requestRestart)
                 .shutdownHandler(this::requestShutdown)
                 .upstreamStateResetter(this::resetUpstreamState)
                 .sqlitePersistence(sqliteStorage)
+                .predictionSource(trafficPredictionService)
+                // AI Engine：状态/版本列表由 lambda 闭包捕获更新器（web-admin 不依赖
+                // dga 类型）；更新器未装配（AI 关/FREE）时快照 available:false
+                .aiEngine(new WebAdminServer.AiEngineFacade(
+                        this::aiEngineStatus,
+                        () -> aiModelUpdater == null ? "{\"versions\":[]}"
+                                : aiModelUpdater.fetchVersionsJson(),
+                        () -> {
+                            if (aiModelUpdater != null) {
+                                aiModelUpdater.triggerCheck();
+                            }
+                            if (aiAllowlistUpdater != null) {
+                                Thread.ofVirtual().name("ai-allowlist-trigger")
+                                        .start(aiAllowlistUpdater::check);
+                            }
+                        }))
                 .build();
         try {
             webAdmin.start();

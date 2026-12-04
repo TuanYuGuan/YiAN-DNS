@@ -316,4 +316,39 @@ public final class QueryLogDao {
             return rs.next() ? rs.getLong(1) : 0L;
         }
     }
+
+    /** 单个客户端 IP 在窗口内的请求命中数（流量看板 TOP 榜行）。 */
+    public record ClientHit(String clientIp, long hits) {
+    }
+
+    /**
+     * 时间窗内请求量最高的客户端 IP 聚合（流量看板「请求客户端 IP Top5」专用）。
+     *
+     * <p>WHERE 强制携带 {@code timestamp >= ?} 时间约束——client_ip 无索引，
+     * 聚合走时间索引范围扫描后再 GROUP BY，禁止无条件全表聚合（与 countPage 同红线）。
+     * 同 IP 计数并列时按 IP 字典序稳定排序，保证多次刷新榜单不抖动。</p>
+     *
+     * @param connection    只读连接
+     * @param sinceEpochMs  窗口起点（含，epoch 毫秒）
+     * @param limit         返回条数上限（≤0 钳为 1）
+     * @return 按命中数降序的 IP 榜；空窗口返回空列表
+     * @throws SQLException 聚合失败
+     */
+    public List<ClientHit> topClients(Connection connection, long sinceEpochMs, int limit)
+            throws SQLException {
+        List<ClientHit> hits = new ArrayList<>();
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT client_ip, COUNT(*) AS hit_count FROM query_logs"
+                        + " WHERE timestamp >= ? GROUP BY client_ip"
+                        + " ORDER BY hit_count DESC, client_ip ASC LIMIT ?")) {
+            ps.setLong(1, sinceEpochMs);
+            ps.setInt(2, Math.max(1, limit));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    hits.add(new ClientHit(rs.getString(1), rs.getLong(2)));
+                }
+            }
+        }
+        return hits;
+    }
 }

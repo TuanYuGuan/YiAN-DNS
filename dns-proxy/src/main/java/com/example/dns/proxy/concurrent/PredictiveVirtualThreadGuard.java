@@ -262,8 +262,13 @@ public final class PredictiveVirtualThreadGuard implements AutoCloseable {
                     "预测性闸门中的任务执行失败", failure);
         } finally {
             // 无论任务正常结束还是抛异常，都必须归还许可并减少活跃计数。
-            activeVirtualThreads.decrementAndGet();
+            // 顺序红线：先 release 归还许可，再 decrement 活跃计数——
+            // 保证外部观测到 activeVirtualThreads==0 时，所有许可必已回到
+            // Semaphore。若反过来（先减计数后归还），轮询活跃数归零的调用方
+            // （管理端 await 完成、单测 awaitActiveZero 后断言 availablePermits）
+            // 存在 active 已 0 而 permit 未还的瞬时窗口，读到少一个许可。
             semaphore.release();
+            activeVirtualThreads.decrementAndGet();
         }
     }
 

@@ -172,7 +172,7 @@
               清除统计数据
             </el-button>
             <div class="form-tip">
-              清除保存数据 = 解析日志（query_logs）+ 操作日志（audit_logs）；清除统计数据 = statistics 表与内存计数。三张 SQLite 表均有对应清理入口。
+              清除保存数据 = 解析日志（query_logs）+ 操作日志（audit_logs）+ 综合日志四表（error_logs / runtime_logs / slow_logs / ai_dga_logs 即错误·运行·慢·AI 疑似威胁）；清除统计数据 = statistics 表与内存计数。六张 SQLite 日志/统计表均有对应清理入口。
             </div>
           </el-form-item>
           <div class="form-tip notes">
@@ -528,6 +528,114 @@
 
       </div>
     </el-form>
+
+    <!-- ===== AI Engine 分区 ===== -->
+    <el-form v-else-if="section === 'ai'" label-width="150px" class="settings-form" @submit.prevent>
+      <el-alert v-if="aiEngineLocked" type="warning" :closable="false" show-icon
+                class="ai-lock-alert"
+                title="当前授权版本不支持 AI Engine"
+                description="AI Engine 仅高级版可用；专业版与企业免费版均不可开启，如需使用请升级授权。" />
+
+      <section class="settings-section">
+        <div class="section-title">AI Engine</div>
+        <el-form-item label="AI Engine 开关">
+          <el-switch v-model="ai.engineEnabled" :disabled="aiEngineLocked" />
+          <span class="time-hint">
+            开启后对 DNS 查询做 DGA 疑似检测（观察模式：仅记录日志、绝不拦截、不修改响应）
+          </span>
+        </el-form-item>
+        <el-form-item label="AI 运行模式">
+          <el-select
+            v-model="ai.mode"
+            :disabled="aiEngineLocked"
+            style="width: 260px"
+            @change="onAiModeChange"
+          >
+            <el-option label="观察模式 (仅告警不拦截)" value="OBSERVE" />
+            <el-option label="拦截模式 (直接阻断恶意域名)" value="BLOCK" />
+          </el-select>
+          <span class="time-hint">
+            {{ ai.mode === 'BLOCK'
+              ? 'AI 判定恶意（概率 > 阈值）的域名将被 NXDOMAIN 阻断；云端 AI 拦截白名单降噪豁免的域名仍正常解析'
+              : '仅记录日志与告警，绝不拦截任何 DNS 请求（建议先以本模式观察并做白名单降噪）' }}
+          </span>
+        </el-form-item>
+        <el-form-item label="AI 异常域名上报">
+          <el-switch v-model="ai.reportEnabled" :disabled="aiEngineLocked" />
+          <span class="time-hint">
+            将高置信疑似异常域名上报至云端威胁情报
+          </span>
+        </el-form-item>
+        <!-- 开启后联动：特征库版本下拉（语义化数值倒序，首项标注最新） -->
+        <el-form-item v-if="ai.engineEnabled && !aiEngineLocked" label="特征库版本">
+          <el-select
+            v-model="ai.pinnedVersion"
+            :loading="aiVersionBusy"
+            :disabled="aiVersionBusy || !ai.available"
+            style="width: 360px"
+            @change="applyAiModelVersion"
+          >
+            <el-option
+              value="auto"
+              :label="'自动 · 跟随云端最新' + (aiLatestVersion ? '（' + aiLatestVersion + '｜最新）' : '')"
+            />
+            <el-option
+              v-for="(item, idx) in sortedAiVersions"
+              :key="item.version"
+              :value="item.version"
+              :label="aiVersionLabel(item, idx)"
+            />
+          </el-select>
+          <span class="time-hint">
+            {{ ai.available
+              ? '本地当前生效：' + (ai.localModelVersion || '默认模型') + '；切换即刻热替换'
+              : '未绑定 API Key 或授权不足，无法拉取云端版本列表' }}
+          </span>
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" :loading="saving.ai" :disabled="aiEngineLocked"
+                     @click="saveAiEngine">保存配置</el-button>
+          <el-button @click="loadAll">重置</el-button>
+        </el-form-item>
+      </section>
+
+      <section class="settings-section">
+        <div class="section-title">特征库版本信息</div>
+        <el-descriptions :column="2" border size="small" class="ai-version-desc">
+          <el-descriptions-item label="特征库版本">
+            {{ aiFeatureVersionText }}
+            <el-tag
+              v-if="ai.localModelVersion && ai.localModelVersion === aiLatestVersion"
+              size="small" type="success" class="latest-tag"
+            >最新</el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="版本策略">
+            {{ ai.pinnedVersion === 'auto' || !ai.pinnedVersion
+              ? '自动（跟随云端最新）' : '指定：' + ai.pinnedVersion }}
+          </el-descriptions-item>
+          <el-descriptions-item label="白名单条目数">
+            {{ ai.allowlistCount }}
+            <span v-if="ai.allowlistLastSyncAt" class="time-hint">
+              同步于 {{ String(ai.allowlistLastSyncAt).slice(0, 10) }}
+            </span>
+          </el-descriptions-item>
+          <el-descriptions-item label="更新日期">
+            {{ (aiLocalVersionMeta && aiLocalVersionMeta.releaseDate
+              ? String(aiLocalVersionMeta.releaseDate).slice(0, 10)
+              : AI_FEATURE_LIBRARY.updatedAt) }}
+          </el-descriptions-item>
+          <el-descriptions-item label="模型架构">{{ AI_FEATURE_LIBRARY.model }}</el-descriptions-item>
+          <el-descriptions-item label="词表 / 嵌入">{{ AI_FEATURE_LIBRARY.vocab }}</el-descriptions-item>
+          <el-descriptions-item label="卷积层">{{ AI_FEATURE_LIBRARY.conv }}</el-descriptions-item>
+          <el-descriptions-item label="训练样本">{{ aiTrainSamplesText }}</el-descriptions-item>
+          <el-descriptions-item label="验证准确率">{{ aiAccuracyText }}</el-descriptions-item>
+        </el-descriptions>
+        <div class="form-tip notes">
+          特征库默认随发布版本内置；绑定 API Key 并开启 AI Engine 后可选择应用云端版本，
+          白名单条目数来自云端「AI 拦截白名单」热更同步。
+        </div>
+      </section>
+    </el-form>
   </div>
 </template>
 
@@ -537,12 +645,15 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   clearQueryLog as apiClearQueryLog,
   clearStats as apiClearStats,
+  fetchAiEngineStatus,
+  fetchAiModelVersions,
   fetchConfig,
   fetchSystemInfo,
   resetUpstreamState as apiResetUpstreamState,
   restartService,
   saveConfig,
-  shutdownService
+  shutdownService,
+  triggerAiEngineCheck
 } from '../api/settings.js'
 import {
   fetchRuleList,
@@ -550,6 +661,8 @@ import {
   saveRuleContent,
   saveRuleSources
 } from '../api/rules.js'
+import { fetchLicenseStatus } from '../api/license.js'
+
 
 const UPSTREAM_PROTOCOLS = ['UDP', 'TCP', 'DOT', 'DOH']
 
@@ -616,19 +729,21 @@ const SECTION_TITLES = {
   basic: '基本设置',
   service: 'DNS服务',
   rules: '管控规则',
+  ai: 'AI Engine',
   protocol: 'DNS协议'
 }
 const SECTION_DESCS = {
   basic: '系统运行状态、数据存储位置与服务控制',
   service: '上游 DNS 服务器、查询策略与缓存参数',
   rules: '黑白名单、域名分流与重写规则',
+  ai: 'AI 引擎开关、异常域名上报与特征库版本信息',
   protocol: '监听协议、端口与加密传输配置'
 }
 const sectionTitle = computed(() => SECTION_TITLES[section.value] || '设置')
 const sectionDesc = computed(() => SECTION_DESCS[section.value] || '')
 
 const basicTab = ref('system')
-const saving = reactive({ system: false, log: false, service: false, protocol: false })
+const saving = reactive({ system: false, log: false, service: false, protocol: false, ai: false })
 const clearing = ref(false)
 const restarting = ref(false)
 const shuttingDown = ref(false)
@@ -810,6 +925,254 @@ const protocol = reactive({
   keyFile: 'TLS/privkey.pem'
 })
 
+// ===== AI Engine 分区：开关 / 异常上报 / 特征库版本 =====
+const ai = reactive({
+  engineEnabled: false,
+  reportEnabled: false,
+  mode: 'OBSERVE',
+  available: false,
+  pinnedVersion: 'auto',
+  localModelVersion: '',
+  allowlistCount: 0,
+  allowlistLastSyncAt: ''
+})
+const aiVersions = ref([])
+const aiVersionBusy = ref(false)
+
+/** 解析 vX.Y.Z → 数值三元组；非法返回 null（不参与比较排序沉底）。 */
+function parseSemver(v) {
+  const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(String(v || '').trim())
+  if (!m) return null
+  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]) }
+}
+
+/**
+ * 语义化数值比较（红线：严禁字符串序 —— v1.10.0 必须大于 v1.9.0，
+ * 与后端 AiModelStore.compareVersions 同口径）。
+ */
+function semverCompare(a, b) {
+  const pa = parseSemver(a)
+  const pb = parseSemver(b)
+  if (!pa && !pb) return 0
+  if (!pa) return -1
+  if (!pb) return 1
+  if (pa.major !== pb.major) return pa.major - pb.major
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor
+  return pa.patch - pb.patch
+}
+
+/** 云端版本<b>数值降序</b>列表：idx===0 即“最新”（唯一判定依据）。 */
+const sortedAiVersions = computed(() =>
+  [...aiVersions.value].sort((a, b) => semverCompare(b.version, a.version))
+)
+
+/** 最新版号（列表首位；空表为空串）。 */
+const aiLatestVersion = computed(() =>
+  sortedAiVersions.value.length > 0 ? sortedAiVersions.value[0].version : ''
+)
+
+/** 表格信息口径版本：本地已生效 > pinned 指定目标 > 云端最新首条。 */
+const aiInfoVersion = computed(() => {
+  if (ai.localModelVersion) return ai.localModelVersion
+  const pinned = ai.pinnedVersion
+  if (pinned && pinned !== 'auto') return pinned
+  return aiLatestVersion.value || ''
+})
+
+/** 下拉选项文字：v1.0.2 (2026-12-02 | 准确率: 95.7%) + idx0 追加（最新）。 */
+function aiVersionLabel(item, idx) {
+  const date = String(item.releaseDate || '').slice(0, 10) || '—'
+  const acc = Number(item.accuracy) || 0
+  const accText = acc > 0
+    ? ` | 准确率: ${(acc > 1 ? acc : acc * 100).toFixed(1)}%`
+    : ''
+  const base = `${item.version} (${date}${accText})`
+  if (idx === 0) return base + '（最新）'
+  if (item.latest) return base + '（当前发布）'
+  return base + (item.version === ai.localModelVersion ? '（本地生效）' : '')
+}
+
+/** 拉取 AI Engine 运行态；可用时顺带取云端版本列表（失败静默空表）。 */
+async function loadAiEngine() {
+  try {
+    const st = await fetchAiEngineStatus()
+    if (st) {
+      ai.available = st.available === true
+      ai.pinnedVersion = st.pinnedVersion || 'auto'
+      ai.localModelVersion = st.localModelVersion || ''
+      ai.allowlistCount = Number(st.allowlistCount) || 0
+      ai.allowlistLastSyncAt = st.allowlistLastSyncAt || ''
+    }
+    if (ai.available) {
+      const data = await fetchAiModelVersions()
+      aiVersions.value = (data && data.versions) || []
+    } else {
+      aiVersions.value = []
+    }
+  } catch (e) {
+    console.warn('[DNS控制台] AI Engine 状态加载失败（版本选择隐藏）:', e)
+    ai.available = false
+    aiVersions.value = []
+  }
+}
+
+/**
+ * 应用所选特征库版本：写配置 filter.aiModelVersion（持久化热更新，后端
+ * applyAiDga 同步 pinned 并异步对齐）→ 触发立即检查 → 刷新快照。
+ * @param {string} version 'auto' 或语义化版本号
+ */
+async function applyAiModelVersion(version) {
+  if (aiVersionBusy.value) return
+  aiVersionBusy.value = true
+  const previous = ai.pinnedVersion
+  try {
+    await saveConfig({ filter: { aiModelVersion: version } })
+    try {
+      await triggerAiEngineCheck()
+    } catch (ignore) {
+      /* 对齐触发失败不阻断：24h 周期兜底 */
+    }
+    ElMessage.success(version === 'auto'
+      ? '已恢复自动模式：跟随云端最新版本'
+      : `已指定特征库版本 ${version}，正在热替换…`)
+    await loadAiEngine()
+  } catch (e) {
+    console.error('[DNS控制台] 应用特征库版本失败:', e)
+    ElMessage.error('应用失败：' + e.message)
+    await loadAiEngine()
+  } finally {
+    aiVersionBusy.value = false
+    void previous
+  }
+}
+
+// 特征库版本信息（随 DGA 1D-CNN 模型内置，与 model_meta 训练指标一致）
+const AI_FEATURE_LIBRARY = {
+  version: 'v1.0.0',
+  model: 'DGA-CNN（1D-CNN）',
+  vocab: '128 × 16',
+  conv: '32 通道 × 核 3',
+  trainSamples: '1,654,383',
+  accuracy: '95.71%',
+  updatedAt: '2026-12-02'
+}
+
+const licenseStatus = reactive({
+  bound: false,
+  valid: false,
+  tier: '',
+  tierName: '社区版',
+  loaded: false
+})
+
+/** AI Engine 仅高级版（PREMIUM）可用：未绑定、未加载、专业版/企业免费版等其余等级一律锁定。 */
+const aiEngineLocked = computed(() => {
+  if (!licenseStatus.loaded) return true
+  if (!licenseStatus.bound) return true
+  const tier = String(licenseStatus.tier || '').toUpperCase()
+  return tier !== 'PREMIUM'
+})
+
+/** 读取授权状态（决定 AI Engine 是否锁定）。 */
+async function loadLicenseStatus() {
+  try {
+    const status = await fetchLicenseStatus()
+    if (status) {
+      licenseStatus.bound = status.bound === true
+      licenseStatus.valid = status.valid === true
+      licenseStatus.tier = String(status.tier || '')
+      licenseStatus.tierName = status.tierName || '社区版'
+    }
+  } catch (e) {
+    console.warn('[DNS控制台] 授权状态加载失败，AI Engine 按社区版处理:', e)
+  } finally {
+    licenseStatus.loaded = true
+    if (aiEngineLocked.value) {
+      ai.engineEnabled = false
+      ai.reportEnabled = false
+    }
+  }
+}
+
+/**
+ * 运行模式切换防呆红线：选择「拦截模式」必须弹高危二次确认；
+ * 用户取消（或关闭弹窗）立即弹回「观察模式」，不落任何后端写请求。
+ */
+function onAiModeChange(value) {
+  if (value !== 'BLOCK') {
+    return
+  }
+  ElMessageBox.confirm(
+    '⚠️ 拦截模式将直接阻断被 AI 判定为恶意的域名解析。'
+      + '在开启前，请确保您已充分使用观察模式并对误报进行了白名单降噪。是否确认开启？',
+    '高危操作确认',
+    { type: 'warning', confirmButtonText: '确认开启拦截', cancelButtonText: '保持观察模式' }
+  ).catch(() => {
+    ai.mode = 'OBSERVE'
+  })
+}
+
+/** 保存 AI Engine 开关（深合并写入 filter.aiDgaEnabled / filter.aiReportEnabled / filter.aiDgaMode 与版本偏好，后端热更新立即生效）。 */
+async function saveAiEngine() {
+  if (aiEngineLocked.value) {
+    ElMessage.warning('AI Engine 仅高级版可用，当前授权版本无法开启')
+    return
+  }
+  saving.ai = true
+  try {
+    // 版本偏好、上报开关与运行模式随开关一并落盘（后端 applyAiDga 热同步，
+    // BLOCK↔OBSERVE 切换免重启即刻生效）
+    await saveConfig({
+      filter: {
+        aiDgaEnabled: ai.engineEnabled,
+        aiModelVersion: ai.pinnedVersion || 'auto',
+        aiReportEnabled: ai.reportEnabled,
+        aiDgaMode: ai.mode
+      }
+    })
+    try {
+      await triggerAiEngineCheck()
+    } catch (ignore) {
+      /* 对齐触发失败不阻断（24h 周期兜底） */
+    }
+    if (!ai.engineEnabled && ai.allowlistCount >= 0) {
+      // 开关关闭不影响白名单/版本展示刷新
+    }
+    await loadAiEngine()
+    ElMessage.success('AI Engine 配置已保存并立即生效')
+  } catch (e) {
+    console.error('[DNS控制台] AI Engine 保存失败:', e)
+    ElMessage.error('保存失败：' + e.message)
+  } finally {
+    saving.ai = false
+  }
+}
+
+/** 信息展示版本对应的云端条目（发布日期/训练样本/准确率；未命中 null 回退静态口径）。 */
+const aiLocalVersionMeta = computed(() => {
+  if (!aiInfoVersion.value) return null
+  const cur = sortedAiVersions.value.find((i) => i.version === aiInfoVersion.value)
+  return cur || null
+})
+
+/** 特征库版本展示文本：信息口径版本，回退内置模型口径。 */
+const aiFeatureVersionText = computed(() =>
+  aiInfoVersion.value || AI_FEATURE_LIBRARY.version
+)
+
+/** 训练样本：命中云端条目按千分位展示该版本真实样本数，未命中回退内置口径。 */
+const aiTrainSamplesText = computed(() => {
+  const n = Number(aiLocalVersionMeta.value && aiLocalVersionMeta.value.trainSamples) || 0
+  return n > 0 ? n.toLocaleString('en-US') : AI_FEATURE_LIBRARY.trainSamples
+})
+
+/** 验证准确率：命中云端条目固定两位小数百分比（0.9899→98.99%），未命中回退内置口径。 */
+const aiAccuracyText = computed(() => {
+  const acc = Number(aiLocalVersionMeta.value && aiLocalVersionMeta.value.accuracy) || 0
+  if (acc <= 0) return AI_FEATURE_LIBRARY.accuracy
+  return `${(acc > 1 ? acc : acc * 100).toFixed(2)}%`
+})
+
 const ruleTemplate = () => ({
   content: '',
   rows: [],
@@ -953,6 +1316,20 @@ async function loadAll() {
     protocol.doqPort = Number(server.doq?.port ?? 853)
     protocol.certFile = server.tls?.certFile || 'TLS/fullchain.pem'
     protocol.keyFile = server.tls?.keyFile || 'TLS/privkey.pem'
+
+    // AI Engine：filter.aiDgaEnabled / filter.aiReportEnabled 以落盘配置为唯一事实
+    // 来源（仅高级版可用，其余等级锁定为关；上报开关不再走 localStorage 本地记忆）
+    const filter = cfg.filter || {}
+    ai.engineEnabled = filter.aiDgaEnabled === true && !aiEngineLocked.value
+    ai.reportEnabled = filter.aiReportEnabled === true && !aiEngineLocked.value
+    // 运行模式回显：以落盘配置为唯一事实来源（非法/缺失一律回退观察模式，与后端净化同口径）
+    ai.mode = String(filter.aiDgaMode || 'OBSERVE').toUpperCase() === 'BLOCK'
+            && !aiEngineLocked.value ? 'BLOCK' : 'OBSERVE'
+    if (aiEngineLocked.value) {
+      ai.reportEnabled = false
+    }
+    // 运行态快照 + 云端版本列表 + 白名单条目数（AI 关闭也拉：条目数持续展示）
+    loadAiEngine()
   } catch (e) {
     console.warn('[DNS控制台] 加载配置失败:', e)
     ElMessage.error('配置加载失败：' + e.message)
@@ -1190,7 +1567,7 @@ async function confirmClear(kind) {
   try {
     await ElMessageBox.confirm(
       isLog
-        ? '将清空内存中的查询记录，并删除 SQLite 中的解析日志（query_logs）与操作日志（audit_logs），且不可恢复。确定继续？'
+        ? '将清空内存中的查询记录，并删除 SQLite 中的解析日志（query_logs）、操作日志（audit_logs）与综合日志四表（错误 error_logs / 运行 runtime_logs / 慢日志 slow_logs / AI 疑似威胁 ai_dga_logs），且不可恢复。确定继续？'
         : '将清零统计小时桶、累计计数与排行，重置仪表盘指标计数器，并清空 SQLite 统计数据（statistics）。确定继续？',
       '确认清除',
       { type: 'warning', confirmButtonText: '确定清除', cancelButtonText: '取消' }
@@ -1583,8 +1960,10 @@ watch([section, basicTab], ([sec, tab]) => {
   }
 })
 
-onMounted(() => {
-  loadAll()
+onMounted(async () => {
+  // 先取授权等级（决定 AI Engine 是否锁定），再加载配置，避免开关回填绕过版本门槛
+  await loadLicenseStatus()
+  await loadAll()
   loadSystemInfo()
   startSystemInfoPolling()
 })
@@ -1909,5 +2288,11 @@ onBeforeUnmount(stopSystemInfoPolling)
   border-color: #dc2626;
   color: #dc2626;
   background: #fef2f2;
+}
+.ai-lock-alert {
+  margin-bottom: 16px;
+}
+.ai-version-desc {
+  max-width: 760px;
 }
 </style>

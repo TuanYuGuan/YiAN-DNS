@@ -33,6 +33,7 @@ import com.example.dns.plugin.DnsRequestFilter;
 import com.example.dns.plugin.DnsResponseFilter;
 import com.example.dns.plugin.RequestFilterDecision;
 import com.example.dns.plugin.ResponseFilterDecision;
+import com.example.dns.proxy.dga.AiDgaFilterHandler;
 import com.example.dns.storage.ErrorLogService;
 import com.example.dns.storage.SlowLogService;
 import com.example.dns.zone.ZoneResolver;
@@ -77,6 +78,11 @@ public final class DnsHandlerPipeline {
     private volatile SlowLogService slowLogService;
     /** 错误日志入口：上游失败等异常按阈值异步落盘；为 null 表示未启用。 */
     private volatile ErrorLogService errorLogService;
+    /**
+     * AI 疑似 DGA 观察入口：过滤引擎未命中后、缓存/上游转发前调用，仅对超阈值域名
+     * 异步落盘，<b>绝不修改响应报文、绝不拦截</b>；为 null 表示未启用。
+     */
+    private volatile AiDgaFilterHandler aiDgaHandler;
     /**
      * 全局递归开关（{@code server.recursionEnabled}，默认 true）：
      * 控制本网关是否作为递归服务器对外提供外部解析。false 时未命中本地 Zone 的
@@ -144,6 +150,16 @@ public final class DnsHandlerPipeline {
     }
 
     /**
+     * 注入 AI 疑似 DGA 观察拦截器（{@code filter.aiDgaEnabled=true} 且 SQLite 可用时由网关调用）。
+     * 传 null 表示关闭。热路径只做一次推理 + 阈值比较 + 非阻塞入队，绝不同步写盘、绝不改响应。
+     *
+     * @param handler 观察拦截器
+     */
+    public void setAiDgaHandler(AiDgaFilterHandler handler) {
+        this.aiDgaHandler = handler;
+    }
+
+    /**
      * 热更新全局递归开关（{@code server.recursionEnabled}，由网关在 server 段
      * 配置变更时调用）。
      *
@@ -205,6 +221,27 @@ public final class DnsHandlerPipeline {
                     && allowed.matchedRule() != null) {
                 exchange.attribute(ATTR_MATCHED_RULE, allowed.matchedRule());
                 metrics.incrementCounter("dns.query.filter.allow");
+            }
+        }
+
+        // AI 疑似 DGA 检测（filter.aiDgaMode 双模式）：位于过滤引擎未命中之后、
+        // 缓存/上游转发之前。OBSERVE 模式 inspect 恒返回 null（仅观察日志与上报，
+        // 绝不改响应）；BLOCK 模式命中高危返回 NXDOMAIN，阻断缓存与上游回源。
+        // 判定为一次 volatile 枚举读 + 分支，热路径零分配零阻塞。
+        AiDgaFilterHandler aiDga = aiDgaHandler;
+        if (aiDga != null) {
+            DnsResponse aiBlocked = aiDga.inspect(current);
+            if (aiBlocked != null) {
+                // 查询日志口径：状态列记「已拦截」（blocked=true），原因列记
+                // 「AI 拦截（疑似 DGA）」（matchedRule）；与黑名单拦截同样
+                // 计入 dns.query.blocked 并排除出缓存命中率统计
+                exchange.attribute(ATTR_BLOCKED, true);
+                exchange.attribute(ATTR_FILTER_BLOCKED, true);
+                exchange.attribute(ATTR_MATCHED_RULE, "AI 拦截（疑似 DGA）");
+                metrics.incrementCounter("dns.query.blocked");
+                metrics.incrementCounter("dns.query.ai.blocked");
+                return CompletableFuture.completedFuture(
+                        finish(exchange, current, aiBlocked, start));
             }
         }
 

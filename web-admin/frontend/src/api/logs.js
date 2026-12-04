@@ -7,12 +7,12 @@
 import { request } from './http.js'
 
 /** 后端支持的日志类型（与 /api/v1/logs/{type} 路径参数一致）。 */
-export const LOG_TYPES = ['audit', 'error', 'runtime', 'slow']
+export const LOG_TYPES = ['audit', 'error', 'runtime', 'slow', 'ai_dga']
 
 /**
  * 分页查询某一类日志。
  *
- * @param {'audit'|'error'|'runtime'|'slow'} type 日志类型
+ * @param {'audit'|'error'|'runtime'|'slow'|'ai_dga'} type 日志类型
  * @param {object} params 查询参数
  * @param {number} [params.from] 起始时间（epoch 毫秒）
  * @param {number} [params.to] 结束时间（epoch 毫秒）

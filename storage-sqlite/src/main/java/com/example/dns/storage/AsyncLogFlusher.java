@@ -54,10 +54,22 @@ final class AsyncLogFlusher<T> implements AutoCloseable {
         int write(Connection connection, List<T> batch) throws SQLException;
     }
 
+    /** 整表清空函数（在事务连接上执行，DAO {@code clear(Connection)} 的方法引用）。 */
+    @FunctionalInterface
+    interface TableCleaner {
+        int clearTable(Connection connection) throws SQLException;
+    }
+
     private final String description;
     private final SqliteStorage storage;
     private final BatchWriter<T> writer;
     private final BlockingQueue<T> queue;
+    /**
+     * 清表互斥锁（同 {@code AuditLogService.writeGuard} 语义）：flush 批次写入与
+     * {@link #clearAll(TableCleaner)} 串行，管理端「清除保存数据」与后台落盘
+     * 竞态时不出现"清表之后旧批次又写回"的残留。
+     */
+    private final Object writeGuard = new Object();
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final AtomicLong dropped = new AtomicLong();
     private final Thread worker;
@@ -155,10 +167,30 @@ final class AsyncLogFlusher<T> implements AutoCloseable {
         if (batch.isEmpty()) {
             return;
         }
-        try {
-            storage.executeWrite(connection -> writer.write(connection, batch));
-        } catch (SQLException | RuntimeException ignored) {
-            // 落盘失败不重试、不回压业务线程；丢弃量可通过 dropped 计数观察
+        // 与 clearAll 互斥：避免"清表之后在途批次又写回"造成清理不彻底
+        synchronized (writeGuard) {
+            try {
+                storage.executeWrite(connection -> writer.write(connection, batch));
+            } catch (SQLException | RuntimeException ignored) {
+                // 落盘失败不重试、不回压业务线程；丢弃量可通过 dropped 计数观察
+            }
+        }
+    }
+
+    /**
+     * 丢弃队列中未落盘条目 + 清空整表（管理端「清除保存数据」入口，与
+     * {@code AuditLogService.clearAll()} 同一互斥模式）：{@code queue.clear()}
+     * 与锁内 {@code DELETE} 串行于 flush 批次写入（{@code writeGuard}），
+     * 消除常见竞态「清表之后队列旧条目又写回」；与 audit 通道一致，
+     * 已 drain 出队、正等待锁的单个在途批次不在本互斥保证范围内。
+     *
+     * @param cleaner DAO 整表清空方法引用
+     * @throws SQLException 删表失败（调用方转 500 提示）
+     */
+    void clearAll(TableCleaner cleaner) throws SQLException {
+        queue.clear();
+        synchronized (writeGuard) {
+            storage.executeWrite(cleaner::clearTable);
         }
     }
 

@@ -15,6 +15,7 @@ package com.example.dns.web.controller;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
+import com.example.dns.web.license.ApiAutoUpdater;
 import com.example.dns.web.license.ApiLicenseClient;
 import com.example.dns.web.license.ApiRuleSourceManager;
 import com.example.dns.web.license.CatalogSource;
@@ -53,21 +54,29 @@ public final class LicenseController {
     private final ApiLicenseClient client;
     private final ApiRuleSourceManager sources;
     private final TelemetryReporter telemetryReporter;
+    private final ApiAutoUpdater autoUpdater;
 
     /**
      * 兼容构造（无遥测上报器）：{@code /telemetry/report} 端点返回 503。
      */
     public LicenseController(LicenseSettingsStore settings, ApiLicenseClient client,
                              ApiRuleSourceManager sources) {
-        this(settings, client, sources, null);
+        this(settings, client, sources, null, null);
     }
 
     public LicenseController(LicenseSettingsStore settings, ApiLicenseClient client,
                              ApiRuleSourceManager sources, TelemetryReporter telemetryReporter) {
+        this(settings, client, sources, telemetryReporter, null);
+    }
+
+    public LicenseController(LicenseSettingsStore settings, ApiLicenseClient client,
+                             ApiRuleSourceManager sources, TelemetryReporter telemetryReporter,
+                             ApiAutoUpdater autoUpdater) {
         this.settings = settings;
         this.client = client;
         this.sources = sources;
         this.telemetryReporter = telemetryReporter;
+        this.autoUpdater = autoUpdater;
     }
 
     public void register(HttpRouter router) {
@@ -78,6 +87,81 @@ public final class LicenseController {
         router.get("/api/v1/license/sources", this::listSources);
         router.template("POST", "/api/v1/license/sources/{sourceId}/enable", this::enable);
         router.template("POST", "/api/v1/license/sources/{sourceId}/disable", this::disable);
+        router.get("/api/v1/license/sources/auto-update", this::getAutoUpdate);
+        router.put("/api/v1/license/sources/auto-update", this::putAutoUpdate);
+        router.post("/api/v1/license/sources/refresh-now", this::refreshNow);
+    }
+
+    // ===== 上游拦截源自动更新（网关本机侧，2026-12-03 需求 B） =====
+
+    /** GET：回显 {@code {enabled, intervalDays, lastRunAt}}；未装配返回默认关。 */
+    private void getAutoUpdate(HttpExchange exchange, Map<String, String> query)
+            throws IOException {
+        ApiAutoUpdater.Config config = autoUpdater == null
+                ? ApiAutoUpdater.Config.defaults() : autoUpdater.config();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("enabled", config.enabled());
+        out.put("intervalDays", config.intervalDays());
+        out.put("lastRunAt", config.lastRunAt());
+        HttpRouter.respondJson(exchange, 200, out);
+    }
+
+    /** PUT：body {@code {"enabled":bool,"intervalDays":1|7|30|90|180}}；非法周期 400。 */
+    private void putAutoUpdate(HttpExchange exchange, Map<String, String> query)
+            throws IOException {
+        if (autoUpdater == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("AUTO_UPDATE_UNAVAILABLE",
+                    "上游拦截源自动更新组件未装配"));
+            return;
+        }
+        JsonNode body = readJson(exchange);
+        if (body == null || !body.has("enabled") || !body.has("intervalDays")
+                || !body.get("enabled").isBoolean() || !body.get("intervalDays").isInt()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
+                    "请求体需包含布尔 enabled 与整数 intervalDays"));
+            return;
+        }
+        boolean enabled = body.get("enabled").asBoolean();
+        int intervalDays = body.get("intervalDays").asInt();
+        if (!ApiAutoUpdater.ALLOWED_INTERVALS.contains(intervalDays)) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_INTERVAL",
+                    "周期仅支持 1/7/30/90/180 天"));
+            return;
+        }
+        try {
+            autoUpdater.update(enabled, intervalDays);
+        } catch (IllegalArgumentException invalid) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_INTERVAL",
+                    "周期仅支持 1/7/30/90/180 天"));
+            return;
+        } catch (IOException persistFailure) {
+            respondPersistFailure(exchange);
+            return;
+        }
+        ApiAutoUpdater.Config saved = autoUpdater.config();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("enabled", saved.enabled());
+        out.put("intervalDays", saved.intervalDays());
+        out.put("lastRunAt", saved.lastRunAt());
+        HttpRouter.respondJson(exchange, 200, out);
+    }
+
+    /** POST：手动触发一轮刷新（异步，立即返回）。 */
+    private void refreshNow(HttpExchange exchange, Map<String, String> query)
+            throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (autoUpdater == null) {
+            out.put("ok", false);
+            out.put("reason", "上游拦截源组件未装配");
+            HttpRouter.respondJson(exchange, 200, out);
+            return;
+        }
+        autoUpdater.triggerNow();
+        out.put("ok", true);
+        out.put("message", "已触发上游拦截源同步，稍后刷新列表查看状态");
+        HttpRouter.respondJson(exchange, 200, out);
     }
 
     // ===== GET /api/v1/license/status =====

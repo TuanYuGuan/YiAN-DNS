@@ -53,6 +53,11 @@ class LogStorageTest {
                 .dbFile(tempDir.resolve("yiandns.db"))
                 .errorLogMaxRows(errorMaxRows)
                 .slowLogMaxRows(slowMaxRows)
+                // 消除启动清理与 cleanupOnce 计数断言的竞态（同 MetricsPredictDaoTest 口径）：
+                // 背景 cleaner 线程启动即清一次，高负载下可能先于手动调用完成 trim，
+                // 导致本用例断言的“本次 trimmed 计数”变为 0（行数终值正确但计数不可复现）。
+                // 用例主体手动调用 cleanupOnce，禁用启动自动清理不削弱任何断言。
+                .cleanupOnStartup(false)
                 .open();
     }
 
@@ -175,5 +180,50 @@ class LogStorageTest {
         assertEquals(1, records.size());
         assertEquals("203.0.113.9", records.get(0).clientIp());
         assertEquals("admin", records.get(0).username());
+    }
+
+    @Test
+    @DisplayName("清除保存数据：综合日志四表 clearUnifiedLogs 全清空（含 AI 疑似威胁）")
+    void clearUnifiedLogsTruncatesAllFourTables() throws Exception {
+        service = newService(1_000, 1_000);
+        long now = System.currentTimeMillis();
+        service.storage().executeWrite(c -> new ErrorLogDao().batchInsert(c, List.of(
+                new ErrorLogRecord(now - 5_000L, "ERROR", "java.io.IOException", "boom"))));
+        service.storage().executeWrite(c -> new RuntimeLogDao().batchInsert(c, List.of(
+                new RuntimeLogRecord(now - 5_000L, "SERVICE_STARTED", "started"))));
+        service.storage().executeWrite(c -> new SlowLogDao().batchInsert(c, List.of(
+                new SlowLogRecord(now - 5_000L, "192.0.2.1", "slow.example.com", "A", 900))));
+        service.storage().executeWrite(c -> new AiDgaLogDao().batchInsert(c, List.of(
+                new AiDgaLogRecord(now - 5_000L, "192.0.2.1", "vuqenkmvqnkpcbnbjnnji.ctydoh.cn",
+                        0.99))));
+        assertEquals(1L, service.errorLog().countAll());
+        assertEquals(1L, service.runtimeLog().countAll());
+        assertEquals(1L, service.slowLog().countAll());
+        assertEquals(1L, service.aiDgaLog().countAll(), "前置条件：AI 疑似威胁已落盘 1 行");
+
+        service.clearUnifiedLogs();
+
+        assertEquals(0L, service.errorLog().countAll());
+        assertEquals(0L, service.runtimeLog().countAll());
+        assertEquals(0L, service.slowLog().countAll());
+        assertEquals(0L, service.aiDgaLog().countAll(), "清除保存数据必须清空 AI 疑似威胁表");
+    }
+
+    @Test
+    @DisplayName("AI 疑似威胁 clearAll：队列未落盘条目被丢弃，close 排空后不清「复活」")
+    void aiDgaClearAllDropsPendingQueueEntries() throws Exception {
+        service = newService(1_000, 1_000);
+        // 不启动消费者的构造：offer 后条目确定滞留队列，clearAll→close 时序无竞态
+        AiDgaLogService stopped = new AiDgaLogService(service.storage(), new AiDgaLogDao(),
+                64, false);
+        assertTrue(stopped.record("198.51.100.7", "pending-dga.example.cn", 0.95));
+        assertEquals(1, stopped.pendingCount());
+
+        stopped.clearAll();
+        assertEquals(0, stopped.pendingCount(), "清表必须同时丢弃未落盘队列条目");
+
+        stopped.close();
+        assertEquals(0L, service.aiDgaLog().countAll(),
+                "清表后 close 排空（已空）不得写回旧条目");
     }
 }

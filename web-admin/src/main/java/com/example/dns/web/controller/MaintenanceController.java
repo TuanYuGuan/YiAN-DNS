@@ -26,11 +26,13 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 维护控制器（三张 SQLite 表的用户清理入口全覆盖）：
+ * 维护控制器（六张 SQLite 日志/统计表的用户清理入口全覆盖）：
  * <ul>
  *   <li>POST /api/maintenance/clear-query-log ——「清除保存数据」：清空查询日志内存缓冲、
  *       删除 SQLite {@code query_logs} 表，并联动清空 {@code audit_logs} 表与待落盘
- *       审计队列（操作日志同属保存数据）；</li>
+ *       审计队列，以及综合日志四表 {@code error_logs} / {@code runtime_logs} /
+ *       {@code slow_logs} / {@code ai_dga_logs}（含各自待落盘队列）——综合日志
+ *       页面全部 Tab 与「保存数据」语义对齐；</li>
  *   <li>POST /api/maintenance/clear-stats ——「清除统计数据」：清零查询统计（小时桶/累计/排行）、
  *       指标计数器与首页性能指标（QPS/峰值/分位/失败/小时折线/实时序列/lifetime 累计），
  *       并同步清空 SQLite {@code statistics} 表——否则重启 seed 会把已清除的累计值"复活"。</li>
@@ -87,9 +89,11 @@ public final class MaintenanceController {
             if (queryLog != null) {
                 queryLog.clearEntries();
             }
-            // 「清除保存数据」覆盖日志类两表：解析日志 query_logs + 操作日志 audit_logs
+            // 「清除保存数据」覆盖全部日志表：解析日志 query_logs + 操作日志 audit_logs
+            // + 综合日志四表 error/runtime/slow/ai_dga（含各自待落盘队列）
             if (sqliteStorage != null) {
                 sqliteStorage.clearAuditLogs();
+                sqliteStorage.clearUnifiedLogs();
             }
         } catch (Exception e) {
             // 500 脱敏（信息泄露红线）：SQLite IO 异常消息可能含 dataDir 绝对路径，堆栈只写本地日志

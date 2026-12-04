@@ -110,13 +110,62 @@ public final class SqliteStorage implements AutoCloseable {
                 elapsed_ms INTEGER NOT NULL
             )""";
 
+    /** AI 疑似 DGA 威胁日志表（观察模式）：域名 + 客户端 + 模型恶意概率，绝不拦截。 */
+    static final String DDL_AI_DGA_LOGS = """
+            CREATE TABLE IF NOT EXISTS ai_dga_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                client_ip TEXT NOT NULL DEFAULT '',
+                domain TEXT NOT NULL,
+                probability REAL NOT NULL
+            )""";
+
+    /**
+     * MLP 预测特征层表：按墙钟自然小时封口的总解析次数。
+     * hour_bucket = epoch 毫秒对齐整点值（nowMs / 3_600_000，本地/UTC 偏移可忽略的整小时对齐），
+     * 每行都是一个"已完整封口"的小时——重启 seed、低谷期在线学习的唯一训练集来源。
+     */
+    static final String DDL_METRICS_HOURLY_TRAFFIC = """
+            CREATE TABLE IF NOT EXISTS metrics_hourly_traffic (
+                hour_bucket INTEGER PRIMARY KEY,
+                query_count INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )""";
+
+    /** MLP 预测结果落盘表：下一期前端画图的时序数据源。 */
+    static final String DDL_METRICS_PREDICTION = """
+            CREATE TABLE IF NOT EXISTS metrics_prediction (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                predicted_at_ms INTEGER NOT NULL,
+                target_hour_bucket INTEGER NOT NULL,
+                predicted_hourly_count INTEGER NOT NULL,
+                warning INTEGER NOT NULL DEFAULT 0,
+                confidence REAL NOT NULL,
+                model_version TEXT NOT NULL DEFAULT ''
+            )""";
+
+    /**
+     * 预测引擎元数据表（KV）：label_max（动态标尺）、last_calibration_time
+     * （滚动校正/首次冻结时刻）、history_start_time（小时数据起点，重启续算冷启动）。
+     * value 统一 REAL；重启恢复与 7 天校正窗口的唯一持久化事实源。
+     */
+    static final String DDL_PREDICTION_META = """
+            CREATE TABLE IF NOT EXISTS prediction_meta (
+                key TEXT PRIMARY KEY,
+                value REAL NOT NULL,
+                updated_at INTEGER NOT NULL
+            )""";
+
     private static final String[] DDL_INDEXES = {
             "CREATE INDEX IF NOT EXISTS idx_statistics_updated_at ON statistics(updated_at)",
             "CREATE INDEX IF NOT EXISTS idx_query_logs_timestamp ON query_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_error_logs_timestamp ON error_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_runtime_logs_timestamp ON runtime_logs(timestamp)",
-            "CREATE INDEX IF NOT EXISTS idx_slow_logs_timestamp ON slow_logs(timestamp)"
+            "CREATE INDEX IF NOT EXISTS idx_slow_logs_timestamp ON slow_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_ai_dga_logs_timestamp ON ai_dga_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_metrics_prediction_predicted_at ON metrics_prediction(predicted_at_ms)",
+            "CREATE INDEX IF NOT EXISTS idx_metrics_prediction_target_hour ON metrics_prediction(target_hour_bucket)"
     };
 
     private final Path dbFile;
@@ -179,6 +228,10 @@ public final class SqliteStorage implements AutoCloseable {
             st.execute(DDL_ERROR_LOGS);
             st.execute(DDL_RUNTIME_LOGS);
             st.execute(DDL_SLOW_LOGS);
+            st.execute(DDL_AI_DGA_LOGS);
+            st.execute(DDL_METRICS_HOURLY_TRAFFIC);
+            st.execute(DDL_METRICS_PREDICTION);
+            st.execute(DDL_PREDICTION_META);
             // v1.1.0-Beta3 旧库迁移：audit_logs 缺少 client_ip 时补列（幂等）
             ensureColumn(st, "audit_logs", "client_ip", "TEXT NOT NULL DEFAULT ''");
             for (String index : DDL_INDEXES) {

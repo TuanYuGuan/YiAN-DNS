@@ -41,7 +41,9 @@ public final class MetricsController {
             "dns.audit.dropped_total",
             // 连接准入闸门（Slowloris/连接耗尽防御）：拒绝与强杀累计，
             // dns.connections.active 为 gauge 型瞬时值，从 ConnectionsTracker 读出后并入 counters
-            "dns.connections.rejected", "dns.connections.slowloris_killed");
+            "dns.connections.rejected", "dns.connections.slowloris_killed",
+            // AI 模型热更新累计成功/失败（由 dns-proxy 的 AiModelUpdater 埋点）
+            "ai.model.update.success", "ai.model.update.failed");
 
     private static final List<ProtocolCounter> PROTOCOLS = List.of(
             new ProtocolCounter("UDP", "UDP"),

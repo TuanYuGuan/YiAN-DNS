@@ -106,11 +106,30 @@
         </div>
       </el-tab-pane>
 
-      <!-- ===== 区域 B：源拦截列表 ===== -->
-      <el-tab-pane label="源拦截列表" name="sources">
+      <!-- ===== 区域 B：上游拦截源 ===== -->
+      <el-tab-pane label="上游拦截源" name="sources">
         <div class="toolbar">
           <el-button size="small" :loading="sourcesLoading" @click="loadSources">刷新列表</el-button>
           <span v-if="sourceMessage" class="hint">{{ sourceMessage }}</span>
+          <span class="auto-block">
+            <span class="auto-label">自动更新</span>
+            <el-switch v-model="auto.enabled" :disabled="autoSaving" />
+            <el-select
+              v-model="auto.intervalDays"
+              class="auto-interval"
+              :disabled="autoSaving || !auto.enabled"
+            >
+              <el-option label="每天（1d）" :value="1" />
+              <el-option label="每周（7d）" :value="7" />
+              <el-option label="每月（30d）" :value="30" />
+              <el-option label="每季（90d）" :value="90" />
+              <el-option label="每半年（180d）" :value="180" />
+            </el-select>
+            <el-button size="small" type="primary" plain :loading="autoSaving"
+                       @click="saveAutoUpdate">保存</el-button>
+            <el-button size="small" :loading="refreshing" @click="onRefreshNow">立即同步</el-button>
+            <span class="muted">上次更新：{{ formatIso(auto.lastRunAt) }}</span>
+          </span>
         </div>
         <div v-loading="sourcesLoading" class="table-wrap">
           <el-table :data="sources" size="small" empty-text="暂无源列表（绑定 API Key 后可拉取）">
@@ -157,7 +176,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, reactive } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   fetchLicenseStatus,
@@ -165,6 +184,9 @@ import {
   saveTelemetry,
   reportTelemetryNow,
   fetchLicenseSources,
+  fetchSourceAutoUpdate,
+  saveSourceAutoUpdate,
+  refreshSourcesNow,
   enableSource,
   disableSource
 } from '../api/license.js'
@@ -179,6 +201,11 @@ const status = ref(null)
 const sources = ref([])
 const sourceMessage = ref('')
 const apiKeyInput = ref('')
+
+// 上游拦截源自动更新（网关本机周期：目录同步 + 已启用源重拉）
+const auto = reactive({ enabled: false, intervalDays: 7, lastRunAt: '' })
+const autoSaving = ref(false)
+const refreshing = ref(false)
 
 const tierName = computed(() => status.value?.tierName || '社区版')
 const tierTagType = computed(() => {
@@ -234,6 +261,8 @@ function apiErrorText(e, fallback) {
   if (msg.includes('LICENSE_UNAVAILABLE')) return '授权服务器暂时不可用'
   if (msg.includes('NO_API_KEY')) return '未配置 API Key，无法加载官方源'
   if (msg.includes('DOWNLOAD_FAILED')) return '规则下载失败，请稍后重试'
+  if (msg.includes('INVALID_INTERVAL')) return '自动更新周期仅支持 1/7/30/90/180 天'
+  if (msg.includes('AUTO_UPDATE_UNAVAILABLE')) return '自动更新组件未装配'
   if (httpStatus === 404) return '规则源不存在'
   // 仅在无具体业务码时兜底为通用不可用提示
   if (httpStatus === 502) return '授权服务器不可用，请稍后重试'
@@ -262,6 +291,67 @@ async function loadSources() {
     ElMessage.error(apiErrorText(e, '加载源列表失败'))
   } finally {
     sourcesLoading.value = false
+  }
+}
+
+/** 回显自动更新配置（失败静默保留默认值）。 */
+async function loadAutoUpdate() {
+  try {
+    const data = await fetchSourceAutoUpdate()
+    if (data) {
+      auto.enabled = data.enabled === true
+      auto.intervalDays = Number(data.intervalDays) || 7
+      auto.lastRunAt = data.lastRunAt || ''
+    }
+  } catch (e) {
+    console.warn('[API设置] 自动更新配置加载失败:', e)
+  }
+}
+
+/**
+ * 保存自动更新开关与周期；从关闭切到开启时后端立即触发一轮同步。
+ * loading 防重复提交；成功后回读 lastRunAt。
+ */
+async function saveAutoUpdate() {
+  if (autoSaving.value) return
+  autoSaving.value = true
+  try {
+    const data = await saveSourceAutoUpdate(auto.enabled, auto.intervalDays)
+    if (data?.ok) {
+      auto.enabled = data.enabled === true
+      auto.intervalDays = Number(data.intervalDays) || auto.intervalDays
+      auto.lastRunAt = data.lastRunAt || auto.lastRunAt
+      ElMessage.success(auto.enabled
+        ? `自动更新已开启：每 ${auto.intervalDays} 天同步已启用源并热生效`
+        : '自动更新已关闭（手动开关/刷新列表不受影响）')
+    }
+  } catch (e) {
+    ElMessage.error(apiErrorText(e, '自动更新保存失败'))
+    await loadAutoUpdate()
+  } finally {
+    autoSaving.value = false
+  }
+}
+
+/** 手动立即同步一轮（异步触发，稍后刷新列表观察加载态）。 */
+async function onRefreshNow() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    const data = await refreshSourcesNow()
+    if (data?.ok) {
+      ElMessage.success(data.message || '已触发上游拦截源同步')
+      setTimeout(() => {
+        loadSources()
+        loadAutoUpdate()
+      }, 1200)
+    } else {
+      ElMessage.warning(data?.reason || '同步未触发')
+    }
+  } catch (e) {
+    ElMessage.error(apiErrorText(e, '同步触发失败'))
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -372,6 +462,7 @@ async function onToggle(row, value) {
 onMounted(() => {
   loadStatus()
   loadSources()
+  loadAutoUpdate()
 })
 </script>
 
@@ -458,6 +549,25 @@ onMounted(() => {
 .hint {
   font-size: 12px;
   color: #b45309;
+}
+
+.auto-block {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding-left: 14px;
+  border-left: 1px solid #e2e8f0;
+}
+
+.auto-label {
+  font-size: 13px;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.auto-interval {
+  width: 128px;
 }
 
 .table-wrap {

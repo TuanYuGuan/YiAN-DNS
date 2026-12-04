@@ -13,6 +13,7 @@
 package com.example.dns.web.controller;
 
 import com.example.dns.logging.QueryLogEntry;
+import com.example.dns.storage.AiDgaLogRecord;
 import com.example.dns.storage.AuditLogRecord;
 import com.example.dns.storage.ErrorLogRecord;
 import com.example.dns.storage.ErrorLogService;
@@ -75,6 +76,8 @@ public final class LogQueryController {
     private static final String TYPE_ERROR = "error";
     private static final String TYPE_RUNTIME = "runtime";
     private static final String TYPE_SLOW = "slow";
+    /** AI 疑似 DGA 威胁日志（观察模式）：{@code ai_dga_logs} 表物理分页。 */
+    static final String TYPE_AI_DGA = "ai_dga";
     /** 看板 ALL 模式：{@code error_logs} + {@code slow_logs} 统一视图（不含 audit/runtime）。 */
     static final String TYPE_ALL = "all";
     /** 看板解析日志口径：{@code query_logs} 表物理分页（早期「查询日志」页面的数据流）。 */
@@ -132,7 +135,8 @@ public final class LogQueryController {
         String type = normalizeType(query.get("type"));
         if (!isSingleType(type)) {
             HttpRouter.respondJson(exchange, 400, ApiError.of("UNKNOWN_LOG_TYPE",
-                    "未知日志类型: " + query.get("type") + "（仅支持 audit/error/runtime/slow）"));
+                    "未知日志类型: " + query.get("type")
+                            + "（仅支持 audit/error/runtime/slow/ai_dga）"));
             return;
         }
         LogQuery logQuery = new LogQuery(
@@ -185,7 +189,8 @@ public final class LogQueryController {
         }
         if (!isDashboardType(type)) {
             HttpRouter.respondJson(exchange, 400, ApiError.of("UNKNOWN_LOG_TYPE",
-                    "未知日志类型: " + query.get("type") + "（仅支持 query/all/audit/error/runtime/slow）"));
+                    "未知日志类型: " + query.get("type")
+                            + "（仅支持 query/all/audit/error/runtime/slow/ai_dga）"));
             return;
         }
         long now = System.currentTimeMillis();
@@ -255,6 +260,10 @@ public final class LogQueryController {
             case TYPE_SLOW -> {
                 out.addAll(mapSlow(persistence.slowLog().query(logQuery)));
                 yield persistence.slowLog().count(logQuery);
+            }
+            case TYPE_AI_DGA -> {
+                out.addAll(mapAiDga(persistence.aiDgaLog().query(logQuery)));
+                yield persistence.aiDgaLog().count(logQuery);
             }
             case TYPE_ALL -> {
                 out.addAll(mapUnified(persistence.unifiedLog().query(logQuery)));
@@ -328,9 +337,22 @@ public final class LogQueryController {
         return items;
     }
 
-    /** 统一视图行映射：logType 标来源（ERROR/SLOW），不属于该来源的列置空。 */
-    private static List<Map<String, Object>> mapUnified(List<UnifiedLogRow> records) {
+    /** AI 疑似 DGA 威胁日志行映射（clientIp / domain / probability）。 */
+    private static List<Map<String, Object>> mapAiDga(List<AiDgaLogRecord> records) {
         List<Map<String, Object>> items = new ArrayList<>();
+        for (AiDgaLogRecord record : records) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("timestamp", record.timestampEpochMs());
+            item.put("clientIp", record.clientIp());
+            item.put("domain", record.domain());
+            item.put("probability", record.probability());
+            items.add(item);
+        }
+        return items;
+    }
+
+    /** 统一视图行映射：logType 标来源（ERROR/SLOW），不属于该来源的列置空。 */
+    private static List<Map<String, Object>> mapUnified(List<UnifiedLogRow> records) {        List<Map<String, Object>> items = new ArrayList<>();
         for (UnifiedLogRow record : records) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("logType", record.logType());
@@ -377,7 +399,8 @@ public final class LogQueryController {
     /** {@code /{type}} 接口单表类型判定（不含 all）。 */
     private static boolean isSingleType(String type) {
         return TYPE_AUDIT.equals(type) || TYPE_ERROR.equals(type)
-                || TYPE_RUNTIME.equals(type) || TYPE_SLOW.equals(type);
+                || TYPE_RUNTIME.equals(type) || TYPE_SLOW.equals(type)
+                || TYPE_AI_DGA.equals(type);
     }
 
     /** 看板类型判定：all、query（解析日志）或四表之一。 */

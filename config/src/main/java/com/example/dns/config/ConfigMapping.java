@@ -92,7 +92,13 @@ final class ConfigMapping {
                         : defaults.filter().allowlistPaths(),
                 filter.has("rewrites") ? filter.getStringList("rewrites")
                         : defaults.filter().rewritePaths(),
-                mapClients(filter));
+                mapClients(filter),
+                filter.getBoolean("aiDgaEnabled", defaults.filter().aiDgaEnabled()),
+                filter.getDouble("aiDgaThreshold", defaults.filter().aiDgaThreshold()),
+                filter.getString("aiModelVersion", defaults.filter().aiModelVersion()),
+                filter.getBoolean("aiReportEnabled", defaults.filter().aiReportEnabled()),
+                AiDgaMode.parse(filter.getString("aiDgaMode", ""),
+                        defaults.filter().aiDgaMode()));
 
         ConfigNode cache = tree.node("cache");
         DnsConfig.CacheConfig cacheConfig = new DnsConfig.CacheConfig(

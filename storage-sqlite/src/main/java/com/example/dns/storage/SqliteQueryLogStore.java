@@ -147,6 +147,23 @@ public final class SqliteQueryLogStore implements QueryLogStore {
         }
     }
 
+    /**
+     * 时间窗内请求量最高的客户端 IP 榜（流量看板 Top5 专用；强制带时间约束）。
+     *
+     * @param sinceEpochMs 窗口起点（含，epoch 毫秒）
+     * @param limit        条数上限
+     * @return 按命中数降序的 IP 榜
+     * @throws IOException 查询失败
+     */
+    public synchronized List<QueryLogDao.ClientHit> topClients(long sinceEpochMs, int limit)
+            throws IOException {
+        try {
+            return storage.executeRead(connection -> dao.topClients(connection, sinceEpochMs, limit));
+        } catch (SQLException | RuntimeException e) {
+            throw new IOException("SQLite 客户端 IP 聚合查询失败: " + e.getMessage(), e);
+        }
+    }
+
     @Override
     public synchronized void close() throws IOException {
         flushLocked();

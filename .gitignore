@@ -7,7 +7,7 @@ data/
 *.iml
 .vscode/
 .m2/
-web-admin/src/main/resources/static/assets/# 本地运行时配置（可能包含 web.adminPassword / 上游凭据），禁止入库
+# 本地运行时配置（可能包含 web.adminPassword / 上游凭据），禁止入库
 config/config.yaml
 # TLS 证书与私钥（DoT/DoH/DoQ 部署材料）
 TLS/
@@ -17,3 +17,7 @@ TLS/
 *.jks
 web-admin/src/main/resources/static/assets/
 web-admin/src/main/resources/static/index.html
+# DGA 自研权重与训练元信息：纯云端下发，永不入库（qps_mlp.json 正常提交）
+dns-proxy/src/main/resources/model/dga_cnn_model.json
+dns-proxy/src/main/resources/model/model_meta.txt
+*.csv

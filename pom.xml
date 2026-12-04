@@ -6,7 +6,7 @@
 
     <groupId>com.example.dns</groupId>
     <artifactId>dns-parent</artifactId>
-    <version>1.1.0</version>
+    <version>1.1.5-Beta2</version>
     <packaging>pom</packaging>
     <name>易安云网联DNS网关系统(YiANDNS) Parent</name>
     <description>类 AdGuard Home 的企业级 DNS 服务系统 - 多模块父工程</description>
@@ -202,6 +202,7 @@
                     <configuration>
                         <release>${maven.compiler.release}</release>
                         <parameters>${maven.compiler.parameters}</parameters>
+
                     </configuration>
                 </plugin>
                 <plugin>
@@ -214,7 +215,40 @@
                     <artifactId>maven-jar-plugin</artifactId>
                     <version>3.4.2</version>
                 </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-antrun-plugin</artifactId>
+                    <version>3.1.0</version>
+                </plugin>
             </plugins>
         </pluginManagement>
+        <plugins>
+            <!-- 根治 IDE ECJ stub 残留坑（已三次复现：401 功能假象 / UDP 假挂 /
+                 dns-proxy 打包失败）：IDE 报错时把 "Unresolved compilation" stub class
+                 写进 target/classes，其 mtime 晚于源码，Maven 增量编译判定"无变更"
+                 跳过重编，下游引用 stub 签名即连锁失败，历史上只能 clean 兜底。
+                 本绑定在 initialize 阶段清空主/测试输出目录，强制每次构建全量重编，
+                 stub 必被正确字节码覆盖；日常快速迭代可用 -DskipPurge=true 逃生。 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>purge-ide-stub-classes</id>
+                        <phase>initialize</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target unless="skipPurge">
+                                <echo level="info">[anti-stub] 清空编译输出目录，随后全量重编（-DskipPurge=true 可跳过）</echo>
+                                <delete dir="${project.build.outputDirectory}" failonerror="false"/>
+                                <delete dir="${project.build.testOutputDirectory}" failonerror="false"/>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
     </build>
 </project>
