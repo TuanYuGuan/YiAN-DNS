@@ -53,6 +53,7 @@ import java.util.function.Function;
 public final class DnsHandlerPipeline {
 
     static final String ATTR_MATCHED_RULE = "querylog.matchedRule";
+    static final String ATTR_CAUSE_TYPE = "querylog.causeType";
     static final String ATTR_BLOCKED = "querylog.blocked";
     /** 过滤引擎命中（拦截或重写）：两者均不回源，缓存命中率统计须排除。 */
     static final String ATTR_FILTER_BLOCKED = "querylog.filterBlocked";
@@ -198,6 +199,10 @@ public final class DnsHandlerPipeline {
                 if (blocked.matchedRule() != null) {
                     exchange.attribute(ATTR_MATCHED_RULE, blocked.matchedRule());
                 }
+                // 拦截来源判别：dynamic-blocklist 来自 RuleService 远程/API 下发 → API_BLACKLIST；
+                // 其余（global/client-blocklist 来自本地配置路径）→ LOCAL_BLACKLIST
+                exchange.attribute(ATTR_CAUSE_TYPE,
+                        "dynamic-blocklist".equals(blocked.groupName()) ? "API_BLACKLIST" : "LOCAL_BLACKLIST");
                 // 拦截口径：仅黑名单与自定义拦截（BLOCK_NXDOMAIN）计入 dns.query.blocked；
                 // 白名单不拦截、重写（REWRITE_A/AAAA、CUSTOM_CNAME）属改写而非拦截，均不计入。
                 boolean blockNxdomain = blocked.action().type() == FilterActionType.BLOCK_NXDOMAIN;
@@ -238,6 +243,7 @@ public final class DnsHandlerPipeline {
                 exchange.attribute(ATTR_BLOCKED, true);
                 exchange.attribute(ATTR_FILTER_BLOCKED, true);
                 exchange.attribute(ATTR_MATCHED_RULE, "AI 拦截（疑似 DGA）");
+                exchange.attribute(ATTR_CAUSE_TYPE, "AI_DGA_BLOCK");
                 metrics.incrementCounter("dns.query.blocked");
                 metrics.incrementCounter("dns.query.ai.blocked");
                 return CompletableFuture.completedFuture(
@@ -453,13 +459,15 @@ public final class DnsHandlerPipeline {
         if (queryLogWriter != null) {
             Object rule = exchange.attribute(ATTR_MATCHED_RULE);
             Object blockedFlag = exchange.attribute(ATTR_BLOCKED);
+            Object causeTypeAttr = exchange.attribute(ATTR_CAUSE_TYPE);
             queryLogWriter.append(new QueryLogEntry(
                     startMs, request.clientAddress(), request.qname(), request.qtype().name(),
                     enriched.rcode().name(),
                     blockedFlag instanceof Boolean b ? b : enriched.rcode() == DnsErrorCode.FILTERED,
                     enriched.fromCache(), enriched.upstreamAddress(), elapsed,
                     rule == null ? "" : String.valueOf(rule),
-                    transport, answersSummary(enriched.answers())));
+                    transport, answersSummary(enriched.answers()),
+                    causeTypeAttr instanceof String s ? s : ""));
         }
         return enriched;
     }

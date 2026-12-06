@@ -31,7 +31,8 @@ public record QueryLogEntry(
         long elapsedMs,
         String matchedRule,
         String protocol,
-        String answers
+        String answers,
+        String causeType
 ) {
     public QueryLogEntry {
         Objects.requireNonNull(clientAddress, "clientAddress");
@@ -50,6 +51,9 @@ public record QueryLogEntry(
         if (answers == null) {
             answers = "";
         }
+        if (causeType == null) {
+            causeType = "";
+        }
         if (elapsedMs < 0) {
             elapsedMs = 0;
         }
@@ -59,12 +63,12 @@ public record QueryLogEntry(
                          String rcode, boolean blocked, boolean fromCache, String upstream, long elapsedMs,
                          String matchedRule) {
         this(timestampEpochMs, clientAddress, qname, qtype, rcode, blocked, fromCache,
-                upstream, elapsedMs, matchedRule, "", "");
+                upstream, elapsedMs, matchedRule, "", "", "");
     }
 
     public QueryLogEntry(long timestampEpochMs, String clientAddress, String qname, String qtype,
                          String rcode, boolean blocked, boolean fromCache, String upstream, long elapsedMs) {
         this(timestampEpochMs, clientAddress, qname, qtype, rcode, blocked, fromCache,
-                upstream, elapsedMs, "", "", "");
+                upstream, elapsedMs, "", "", "", "");
     }
 }

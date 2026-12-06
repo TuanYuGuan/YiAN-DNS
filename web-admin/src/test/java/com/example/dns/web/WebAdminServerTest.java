@@ -174,6 +174,10 @@ class WebAdminServerTest {
         assertTrue(((Number) body.get("heapUsedBytes")).longValue() > 0);
         assertNotNull(body.get("youngGcCount"));
         assertNotNull(body.get("oldGcCount"));
+        assertNotNull(body.get("totalGcCount"));
+        assertNotNull(body.get("jvmVendor"));
+        assertNotNull(body.get("gcStrategy"));
+        assertNotNull(body.get("isGenerational"));
         assertNotNull(body.get("directUsedBytes"));
         assertNotNull(body.get("osName"));
         assertNotNull(body.get("osArch"));
@@ -190,9 +194,9 @@ class WebAdminServerTest {
     @Test
     void queryListSupportsKeywordStatusAndReasonFilters() throws Exception {
         queryLog.append(new QueryLogEntry(1_700_000_000_001L, "10.0.0.1", "example.com.", "A",
-                "NOERROR", false, true, "", 3, "", "UDP", "A 93.184.216.34"));
+                "NOERROR", false, true, "", 3, "", "UDP", "A 93.184.216.34", ""));
         queryLog.append(new QueryLogEntry(1_700_000_000_002L, "10.0.0.2", "ads.tracker.com.", "A",
-                "FILTERED", true, false, "", 0, "||ads.tracker.com^", "TCP", ""));
+                "FILTERED", true, false, "", 0, "||ads.tracker.com^", "TCP", "", ""));
 
         Map<?, ?> byKeyword = json(get("/api/queries?q=example"));
         assertEquals(1, ((Number) byKeyword.get("count")).intValue());
@@ -213,7 +217,7 @@ class WebAdminServerTest {
     @Test
     void queryDetailReturnsSingleEntryOr404() throws Exception {
         queryLog.append(new QueryLogEntry(1_700_000_000_003L, "10.0.0.3", "detail.example.", "AAAA",
-                "NOERROR", false, false, "223.5.5.5:53", 12, "", "DOT", "AAAA 2606:4700::1"));
+                "NOERROR", false, false, "223.5.5.5:53", 12, "", "DOT", "AAAA 2606:4700::1", ""));
 
         HttpResponse<String> ok = get("/api/queries/detail?id=1700000000003");
         assertEquals(200, ok.statusCode());
@@ -425,7 +429,7 @@ class WebAdminServerTest {
     @Test
     void maintenanceEndpointsClearQueryLogAndStats() throws Exception {
         queryLog.append(new QueryLogEntry(1_700_000_000_010L, "10.0.0.9", "clear.example.", "A",
-                "NOERROR", false, false, "", 1, "", "UDP", ""));
+                "NOERROR", false, false, "", 1, "", "UDP", "", ""));
         metrics.incrementCounter("dns.query.total");
         performanceMetrics.recordQuery();
         performanceMetrics.recordFailure(FailureKind.UPSTREAM);

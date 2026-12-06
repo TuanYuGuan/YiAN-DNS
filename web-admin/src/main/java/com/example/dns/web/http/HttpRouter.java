@@ -149,8 +149,26 @@ public final class HttpRouter {
         return null;
     }
 
+    /**
+     * 管理面安全响应头（防公网暴露双保险之一，与 robots.txt 互补）：
+     * <ul>
+     *   <li>{@code X-Robots-Tag: noindex, nofollow, noarchive} —— 专杀搜索引擎收录，
+     *       优先级高于 robots.txt（Bing/Google 均认）；</li>
+     *   <li>{@code X-Frame-Options: DENY} —— 禁止被嵌入 iframe（防点击劫持）；</li>
+     *   <li>{@code X-Content-Type-Options: nosniff} —— 禁止 MIME 嗅探。</li>
+     * </ul>
+     * 由 {@link #dispatch} 入口与 {@code WebAdminServer.staticAsset} 两处调用，
+     * 覆盖管理面全部响应（页面/API/错误码一律携带）。须在 sendResponseHeaders 之前调用。
+     */
+    public static void applySecurityHeaders(HttpExchange exchange) {
+        exchange.getResponseHeaders().set("X-Robots-Tag", "noindex, nofollow, noarchive");
+        exchange.getResponseHeaders().set("X-Frame-Options", "DENY");
+        exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+    }
+
     public void dispatch(HttpExchange exchange) throws IOException {
         try {
+            applySecurityHeaders(exchange);
             if (devCors) {
                 exchange.getResponseHeaders().add("Access-Control-Allow-Origin", "*");
                 exchange.getResponseHeaders().add("Access-Control-Allow-Headers",

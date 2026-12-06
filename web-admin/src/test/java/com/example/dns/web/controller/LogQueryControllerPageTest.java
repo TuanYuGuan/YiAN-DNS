@@ -295,6 +295,54 @@ class LogQueryControllerPageTest {
         assertEquals("INVALID_FILTER_SCOPE", jsonOf(wrongScope).get("code"));
     }
 
+    // Test scenario: AI 拦截行置信度回显——query_logs.domain 为原始 QNAME（大写+尾点，
+    // dnsjava 绝对形态口径），ai_dga_logs.domain 为归一化值；断言归一化反查命中、
+    // 同域取最新一条、旧中文 matchedRule 兼容、非 AI 行/无日志行 null、from/to 同窗透传。
+    @Test
+    @DisplayName("type=query：AI 拦截行按归一化域名回查最新概率")
+    void aiProbabilityEchoedByNormalizedDomain() throws Exception {
+        long now = System.currentTimeMillis();
+        // 拦截行①：大写+尾点 qname；AI 日志同域两行（0.55 → 0.989，必须取最新）
+        insertQueryLogRow(now, "VuQenKmV-CTtyp.CN.", "AI_DGA_BLOCK", "AI 拦截（疑似 DGA）");
+        insertAiDgaLogAt(now - 30_000L, "vuqenkmv-cttyp.cn", 0.55);
+        insertAiDgaLogAt(now - 10_000L, "vuqenkmv-cttyp.cn", 0.989);
+        // 拦截行②：旧数据缺 cause_type，仅靠中文 matchedRule 口径命中
+        insertQueryLogRow(now - 2_000L, "legacy-rule.example.com", "", "AI 拦截（疑似 DGA）");
+        insertAiDgaLogAt(now - 3_000L, "legacy-rule.example.com", 0.91);
+        // 对照③：域名归一化后与①同名，但 cause_type 非 AI → 必须 null（防止误挂概率）
+        insertQueryLogRow(now - 4_000L, "vuqenkmv-cttyp.cn", "LOCAL_BLACKLIST", "||x^");
+        // 对照④：AI 拦截但窗口内无 ai_dga_logs 行 → null
+        insertQueryLogRow(now - 5_000L, "no-ailog.example.com", "AI_DGA_BLOCK", "AI 拦截（疑似 DGA）");
+        // 窗口一致性对：2h 前的拦截行 + AI 日志（默认 1h 窗口对两者应同时不可见）
+        insertQueryLogRow(now - 2 * HOUR_MS, "stale.example.com", "AI_DGA_BLOCK", "AI 拦截（疑似 DGA）");
+        insertAiDgaLogAt(now - 2 * HOUR_MS, "stale.example.com", 0.77);
+
+        Map<String, Object> body = getJson("/api/v1/logs?type=query&limit=100"
+                + "&from=" + (now - HOUR_MS) + "&to=" + now);
+        assertEquals(4L, number(body, "total").longValue(), "1h 窗口 4 行（stale 对在窗口外）");
+        Map<String, Map<String, Object>> byQname = new HashMap<>();
+        for (Object row : rows(body)) {
+            Map<String, Object> map = asMap(row);
+            byQname.put(String.valueOf(map.get("qname")), map);
+        }
+        assertEquals(0.989, ((Number) byQname.get("VuQenKmV-CTtyp.CN.").get("probability"))
+                .doubleValue(), 1e-9, "大写带尾点 qname 必须归一化命中并取同域最新概率");
+        assertEquals(0.91, ((Number) byQname.get("legacy-rule.example.com").get("probability"))
+                .doubleValue(), 1e-9, "无 cause_type 的旧行按中文 matchedRule 口径命中");
+        org.junit.jupiter.api.Assertions.assertNull(
+                byQname.get("vuqenkmv-cttyp.cn").get("probability"), "非 AI 拦截行不得回显概率");
+        org.junit.jupiter.api.Assertions.assertNull(
+                byQname.get("no-ailog.example.com").get("probability"),
+                "无 AI 日志命中行必须 null（前端负责渲染 '-' 而非 0.0%）");
+
+        Map<String, Object> wide = getJson("/api/v1/logs?type=query&limit=100"
+                + "&keyword=stale.example.com&from=" + (now - 3 * HOUR_MS) + "&to=" + now);
+        assertEquals(1L, number(wide, "total").longValue());
+        assertEquals("stale.example.com", rowAt(rows(wide), 0).get("qname"));
+        assertEquals(0.77, ((Number) rowAt(rows(wide), 0).get("probability")).doubleValue(), 1e-9,
+                "更宽窗口 from/to 必须同窗透传 AI 日志回查（窗口一致性）");
+    }
+
     // ---------------------------------------------------------------- 数据种子
 
     /** 以 desc 语义插入：i=0 最新（ts=now），ts 递减 1 秒步进，全部落在 1h 窗口内。 */
@@ -380,6 +428,47 @@ class LogQueryControllerPageTest {
                     ps.addBatch();
                 }
                 ps.executeBatch();
+            }
+        });
+    }
+
+    /** query_logs 单行种子（含 cause_type 列），AI 概率回显用例专用。 */
+    private void insertQueryLogRow(long ts, String domain, String causeType, String matchedRule)
+            throws SQLException {
+        withConnection(connection -> {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO query_logs (timestamp, client_ip, domain, type, rcode,"
+                            + " elapsed_ms, matched_rule, blocked, cached, upstream, protocol, answers,"
+                            + " cause_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                ps.setLong(1, ts);
+                ps.setString(2, "192.0.2.30");
+                ps.setString(3, domain);
+                ps.setString(4, "A");
+                ps.setString(5, "NXDOMAIN");
+                ps.setLong(6, 5);
+                ps.setString(7, matchedRule);
+                ps.setInt(8, 1);
+                ps.setInt(9, 0);
+                ps.setString(10, "");
+                ps.setString(11, "UDP");
+                ps.setString(12, "");
+                ps.setString(13, causeType);
+                ps.executeUpdate();
+            }
+        });
+    }
+
+    /** ai_dga_logs 专用种子：显式时间戳 + 归一化域名 + 概率（绕开异步刷盘竞态）。 */
+    private void insertAiDgaLogAt(long ts, String domain, double probability) throws SQLException {
+        withConnection(connection -> {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO ai_dga_logs (timestamp, client_ip, domain, probability)"
+                            + " VALUES (?,?,?,?)")) {
+                ps.setLong(1, ts);
+                ps.setString(2, "192.0.2.30");
+                ps.setString(3, domain);
+                ps.setDouble(4, probability);
+                ps.executeUpdate();
             }
         });
     }

@@ -436,3 +436,35 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   单跑/双跑稳定 4/4 证实为负载时序型既有缺陷（本轮该模块零代码改动）。
   修复照 `MetricsPredictDaoTest` 五处同款口径补上遗漏点：`newService()` 增加
   `.cleanupOnStartup(false)`（产品代码与断言未动），双跑验证后全链重跑绿。
+
+### v1.1.5-RC1（2026-12-05，第十八轮发布；API-Server 本轮无涉及）
+
+- **固化范围（Beta2 后三轮）**：
+  ① AI 置信度回显修复轮——查询日志「AI 置信概率」全显 0.0% 双重断点：
+  反查键归一化（`LogQueryController.normalizeQname`，dnsjava qname 尾点/大小写
+  与 `ai_dga_logs.domain` 小写去尾点口径对齐）+ `AiDgaLogDao
+  .latestProbabilityByDomains` 按当前页 AI 拦截行域名集合
+  `MAX(id) GROUP BY domain` 定点回查（消灭旧「全窗 LIMIT 500 截断」漏查）；
+  前端 `probabilityText/probabilityPercent/probabilityColor` 对 null/undefined/''
+  显式守卫（禁 `Number(null)=0` 伪装 0.0%）。
+  ② 前端五色标签轮——「查询日志」原因列五色状态标签（🟣AI/🔴规则拦截/
+  🟡疑似与异常风险/🟢正常解析/⚪兜底；`causeTagType` 结构化字段优先 +
+  文案关键词兜底，「疑似/未知」先于「拦截」判定防「未拦截」误红）。
+  ③ MEMORY.md 记忆索引瘦身（35,649B→13,764B，43 条目零缺失）。
+- **升版口径**：14 个 `pom.xml` + `package.json`/`package-lock.json`（lock 根
+  2 处实证）+ `README.md`/`README_en.md` 版本行与 jar 名引用（含教训项
+  README_en 已纳入）；代号区间 1.0.0→1.2.20 自动覆盖 Marhaba，主代码零改动；
+  `PredictiveVirtualThreadGuardCalibrationTest` 新增 `1.1.5-RC1` 断言两行 +
+  `SystemInfoSamplerTest` 一行；残留终检旧版本串 `1.1.5-Beta2` 仅存于历史注释
+  与本文档历史章节（版本引入语义，不改动）。
+- **测试基线**：`build.ps1 clean package` BUILD SUCCESS 14 模块：
+  web-admin **349/0**（`SystemInfoSamplerTest 15/0` 含 RC1 断言）、
+  dns-proxy **260/0**（`PredictiveVirtualThreadGuardCalibrationTest 6/0` 含
+  RC1 断言）、storage-sqlite **28/0**（其余模块全绿，与 Beta2 末基线一致）。
+- **发布实证**：manifest `Implementation-Version: 1.1.5-RC1`；根 jar
+  `dns-proxy-1.1.5-RC1.jar`（33,842,049 字节，SHA
+  **27c5569a7307e20781acb87497391e407f888fa09673a6a464f707520bfe9228**）
+  与 target 逐字节一致（Beta2 jar 33,842,093 字节留档共存）；`original-*.jar`
+  已清理。实跑横幅 `当前版本：v1.1.5-RC1 Marhaba` + 11 表建齐 +
+  `SERVICE_STARTED` 落 `runtime_logs`（证据 `TestServer/diag/rc1-20261205/`，
+  端口 53161/18089 隔离，纯云端空引擎 WARN 放行）。

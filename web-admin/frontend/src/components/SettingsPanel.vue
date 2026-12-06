@@ -29,6 +29,10 @@
                 </div>
               </div>
               <div class="status-line">
+                <span class="status-label">垃圾回收器</span>
+                <span class="status-value">{{ sysInfo.gcStrategy || 'Unknown GC' }}</span>
+              </div>
+              <div class="status-line">
                 <span class="status-label">系统运行时间</span>
                 <span class="status-value">{{ formatUptime(sysInfo.uptimeMillis) }}</span>
               </div>
@@ -55,17 +59,32 @@
                 </table>
               </div>
               <div class="stat-card">
-                <div class="stat-card-title">垃圾回收</div>
+                <div class="stat-card-title">
+                  垃圾回收
+                  <span v-if="isLowLatencyGc" class="gc-lowlatency-tag">低延迟</span>
+                </div>
                 <table class="stat-table">
                   <tbody>
-                    <tr>
-                      <th>GC 次数</th>
-                      <td>Young {{ sysInfo.youngGcCount }} / Old {{ sysInfo.oldGcCount }}</td>
-                    </tr>
-                    <tr>
-                      <th>GC 时间</th>
-                      <td>Young {{ formatGcTime(sysInfo.youngGcTimeMs) }} / Old {{ formatGcTime(sysInfo.oldGcTimeMs) }}</td>
-                    </tr>
+                    <template v-if="sysInfo.isGenerational">
+                      <tr>
+                        <th>GC 次数</th>
+                        <td>Young {{ sysInfo.youngGcCount }} / Old {{ sysInfo.oldGcCount }}</td>
+                      </tr>
+                      <tr>
+                        <th>GC 时间</th>
+                        <td>Young {{ formatGcTime(sysInfo.youngGcTimeMs) }} / Old {{ formatGcTime(sysInfo.oldGcTimeMs) }}</td>
+                      </tr>
+                    </template>
+                    <template v-else>
+                      <tr>
+                        <th>总 GC 次数</th>
+                        <td>{{ sysInfo.totalGcCount }}</td>
+                      </tr>
+                      <tr>
+                        <th>总 GC 时间</th>
+                        <td>{{ formatGcTime(sysInfo.totalGcTimeMs) }}</td>
+                      </tr>
+                    </template>
                     <tr>
                       <th>停顿时间</th>
                       <td>{{ formatPause(sysInfo.recentGcPauseMs) }}</td>
@@ -603,37 +622,27 @@
         <div class="section-title">特征库版本信息</div>
         <el-descriptions :column="2" border size="small" class="ai-version-desc">
           <el-descriptions-item label="特征库版本">
-            {{ aiFeatureVersionText }}
+            {{ featureDisplay.version }}
             <el-tag
-              v-if="ai.localModelVersion && ai.localModelVersion === aiLatestVersion"
+              v-if="featureDisplay.latestTag"
               size="small" type="success" class="latest-tag"
             >最新</el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="版本策略">
-            {{ ai.pinnedVersion === 'auto' || !ai.pinnedVersion
-              ? '自动（跟随云端最新）' : '指定：' + ai.pinnedVersion }}
-          </el-descriptions-item>
+          <el-descriptions-item label="版本策略">{{ featureDisplay.strategy }}</el-descriptions-item>
           <el-descriptions-item label="白名单条目数">
-            {{ ai.allowlistCount }}
-            <span v-if="ai.allowlistLastSyncAt" class="time-hint">
-              同步于 {{ String(ai.allowlistLastSyncAt).slice(0, 10) }}
+            {{ featureDisplay.allowlist }}
+            <span v-if="featureDisplay.allowlistSync" class="time-hint">
+              同步于 {{ featureDisplay.allowlistSync }}
             </span>
           </el-descriptions-item>
-          <el-descriptions-item label="更新日期">
-            {{ (aiLocalVersionMeta && aiLocalVersionMeta.releaseDate
-              ? String(aiLocalVersionMeta.releaseDate).slice(0, 10)
-              : AI_FEATURE_LIBRARY.updatedAt) }}
-          </el-descriptions-item>
-          <el-descriptions-item label="模型架构">{{ AI_FEATURE_LIBRARY.model }}</el-descriptions-item>
-          <el-descriptions-item label="词表 / 嵌入">{{ AI_FEATURE_LIBRARY.vocab }}</el-descriptions-item>
-          <el-descriptions-item label="卷积层">{{ AI_FEATURE_LIBRARY.conv }}</el-descriptions-item>
-          <el-descriptions-item label="训练样本">{{ aiTrainSamplesText }}</el-descriptions-item>
-          <el-descriptions-item label="验证准确率">{{ aiAccuracyText }}</el-descriptions-item>
+          <el-descriptions-item label="更新日期">{{ featureDisplay.updatedAt }}</el-descriptions-item>
+          <el-descriptions-item label="模型架构">{{ featureDisplay.model }}</el-descriptions-item>
+          <el-descriptions-item label="词表 / 嵌入">{{ featureDisplay.vocab }}</el-descriptions-item>
+          <el-descriptions-item label="卷积层">{{ featureDisplay.conv }}</el-descriptions-item>
+          <el-descriptions-item label="训练样本">{{ featureDisplay.trainSamples }}</el-descriptions-item>
+          <el-descriptions-item label="验证准确率">{{ featureDisplay.accuracy }}</el-descriptions-item>
         </el-descriptions>
-        <div class="form-tip notes">
-          特征库默认随发布版本内置；绑定 API Key 并开启 AI Engine 后可选择应用云端版本，
-          白名单条目数来自云端「AI 拦截白名单」热更同步。
-        </div>
+        <div class="form-tip notes">{{ featureDisplay.tip }}</div>
       </section>
     </el-form>
   </div>
@@ -778,6 +787,10 @@ const sysInfo = reactive({
   oldGcTimeMs: 0,
   recentGcPauseMs: 0,
   totalGcTimeMs: 0,
+  totalGcCount: 0,
+  jvmVendor: '',
+  gcStrategy: '',
+  isGenerational: false,
   osName: '',
   osVersion: '',
   osArch: '',
@@ -789,6 +802,12 @@ const sysInfo = reactive({
 const javaVersionLines = computed(() => {
   const text = String(sysInfo.javaVersion || '').trim()
   return text ? text.split('\n') : ['N/A']
+})
+
+/** 非分代低延迟 GC（ZGC / Shenandoah / OpenJ9 Balanced / Metronome）→ 绿色「低延迟」小标签；分代 GC 不打标。 */
+const isLowLatencyGc = computed(() => {
+  if (sysInfo.isGenerational) return false
+  return /zgc|shenandoah|balanced|metronome/i.test(String(sysInfo.gcStrategy || ''))
 })
 
 function formatVersion() {
@@ -878,8 +897,14 @@ async function loadSystemInfo() {
 function startSystemInfoPolling() {
   if (systemInfoTimer) return
   systemInfoTimer = setInterval(() => {
-    if (section.value === 'basic' && basicTab.value === 'system' && !document.hidden) {
+    if (document.hidden) return
+    if (section.value === 'basic' && basicTab.value === 'system') {
       loadSystemInfo()
+    }
+    // AI 分区：轮询引擎状态 + 授权等级（感知授权升级与模型异步热更新，开启后表格自动刷新）
+    if (section.value === 'ai') {
+      loadAiEngine()
+      loadLicenseStatus()
     }
   }, SYSTEM_INFO_INTERVAL)
 }
@@ -934,7 +959,11 @@ const ai = reactive({
   pinnedVersion: 'auto',
   localModelVersion: '',
   allowlistCount: 0,
-  allowlistLastSyncAt: ''
+  allowlistLastSyncAt: '',
+  // 后端 status 真实指标（仅模型加载成功时有值；未装配/未加载为 null/空串，绝不兜底假数据）
+  localAccuracy: null,
+  localTrainSamples: null,
+  localReleaseDate: ''
 })
 const aiVersions = ref([])
 const aiVersionBusy = ref(false)
@@ -1002,6 +1031,10 @@ async function loadAiEngine() {
       ai.localModelVersion = st.localModelVersion || ''
       ai.allowlistCount = Number(st.allowlistCount) || 0
       ai.allowlistLastSyncAt = st.allowlistLastSyncAt || ''
+      // 真实模型指标：后端仅在加载成功时给数值，未加载为 null/空串（保持 null 语义，不转 0）
+      ai.localAccuracy = (st.accuracy === null || st.accuracy === undefined) ? null : Number(st.accuracy)
+      ai.localTrainSamples = (st.trainSamples === null || st.trainSamples === undefined) ? null : Number(st.trainSamples)
+      ai.localReleaseDate = st.releaseDate || ''
     }
     if (ai.available) {
       const data = await fetchAiModelVersions()
@@ -1046,15 +1079,11 @@ async function applyAiModelVersion(version) {
   }
 }
 
-// 特征库版本信息（随 DGA 1D-CNN 模型内置，与 model_meta 训练指标一致）
+// 已加载 DGA 1D-CNN 模型的结构事实（仅 featureInfoActive 时展示；指标一律走真实数据源）
 const AI_FEATURE_LIBRARY = {
-  version: 'v1.0.0',
   model: 'DGA-CNN（1D-CNN）',
   vocab: '128 × 16',
-  conv: '32 通道 × 核 3',
-  trainSamples: '1,654,383',
-  accuracy: '95.71%',
-  updatedAt: '2026-12-02'
+  conv: '32 通道 × 核 3'
 }
 
 const licenseStatus = reactive({
@@ -1155,22 +1184,61 @@ const aiLocalVersionMeta = computed(() => {
   return cur || null
 })
 
-/** 特征库版本展示文本：信息口径版本，回退内置模型口径。 */
-const aiFeatureVersionText = computed(() =>
-  aiInfoVersion.value || AI_FEATURE_LIBRARY.version
+/**
+ * 特征库信息是否生效：AI 开启 + 后端可用 + 有真实版本口径
+ * （本地已加载 / pinned 指定 / 云端列表有版本，三者任一）。
+ * 不满足任一条件 → 表格全部展示 '-'，杜绝「未生效却展示高精数据」假象。
+ */
+const featureInfoActive = computed(() =>
+  ai.engineEnabled === true && ai.available === true && Boolean(aiInfoVersion.value)
 )
 
-/** 训练样本：命中云端条目按千分位展示该版本真实样本数，未命中回退内置口径。 */
-const aiTrainSamplesText = computed(() => {
-  const n = Number(aiLocalVersionMeta.value && aiLocalVersionMeta.value.trainSamples) || 0
-  return n > 0 ? n.toLocaleString('en-US') : AI_FEATURE_LIBRARY.trainSamples
-})
-
-/** 验证准确率：命中云端条目固定两位小数百分比（0.9899→98.99%），未命中回退内置口径。 */
-const aiAccuracyText = computed(() => {
-  const acc = Number(aiLocalVersionMeta.value && aiLocalVersionMeta.value.accuracy) || 0
-  if (acc <= 0) return AI_FEATURE_LIBRARY.accuracy
-  return `${(acc > 1 ? acc : acc * 100).toFixed(2)}%`
+/**
+ * 特征库版本信息统一展示（模板唯一数据源）。
+ * 未生效：九项全 '-' + 未生效提示语；生效：真实数据（云端命中 > status 本地指标 > '-'），
+ * 模型架构/词表/卷积层为已加载模型的结构事实，仅生效时展示。
+ */
+const featureDisplay = computed(() => {
+  if (!featureInfoActive.value) {
+    return {
+      version: '-',
+      strategy: '-',
+      allowlist: '-',
+      allowlistSync: '',
+      updatedAt: '-',
+      model: '-',
+      vocab: '-',
+      conv: '-',
+      trainSamples: '-',
+      accuracy: '-',
+      latestTag: false,
+      tip: '开启 AI Engine 并绑定有效授权后，将展示云端下发的特征库信息。'
+    }
+  }
+  const meta = aiLocalVersionMeta.value
+  const cloudSamples = Number(meta && meta.trainSamples) || 0
+  const cloudAcc = Number(meta && meta.accuracy) || 0
+  const samples = cloudSamples > 0 ? cloudSamples : (Number(ai.localTrainSamples) || 0)
+  const acc = cloudAcc > 0 ? cloudAcc : (Number(ai.localAccuracy) || 0)
+  const date = meta && meta.releaseDate
+    ? String(meta.releaseDate).slice(0, 10)
+    : (ai.localReleaseDate ? String(ai.localReleaseDate).slice(0, 10) : '-')
+  return {
+    version: aiInfoVersion.value,
+    strategy: ai.pinnedVersion === 'auto' || !ai.pinnedVersion
+      ? '自动（跟随云端最新）' : '指定：' + ai.pinnedVersion,
+    allowlist: String(ai.allowlistCount || 0),
+    allowlistSync: ai.allowlistLastSyncAt ? String(ai.allowlistLastSyncAt).slice(0, 10) : '',
+    updatedAt: date,
+    model: AI_FEATURE_LIBRARY.model,
+    vocab: AI_FEATURE_LIBRARY.vocab,
+    conv: AI_FEATURE_LIBRARY.conv,
+    trainSamples: samples > 0 ? samples.toLocaleString('en-US') : '-',
+    accuracy: acc > 0 ? `${(acc > 1 ? acc : acc * 100).toFixed(2)}%` : '-',
+    latestTag: Boolean(ai.localModelVersion && ai.localModelVersion === aiLatestVersion.value),
+    tip: '特征库默认随发布版本内置；绑定 API Key 并开启 AI Engine 后可选择应用云端版本，'
+      + '白名单条目数来自云端「AI 拦截白名单」热更同步。'
+  }
 })
 
 const ruleTemplate = () => ({
@@ -2082,6 +2150,19 @@ onBeforeUnmount(stopSystemInfoPolling)
   line-height: 1.75;
   letter-spacing: 0.2px;
   word-break: break-word;
+}
+.gc-lowlatency-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 8px;
+  border: 1px solid #6ee7b7;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #059669;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.7;
+  vertical-align: middle;
 }
 .stat-grid {
   display: grid;

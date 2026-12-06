@@ -109,9 +109,14 @@ public final class AiEngineController {
         HttpRouter.respondJson(exchange, 200, body);
     }
 
+    /** facade 缺位/读失败降级：结构完整但指标字段一律 null/空串（防伪，绝不携带默认值）。 */
     private static Map<String, Object> degraded() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("available", false);
+        out.put("modelVersion", "");
+        out.put("accuracy", null);
+        out.put("trainSamples", null);
+        out.put("releaseDate", "");
         return out;
     }
 }

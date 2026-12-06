@@ -14,6 +14,7 @@ package com.example.dns.storage;
 
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Map;
 
 /**
  * AI 疑似 DGA 威胁日志异步刷盘服务（观察模式，绝不拦截 DNS 响应）。
@@ -73,6 +74,22 @@ public final class AiDgaLogService {
      */
     public List<AiDgaLogRecord> query(LogQuery query) throws SQLException {
         return storage.executeRead(connection -> dao.query(connection, query));
+    }
+
+    /**
+     * 一组归一化域名在窗口内的最新恶意概率（查询日志详情回显专用，
+     * 口径见 {@link AiDgaLogDao#latestProbabilityByDomains}）。
+     *
+     * @param domains     归一化域名列表（小写去尾点）
+     * @param fromEpochMs 窗口起点（含）
+     * @param toEpochMs   窗口终点（含）
+     * @return 域名 → 最新概率；无命中的域名不进 map
+     * @throws SQLException 查询失败
+     */
+    public Map<String, Double> latestProbabilityByDomains(List<String> domains, long fromEpochMs,
+                                                           long toEpochMs) throws SQLException {
+        return storage.executeRead(connection ->
+                dao.latestProbabilityByDomains(connection, fromEpochMs, toEpochMs, domains));
     }
 
     /**

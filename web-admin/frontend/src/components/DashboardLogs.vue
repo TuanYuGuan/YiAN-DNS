@@ -35,11 +35,12 @@
               class="board-table" empty-text="该筛选条件下暂无解析日志"
               @row-click="openDrawer">
       <el-table-column label="时间" width="180">
-        <template #default="{ row }">
-          <span class="time-cell">{{ formatTime(row.timestamp) }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column prop="qname" label="请求" min-width="320" show-overflow-tooltip />
+          <template #default="{ row }">
+            <span class="time-cell">{{ formatTime(row.timestamp) }}</span>
+            <span v-if="row._repeat && row._repeat > 1" class="repeat-badge">×{{ row._repeat }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="qname" label="请求" min-width="320" show-overflow-tooltip />
       <el-table-column label="状态" width="110">
         <template #default="{ row }">
           <el-tag :type="statusTagType(row.status)" size="small" effect="dark">
@@ -47,7 +48,30 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="reason" label="原因" min-width="220" show-overflow-tooltip />
+        <el-table-column label="原因" min-width="220">
+          <template #default="{ row }">
+            <!-- 🟣 紫：AI 智能拦截（疑似 DGA） -->
+            <el-tag v-if="causeTagType(row) === 'ai'" size="small" class="cause-ai-tag">
+              {{ formatCause(row) }}
+            </el-tag>
+            <!-- 🔴 红：传统规则拦截（本地/API 黑名单） -->
+            <el-tag v-else-if="causeTagType(row) === 'block'" type="danger" size="small">
+              {{ formatCause(row) }}
+            </el-tag>
+            <!-- 🟡 黄：疑似威胁/未知域名/上游异常等风险 -->
+            <el-tag v-else-if="causeTagType(row) === 'warn'" type="warning" size="small">
+              {{ formatCause(row) }}
+            </el-tag>
+            <!-- 🟢 绿：正常解析（上游解析/缓存命中/本地应答） -->
+            <el-tag v-else-if="causeTagType(row) === 'ok'" type="success" size="small">
+              {{ formatCause(row) }}
+            </el-tag>
+            <!-- ⚪ 灰：无状态/其他兜底 -->
+            <el-tag v-else type="info" size="small">
+              {{ formatCause(row) || '-' }}
+            </el-tag>
+          </template>
+        </el-table-column>
       <el-table-column prop="clientAddress" label="请求 IP / 客户端名称" width="170"
                        show-overflow-tooltip />
     </el-table>
@@ -75,7 +99,10 @@
               {{ statusLabel(currentRow?.status) }}
             </el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="原因">{{ currentRow?.reason || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="原因">{{ formatCause(currentRow) }}</el-descriptions-item>
+          <el-descriptions-item label="AI 置信概率">
+            <el-tag type="warning" size="small" effect="dark">{{ probabilityText(currentRow?.probability) }}</el-tag>
+          </el-descriptions-item>
           <el-descriptions-item label="是否来自缓存">{{ currentRow?.fromCache ? '是' : '否' }}</el-descriptions-item>
           <el-descriptions-item label="上游服务器">{{ currentRow?.upstream || '-' }}</el-descriptions-item>
           <el-descriptions-item label="耗时">{{ formatElapsed(currentRow?.elapsedMs) }}</el-descriptions-item>
@@ -111,6 +138,8 @@
  * - 筛选：关键字（域名/客户端）+ status/reason 推导列过滤键
  *   （BLOCKED/PROCESSED/ERROR 与 UPSTREAM/CACHE/FILTER 等，与后端枚举严格一致）；
  * - 表格：时间 / 请求 / 状态 / 原因 / 请求 IP 五列，状态用 el-tag 中文标签配色，
+ *   原因列五色标签（🟣 AI 拦截 / 🔴 规则拦截 / 🟡 疑似与异常风险 / 🟢 正常解析 / ⚪ 兜底，
+ *   causeTagType 结构化字段优先 + 文案关键词兜底），
  *   点击任意行（@row-click）打开「查询详情」抽屉（14 字段 el-descriptions）；
  * - 快捷操作：抽屉底部「添加到白名单」/「拦截」二次确认后调用
  *   POST /api/v1/rules/whitelist、/api/v1/rules/blocklist（后端 RuleService
@@ -214,7 +243,7 @@ async function load() {
       offset: (page.value - 1) * pageSize.value
     })
     if (seq !== requestSeq) return
-    rows.value = Array.isArray(data?.rows) ? data.rows : []
+    rows.value = dedupAdjacent(Array.isArray(data?.rows) ? data.rows : [])
     total.value = Number(data?.total) || 0
   } catch (e) {
     if (seq !== requestSeq) return
@@ -342,12 +371,90 @@ function statusLabel(status) {
   return STATUS_LABELS[status] || status || '-'
 }
 
-/** 状态标签配色：BLOCKED 红 / PROCESSED 绿 / ERROR 黄。 */
-function statusTagType(status) {
-  return STATUS_TAG_TYPES[status] || 'info'
-}
+  /** 状态标签配色：BLOCKED 红 / PROCESSED 绿 / ERROR 黄。 */
+  function statusTagType(status) {
+    return STATUS_TAG_TYPES[status] || 'info'
+  }
 
-onMounted(load)
+  /**
+   * 原因列格式化映射（cause 字段）：去掉「命中拦截规则」通用前缀，按 causeType 推导。
+   * - BLOCKED + AI_DGA_BLOCK        → "AI 拦截（疑似 DGA）"
+   * - BLOCKED + LOCAL_BLACKLIST     → "本地黑名单：<规则名>"
+   * - BLOCKED + API_BLACKLIST       → "API黑名单：<规则名>"
+   * - 其余（PROCESSED 放行 / ERROR） → 后端放行/错误原因，空则 "-"
+   */
+  function formatCause(row) {
+    if (!row) return '-'
+    if (row.status === 'BLOCKED') {
+      const type = row.causeType || ''
+      if (type === 'AI_DGA_BLOCK') return 'AI 拦截（疑似 DGA）'
+      if (type === 'LOCAL_BLACKLIST') return `本地黑名单：${row.matchedRule || ''}`
+      if (type === 'API_BLACKLIST') return `API黑名单：${row.matchedRule || ''}`
+      // 兼容旧数据：后端未下发 causeType 时，AI DGA 的 matchedRule 即展示文案
+      if (row.matchedRule === 'AI 拦截（疑似 DGA）') return 'AI 拦截（疑似 DGA）'
+      return row.reason || `命中拦截规则 ${row.matchedRule || ''}`.trim() || '-'
+    }
+    return row.reason || '-'
+  }
+
+  /** 是否 AI DGA 拦截行：用于紫色高亮标签。 */
+  function isAiDgaBlock(row) {
+    return !!row && (row.causeType === 'AI_DGA_BLOCK' || row.matchedRule === 'AI 拦截（疑似 DGA）')
+  }
+
+  /**
+   * 原因列五色标签类型推导：结构化字段优先（causeType/blocked），文案关键词兜底
+   * （兼容未下发 causeType 的旧数据）。返回值与模板 v-if 链一一对应：
+   * - 'ai'    🟣 AI 拦截（疑似 DGA）；
+   * - 'block' 🔴 传统规则拦截（本地/API 黑名单与通用命中拦截规则）；
+   * - 'warn'  🟡 疑似威胁/未知域名/上游异常等风险（含「疑似」「未知」「异常」「拒绝」「不存在」）；
+   * - 'ok'    🟢 正常解析（上游解析/缓存命中/本地应答）；
+   * - 'info'  ⚪ 无状态/其他兜底（'-'/放行/未匹配/空）。
+   */
+  function causeTagType(row) {
+    const text = formatCause(row)
+    if (!text || text === '-') return 'info'
+    if (isAiDgaBlock(row) || text.includes('AI 拦截')) return 'ai'
+    // 「疑似/未知」先于「拦截」判定：规范词「疑似威胁（未拦截）」含「拦截」子串，顺序颠倒会被误标红
+    if (text.includes('疑似') || text.includes('未知')) return 'warn'
+    if ((!!row && row.blocked === true) || text.includes('黑名单') || text.includes('拦截')) return 'block'
+    if (text.includes('异常') || text.includes('拒绝') || text.includes('不存在')) return 'warn'
+    if (text === '上游解析' || text === '缓存命中' || text === '本地应答') return 'ok'
+    return 'info'
+  }
+
+  /** AI 概率 → 文案（保留 1 位小数百分比，如 99.2%）；非数值返回 "-"。
+   *  注意 Number(null)===0 的 JS 语义坑：后端回查未命中显式下发 null，必须先拦再转数值。 */
+  function probabilityText(probability) {
+    if (probability === null || probability === undefined || probability === '') return '-'
+    const value = Number(probability)
+    if (!Number.isFinite(value)) return '-'
+    return `${(value * 100).toFixed(1)}%`
+  }
+
+  /** 相邻项折叠去重键：域名 + 状态 + 原因 + 客户端一致视为同一事件。 */
+  function dedupKey(row) {
+    return `${row?.qname || ''}\u0001${row?.status || ''}\u0001${formatCause(row)}\u0001${row?.clientAddress || ''}`
+  }
+
+  /**
+   * 列表渲染前相邻项折叠：连续相同事件合并为一行并标注重复次数（抑制刷屏）。
+   * 仅折叠相邻项（保留时间序），不跨非重复行合并；total 仍为后端真实总数。
+   */
+  function dedupAdjacent(list) {
+    const out = []
+    for (const row of list) {
+      const prev = out[out.length - 1]
+      if (prev && dedupKey(prev) === dedupKey(row)) {
+        prev._repeat = (prev._repeat || 1) + 1
+      } else {
+        out.push({ ...row, _repeat: 1 })
+      }
+    }
+    return out
+  }
+
+  onMounted(load)
 </script>
 
 <style scoped>
@@ -422,5 +529,19 @@ onMounted(load)
   white-space: pre-wrap;
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-size: 12px;
+}
+/* 原因列 AI 拦截紫色标签（视觉规范：#f3e8ff 底 + #a855f7 边/字，与 AI 疑似威胁 Tab 紫色系一致） */
+.cause-ai-tag {
+  color: #a855f7;
+  border-color: #a855f7;
+  background: #f3e8ff;
+  font-weight: 600;
+}
+/* 相邻折叠重复次数徽标 */
+.repeat-badge {
+  margin-left: 6px;
+  color: #94a3b8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 </style>

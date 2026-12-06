@@ -65,7 +65,8 @@ public final class SqliteStorage implements AutoCloseable {
                 cached INTEGER NOT NULL DEFAULT 0,
                 upstream TEXT NOT NULL DEFAULT '',
                 protocol TEXT NOT NULL DEFAULT '',
-                answers TEXT NOT NULL DEFAULT ''
+                answers TEXT NOT NULL DEFAULT '',
+                cause_type TEXT NOT NULL DEFAULT ''
             )""";
 
     /** 操作日志表：记录谁在什么时间、从哪里修改了什么配置/登录行为。 */
@@ -234,6 +235,11 @@ public final class SqliteStorage implements AutoCloseable {
             st.execute(DDL_PREDICTION_META);
             // v1.1.0-Beta3 旧库迁移：audit_logs 缺少 client_ip 时补列（幂等）
             ensureColumn(st, "audit_logs", "client_ip", "TEXT NOT NULL DEFAULT ''");
+            // 查询日志原因来源判别列 cause_type：旧库 query_logs 缺该列时补列（幂等）。
+            // 上一发布轮只改了 DDL_QUERY_LOGS 建表定义，但 CREATE TABLE IF NOT EXISTS
+            // 对已存在的旧库不生效，导致 QueryLogDao SELECT cause_type 抛
+            // no such column → 看板 500「查询日志加载失败」。
+            ensureColumn(st, "query_logs", "cause_type", "TEXT NOT NULL DEFAULT ''");
             for (String index : DDL_INDEXES) {
                 st.execute(index);
             }

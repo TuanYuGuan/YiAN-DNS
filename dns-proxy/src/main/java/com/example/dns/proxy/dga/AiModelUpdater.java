@@ -100,6 +100,8 @@ public final class AiModelUpdater implements AutoCloseable {
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
     private volatile long pausedUntilMs = 0L;
     private volatile String localVersion;
+    /** 本地已加载模型的完整元数据（含 accuracy/trainSamples/releaseDate；无则 null）。 */
+    private volatile AiModelMeta localMeta;
     /** 特征库版本偏好：{@code auto}=跟随云端最新；否则应用指定版本。 */
     private volatile String pinnedVersion = PINNED_AUTO;
     private volatile ScheduledExecutorService scheduler;
@@ -136,12 +138,18 @@ public final class AiModelUpdater implements AutoCloseable {
                 .connectTimeout(CONNECT_TIMEOUT)
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
-        this.localVersion = readLocalVersion();
+        this.localMeta = readLocalMeta();
+        this.localVersion = localMeta == null ? null : localMeta.version();
     }
 
     /** 当前已加载版本（无则为 null）。 */
     public String localVersion() {
         return localVersion;
+    }
+
+    /** 当前已加载模型的完整元数据（未加载/旧缓存无指标字段时为 null）。 */
+    public AiModelMeta localMeta() {
+        return localMeta;
     }
 
     /**
@@ -400,6 +408,7 @@ public final class AiModelUpdater implements AutoCloseable {
             writeLocalVersion(remote);
             // 6. 热替换引擎（AtomicReference set，查询热路径下一次读即生效）
             engineRef.set(new CnnInferenceEngine(newModel));
+            this.localMeta = remote;
             this.localVersion = remote.version();
             consecutiveFailures.set(0);
             pausedUntilMs = 0L;
@@ -546,27 +555,31 @@ public final class AiModelUpdater implements AutoCloseable {
         }
     }
 
-    private String readLocalVersion() {
+    /** 读取本地 {@code ai-model-meta.json}（文件缺失/损坏返回 null，绝不抛出）。 */
+    private AiModelMeta readLocalMeta() {
         Path versionFile = aiDir.resolve(LOCAL_VERSION_FILE);
         if (!Files.isRegularFile(versionFile)) {
             return null;
         }
         try {
-            AiModelMeta local = AiModelMeta.parse(Files.readString(versionFile));
-            return local.version();
+            return AiModelMeta.parse(Files.readString(versionFile));
         } catch (IOException | RuntimeException e) {
             return null;
         }
     }
 
+    /** 落盘本地版本元数据（含 accuracy/trainSamples/releaseDate，供离线状态接口回读真实指标）。 */
     private void writeLocalVersion(AiModelMeta remote) throws IOException {
-        StringBuilder sb = new StringBuilder(256);
+        StringBuilder sb = new StringBuilder(320);
         sb.append('{');
         sb.append("\"version\":\"").append(escape(remote.version())).append("\",");
         sb.append("\"sha256\":\"").append(escape(remote.sha256())).append("\",");
         sb.append("\"sizeBytes\":").append(remote.sizeBytes()).append(',');
         sb.append("\"modelFile\":\"").append(escape(remote.modelFile())).append("\",");
-        sb.append("\"metaFile\":\"").append(escape(remote.metaFile())).append('"');
+        sb.append("\"metaFile\":\"").append(escape(remote.metaFile())).append("\",");
+        sb.append("\"accuracy\":").append(remote.accuracy()).append(',');
+        sb.append("\"trainSamples\":").append(remote.trainSamples()).append(',');
+        sb.append("\"releaseDate\":\"").append(escape(remote.releaseDate())).append('"');
         sb.append('}');
         atomicMove(aiDir.resolve(LOCAL_VERSION_FILE + ".tmp"), aiDir.resolve(LOCAL_VERSION_FILE),
                 sb.toString());

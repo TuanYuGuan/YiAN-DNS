@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>1.1.5-Beta2</version>
+        <version>1.1.5-RC1</version>
     </parent>
     <artifactId>dns-proxy</artifactId>
     <name>DNS Proxy</name>

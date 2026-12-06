@@ -31,8 +31,8 @@ public final class QueryLogDao {
 
     private static final String INSERT_SQL =
             "INSERT INTO query_logs (timestamp, client_ip, domain, type, rcode, elapsed_ms,"
-                    + " matched_rule, blocked, cached, upstream, protocol, answers)"
-                    + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
+                    + " matched_rule, blocked, cached, upstream, protocol, answers, cause_type)"
+                    + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
 
     QueryLogDao() {
     }
@@ -67,6 +67,7 @@ public final class QueryLogDao {
                 ps.setString(10, entry.upstream());
                 ps.setString(11, entry.protocol());
                 ps.setString(12, entry.answers());
+                ps.setString(13, entry.causeType());
                 ps.addBatch();
                 bound++;
             }
@@ -92,7 +93,7 @@ public final class QueryLogDao {
         }
         List<QueryLogEntry> result = new ArrayList<>(limit);
         String sql = "SELECT timestamp, client_ip, domain, type, rcode, elapsed_ms, matched_rule,"
-                + " blocked, cached, upstream, protocol, answers"
+                + " blocked, cached, upstream, protocol, answers, cause_type"
                 + " FROM query_logs ORDER BY timestamp DESC, id DESC LIMIT ?";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setInt(1, limit);
@@ -110,7 +111,8 @@ public final class QueryLogDao {
                             rs.getLong(6),
                             rs.getString(7),
                             rs.getString(11),
-                            rs.getString(12)));
+                            rs.getString(12),
+                            rs.getString(13)));
                 }
             }
         }
@@ -138,7 +140,7 @@ public final class QueryLogDao {
     public List<QueryLogEntry> queryPage(Connection connection, LogQuery query) throws SQLException {
         List<QueryLogEntry> result = new ArrayList<>();
         String sql = "SELECT timestamp, client_ip, domain, type, rcode, elapsed_ms, matched_rule,"
-                + " blocked, cached, upstream, protocol, answers"
+                + " blocked, cached, upstream, protocol, answers, cause_type"
                 + " FROM query_logs" + whereClause(query)
                 + " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -159,7 +161,8 @@ public final class QueryLogDao {
                             rs.getLong(6),
                             rs.getString(7),
                             rs.getString(11),
-                            rs.getString(12)));
+                            rs.getString(12),
+                            rs.getString(13)));
                 }
             }
         }

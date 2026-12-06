@@ -17,10 +17,12 @@ import com.example.dns.web.dto.SystemInfoDto;
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryUsage;
 import java.lang.management.OperatingSystemMXBean;
 import java.lang.management.RuntimeMXBean;
 import java.lang.management.ThreadMXBean;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -40,6 +42,9 @@ public final class SystemInfoSampler {
     private static final String MAX_DIRECT_MEMORY = "-XX:MaxDirectMemorySize=";
     private static final String THREAD_STACK_SIZE = "-XX:ThreadStackSize=";
 
+    /** JVM 种类（进程内不变，启动识别一次）：OpenJDK / IBM Semeru / Eclipse OpenJ9 / Unknown JVM。 */
+    private static final String JVM_VENDOR = resolveJvmVendor();
+
     private double load1 = -1d;
     private double load5 = -1d;
     private double load15 = -1d;
@@ -58,24 +63,9 @@ public final class SystemInfoSampler {
         long directUsedBytes = directUsedBytes();
         long directMaxBytes = maxDirectMemoryBytes(runtime);
 
-        long youngCount = 0L;
-        long oldCount = 0L;
-        long youngTimeMs = 0L;
-        long oldTimeMs = 0L;
-        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
-            long count = Math.max(gc.getCollectionCount(), 0L);
-            long timeMs = Math.max(gc.getCollectionTime(), 0L);
-            if (isYoungCollector(gc.getName())) {
-                youngCount += count;
-                youngTimeMs += timeMs;
-            } else {
-                oldCount += count;
-                oldTimeMs += timeMs;
-            }
-        }
-        long totalGcTimeMs = youngTimeMs + oldTimeMs;
-        long recentPauseMs = lastTotalGcTimeMs < 0L ? 0L : Math.max(0L, totalGcTimeMs - lastTotalGcTimeMs);
-        lastTotalGcTimeMs = totalGcTimeMs;
+        GcClassification gc = classifyFromPlatform();
+        long recentPauseMs = lastTotalGcTimeMs < 0L ? 0L : Math.max(0L, gc.totalTimeMs() - lastTotalGcTimeMs);
+        lastTotalGcTimeMs = gc.totalTimeMs();
 
         updateLoad(osBean, nowNanos);
 
@@ -91,12 +81,16 @@ public final class SystemInfoSampler {
                 Math.max(stackUsedBytes, 0L),
                 directUsedBytes,
                 directMaxBytes,
-                youngCount,
-                oldCount,
-                youngTimeMs,
-                oldTimeMs,
+                gc.youngCount(),
+                gc.oldCount(),
+                gc.youngTimeMs(),
+                gc.oldTimeMs(),
                 recentPauseMs,
-                totalGcTimeMs,
+                gc.totalTimeMs(),
+                gc.totalCount(),
+                JVM_VENDOR,
+                gc.gcStrategy(),
+                gc.isGenerational(),
                 systemProperty("os.name", ""),
                 systemProperty("os.version", ""),
                 systemProperty("os.arch", ""),
@@ -216,6 +210,247 @@ public final class SystemInfoSampler {
                 || normalized.contains("parnew")
                 || normalized.contains("defnew")
                 || normalized.contains("def new");
+    }
+
+    private static String normalize(String name) {
+        return name == null ? "" : name.toLowerCase(Locale.ROOT);
+    }
+
+    // ==================== 双 JVM（HotSpot / OpenJ9）GC 识别引擎 ====================
+
+    /** GC Bean 采样：名称 + 累计次数/时间（从 GarbageCollectorMXBean 提取，便于单测构造模拟数据）。 */
+    record GcBeanStat(String name, long count, long timeMs) {
+    }
+
+    /**
+     * GC 识别结果：策略名 + 分代属性 + Young/Old 分桶统计。
+     * <p>不变式：totalCount = youngCount + oldCount、totalTimeMs = youngTimeMs + oldTimeMs
+     * （非分代时全量计入 old，保持与既有 totalGcTimeMs 口径一致）。</p>
+     */
+    record GcClassification(
+            String gcStrategy,
+            boolean isGenerational,
+            long youngCount,
+            long youngTimeMs,
+            long oldCount,
+            long oldTimeMs,
+            long totalCount,
+            long totalTimeMs) {
+
+        /** JMX 不可用 / 输入非法 / 任何异常的统一兜底。 */
+        static final GcClassification UNKNOWN =
+                new GcClassification("Unknown GC", false, 0L, 0L, 0L, 0L, 0L, 0L);
+    }
+
+    /**
+     * 双 JVM GC 识别核心（纯函数，不触碰 JMX，便于单测模拟 OpenJ9 gencon 等形态）。
+     *
+     * <p>分代判定（Review 红线）：</p>
+     * <ol>
+     *   <li>HotSpot：GC Bean 名称含 "Young" / "Old"（如 G1 Young Generation）→ 分代；
+     *       兼容历史 young collector 名（Scavenge/Copy/ParNew/DefNew），避免 Parallel/CMS 被误判为非分代</li>
+     *   <li>OpenJ9：Memory Pool 名称含 "nursery" 或 "scavenge" → 分代（GC Bean 名 gencon/balanced
+     *       没有 Young/Old 关键字，必须靠池名判定；MemoryPoolMXBean 仅提供名称，无回收计数 API）</li>
+     *   <li>两者皆无（ZGC / Shenandoah / Balanced / Metronome）→ 非分代，
+     *       累加所有 GC Bean 为总次数/总时间</li>
+     * </ol>
+     */
+    static GcClassification classifyGc(List<GcBeanStat> gcBeans, List<String> poolNames) {
+        try {
+            if (gcBeans == null || gcBeans.isEmpty()) {
+                return GcClassification.UNKNOWN;
+            }
+            List<String> pools = poolNames == null ? List.of() : poolNames;
+
+            // 判定 1：HotSpot 分代 —— GC Bean 名含 Young/Old 或历史 young collector 关键字
+            boolean hotspotGenerational = false;
+            for (GcBeanStat bean : gcBeans) {
+                String name = normalize(bean.name());
+                if (name.contains("young") || name.contains("old") || isYoungCollector(bean.name())) {
+                    hotspotGenerational = true;
+                    break;
+                }
+            }
+            // 判定 2：OpenJ9 分代 —— Memory Pool 名含 nursery / scavenge
+            boolean nurseryPool = false;
+            for (String poolName : pools) {
+                String name = normalize(poolName);
+                if (name.contains("nursery") || name.contains("scavenge")) {
+                    nurseryPool = true;
+                    break;
+                }
+            }
+            boolean generational = hotspotGenerational || nurseryPool;
+            String strategy = resolveGcStrategy(gcBeans, nurseryPool);
+
+            if (!generational) {
+                // 非分代（ZGC/Shenandoah/Balanced/Metronome）：全量累加为总次数/总时间；
+                // young/old 不具语义，计入 old 以保持 total = young + old 不变式
+                long oldCount = 0L;
+                long oldTimeMs = 0L;
+                for (GcBeanStat bean : gcBeans) {
+                    oldCount += Math.max(bean.count(), 0L);
+                    oldTimeMs += Math.max(bean.timeMs(), 0L);
+                }
+                return new GcClassification(strategy, false, 0L, 0L, oldCount, oldTimeMs, oldCount, oldTimeMs);
+            }
+
+            // 分代：优先按 GC Bean 名分桶（HotSpot 形态：Young/Old Bean，或 Scavenge/Compact 双 Bean）
+            boolean hasYoungBean = false;
+            for (GcBeanStat bean : gcBeans) {
+                if (isYoungCollector(bean.name())) {
+                    hasYoungBean = true;
+                    break;
+                }
+            }
+            long youngCount = 0L;
+            long youngTimeMs = 0L;
+            long oldCount = 0L;
+            long oldTimeMs = 0L;
+            if (hasYoungBean) {
+                for (GcBeanStat bean : gcBeans) {
+                    long count = Math.max(bean.count(), 0L);
+                    long timeMs = Math.max(bean.timeMs(), 0L);
+                    if (isYoungCollector(bean.name())) {
+                        youngCount += count;
+                        youngTimeMs += timeMs;
+                    } else {
+                        oldCount += count;
+                        oldTimeMs += timeMs;
+                    }
+                }
+            } else {
+                // OpenJ9 单 Bean "gencon" 形态：JMX 无按分代拆分的计数数据源
+                // （MemoryPoolMXBean 无 collectionCount/collectionTime API），退化为 young=0、old=总量
+                for (GcBeanStat bean : gcBeans) {
+                    oldCount += Math.max(bean.count(), 0L);
+                    oldTimeMs += Math.max(bean.timeMs(), 0L);
+                }
+            }
+            return new GcClassification(strategy, true, youngCount, youngTimeMs,
+                    oldCount, oldTimeMs, youngCount + oldCount, youngTimeMs + oldTimeMs);
+        } catch (Throwable t) {
+            // JMX 不可用 / SecurityManager 拒绝 / 任何异常一律兜底，绝不向外抛
+            return GcClassification.UNKNOWN;
+        }
+    }
+
+    /**
+     * 从 GC Bean 名称解析人类可读策略名（优先级从高到低）：
+     * OpenJ9 特异词（gencon/balanced/metronome）→ HotSpot 特异词（ZGC/Shenandoah/G1/CMS/Parallel/Serial）
+     * → OpenJ9 gencon 双 Bean 形态（Scavenge+Compact）→ nursery 池红线回落 "Gencon" → 首个 Bean 名 → Unknown GC。
+     */
+    static String resolveGcStrategy(List<GcBeanStat> gcBeans, boolean nurseryPool) {
+        StringBuilder joined = new StringBuilder();
+        for (GcBeanStat bean : gcBeans) {
+            if (joined.length() > 0) {
+                joined.append(' ');
+            }
+            joined.append(normalize(bean.name()));
+        }
+        String names = joined.toString();
+
+        // OpenJ9：GC Bean 名即策略，没有 Young/Old 关键字
+        if (names.contains("metronome")) {
+            return "Metronome";
+        }
+        if (names.contains("balanced")) {
+            return "Balanced";
+        }
+        if (names.contains("gencon")) {
+            return "Gencon";
+        }
+        if (names.contains("optthruput") || names.contains("thruput")) {
+            return "Optthruput";
+        }
+        // HotSpot 非分代：ZGC / Shenandoah（Bean 名不带分代字样）
+        if (names.contains("zgc")) {
+            return "ZGC";
+        }
+        if (names.contains("shenandoah")) {
+            return "Shenandoah";
+        }
+        // HotSpot 分代：G1（"G1 Young Generation" / "G1 Old Generation"）
+        if (names.contains("g1")) {
+            return "G1GC";
+        }
+        // HotSpot：CMS（ConcurrentMarkSweep 老年代 + ParNew 新生代）
+        if (names.contains("concurrentmarksweep") || names.contains("cms") || names.contains("parnew")) {
+            return "CMS";
+        }
+        // HotSpot Parallel：PS Scavenge + PS MarkSweep（名称不含 "parallel" 字样，须按 PS 前缀匹配）
+        if (names.contains("ps scavenge") || names.contains("ps marksweep") || names.contains("parallel")) {
+            return "Parallel GC";
+        }
+        // HotSpot Serial：Copy + MarkSweep
+        if (names.contains("copy") && names.contains("marksweep")) {
+            return "Serial GC";
+        }
+        // OpenJ9 gencon 双 Bean 形态：Scavenge + Compact（均无 Young/Old 关键字）
+        if (names.contains("scavenge") && names.contains("compact")) {
+            return "Gencon";
+        }
+        // 红线回落：Memory Pool 含 nursery/scavenge → Gencon
+        if (nurseryPool) {
+            return "Gencon";
+        }
+        // 兜底：取首个非空 Bean 名，否则 Unknown GC
+        for (GcBeanStat bean : gcBeans) {
+            String name = bean.name();
+            if (name != null && !name.isBlank()) {
+                return name.trim();
+            }
+        }
+        return "Unknown GC";
+    }
+
+    /** 从平台 MXBean 提取 GC Bean 统计与内存池名称后执行识别；JMX 异常一律兜底 Unknown GC。 */
+    private static GcClassification classifyFromPlatform() {
+        try {
+            List<GcBeanStat> gcBeans = new ArrayList<>(4);
+            for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+                gcBeans.add(new GcBeanStat(gc.getName(),
+                        safeNonNegative(gc.getCollectionCount()),
+                        safeNonNegative(gc.getCollectionTime())));
+            }
+            List<String> poolNames = new ArrayList<>(8);
+            for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+                poolNames.add(pool.getName());
+            }
+            return classifyGc(gcBeans, poolNames);
+        } catch (Throwable t) {
+            return GcClassification.UNKNOWN;
+        }
+    }
+
+    private static long safeNonNegative(long value) {
+        return Math.max(value, 0L);
+    }
+
+    /**
+     * 识别当前 JVM 种类（仅系统属性，不依赖 JMX，异常兜底 Unknown JVM）：
+     * java.vm.name 含 OpenJ9 → Eclipse OpenJ9（java.vendor/runtime 含 IBM 或 Semeru → IBM Semeru）；
+     * 含 HotSpot / OpenJDK / Server VM → OpenJDK；其余回退 java.vendor。
+     */
+    static String resolveJvmVendor() {
+        try {
+            String vmName = systemProperty("java.vm.name", "");
+            String vendor = systemProperty("java.vendor", "");
+            String runtimeName = systemProperty("java.runtime.name", "");
+            String vmLower = vmName.toLowerCase(Locale.ROOT);
+            if (vmLower.contains("openj9")) {
+                String vendorLower = vendor.toLowerCase(Locale.ROOT);
+                String runtimeLower = runtimeName.toLowerCase(Locale.ROOT);
+                return vendorLower.contains("ibm") || runtimeLower.contains("semeru")
+                        ? "IBM Semeru" : "Eclipse OpenJ9";
+            }
+            if (vmLower.contains("hotspot") || vmLower.contains("openjdk") || vmLower.contains("server vm")) {
+                return "OpenJDK";
+            }
+            return vendor.isBlank() ? "Unknown JVM" : vendor;
+        } catch (Throwable t) {
+            return "Unknown JVM";
+        }
     }
 
     private static long stackBytesPerThread(RuntimeMXBean runtime) {

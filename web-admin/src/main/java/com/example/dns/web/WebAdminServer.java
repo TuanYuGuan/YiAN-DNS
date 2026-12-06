@@ -175,6 +175,9 @@ public final class WebAdminServer implements AdminServer {
         new LogQueryController(sqlitePersistence, auth).register(router);
         router.anonymous("GET", "/", this::dashboard);
         router.anonymous("GET", "/index.html", this::dashboard);
+        // 防搜索引擎抓取（双保险之一）：robots.txt 全量 Disallow，与全站
+        // X-Robots-Tag 响应头互补（头的优先级更高，robots.txt 兜底老爬虫）
+        router.anonymous("GET", "/robots.txt", this::robotsTxt);
         server.createContext("/assets/", this::staticAsset);
         server.createContext("/", router::dispatch);
         server.start();
@@ -218,7 +221,23 @@ public final class WebAdminServer implements AdminServer {
         HttpRouter.respond(exchange, 200, html, "text/html; charset=utf-8");
     }
 
+    /**
+     * robots.txt（防搜索引擎抓取双保险之一）：全量 Disallow，MIME 固定 text/plain。
+     * 资源缺失时仍返回同内容的兜底声明——绝不能因资源丢失让爬虫拿到 404 后按“无限制”抓取。
+     */
+    private void robotsTxt(com.sun.net.httpserver.HttpExchange exchange,
+                           java.util.Map<String, String> query) throws IOException {
+        String body;
+        try (InputStream in = WebAdminServer.class.getResourceAsStream("/static/robots.txt")) {
+            body = in == null ? "User-agent: *\nDisallow: /\n"
+                    : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        HttpRouter.respond(exchange, 200, body, "text/plain; charset=utf-8");
+    }
+
     private void staticAsset(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
+        // 安全响应头（X-Robots-Tag 等）与 Router 链路同口径：静态资源分支不经 dispatch，须单独注入
+        HttpRouter.applySecurityHeaders(exchange);
         if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
             HttpRouter.respondJson(exchange, 404, ApiError.of("NOT_FOUND", "未知资源"));
             return;

@@ -817,19 +817,30 @@ public final class DnsGatewayApplication implements AutoCloseable {
      * {@code threshold} 取观察拦截器实时状态；{@code pinnedVersion} 为配置生效
      * 偏好（auto 或指定版本）；{@code localModelVersion} 为当前加载版本；
      * {@code allowlistCount}/{@code allowlistLastSyncAt} 为白名单条目数与
-     * 最近同步时刻（设置页“白名单条目数”列）。未装配场景返回
-     * {@code available:false}，前端隐藏版本控件。</p>
+     * 最近同步时刻（设置页“白名单条目数”列）。</p>
+     *
+     * <p><b>防伪红线</b>：{@code modelVersion}/{@code accuracy}/
+     * {@code trainSamples}/{@code releaseDate} 仅在更新器已装配且本地模型
+     * 成功加载（{@code ai-model-meta.json} 可读）时返回真实元数据；未装配或
+     * 未加载一律 {@code ""}/{@code null}，<b>绝不返回任何硬编码默认指标</b>。</p>
      */
     java.util.Map<String, Object> aiEngineStatus() {
         java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
         boolean assembled = aiModelUpdater != null;
+        boolean loaded = assembled && aiModelUpdater.localVersion() != null;
         out.put("available", assembled);
         out.put("engineEnabled", aiDgaFilterHandler != null && aiDgaFilterHandler.enabled());
         out.put("threshold", aiDgaFilterHandler == null ? 0.90 : aiDgaFilterHandler.threshold());
         out.put("pinnedVersion", assembled ? aiModelUpdater.pinnedVersion() : "auto");
         out.put("localModelVersion",
-                assembled && aiModelUpdater.localVersion() != null
-                        ? aiModelUpdater.localVersion() : "");
+                loaded ? aiModelUpdater.localVersion() : "");
+        // —— 真实元数据（仅加载成功才给值；未装配/未加载 null 或空串） ——
+        out.put("modelVersion", loaded ? aiModelUpdater.localVersion() : "");
+        com.example.dns.proxy.dga.AiModelMeta meta =
+                loaded ? aiModelUpdater.localMeta() : null;
+        out.put("accuracy", meta == null ? null : meta.accuracy());
+        out.put("trainSamples", meta == null ? null : meta.trainSamples());
+        out.put("releaseDate", meta == null ? "" : (meta.releaseDate() == null ? "" : meta.releaseDate()));
         out.put("allowlistCount",
                 aiAllowlistUpdater == null ? 0 : aiAllowlistUpdater.entryCount());
         out.put("allowlistLastSyncAt",
@@ -1666,6 +1677,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
      * Web 管理面监听地址：ipv6Enabled=true 且 web.bindAddress 为 IPv4 通配 0.0.0.0 时跟随改绑 {@code ::}；
      * 具体 IPv4（默认 127.0.0.1 形态）与显式 IPv6 保持原语义——JDK HttpServer 无 socket option 通道，
      * 绑定 {@code ::} 后 IPv4 可达性取决于操作系统 IPV6_V6ONLY 默认值，故给出一次性提示。
+     * <p>
+     * 公网绑定策略（2026-12-06 用户拍板）：允许管理面绑定公网（含 0.0.0.0/::/公网 IP），
+     * 不做启动阻断——防暴露改由防抓取双保险（robots.txt + X-Robots-Tag 等三安全头）与
+     * 登录频控（5 次/60s）承担；原「严禁公网绑定 FATAL 阻断」已按用户要求撤销。
      */
     private static String webListenBind(DnsConfig config) {
         DnsConfig.WebConfig web = config.web();

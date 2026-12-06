@@ -270,15 +270,17 @@ function formatTime(timestamp) {
   return date.toLocaleString('zh-CN', { hour12: false })
 }
 
-/** AI 概率 → 进度条百分比（0~100 整数）。 */
+/** AI 概率 → 进度条百分比（0~100 整数）；null/空值按 0（Number(null)===0 陷阱显式拦截）。 */
 function probabilityPercent(probability) {
+  if (probability === null || probability === undefined || probability === '') return 0
   const value = Number(probability)
   if (!Number.isFinite(value)) return 0
   return Math.max(0, Math.min(100, Math.round(value * 100)))
 }
 
-/** AI 概率 → 文案（保留 1 位小数百分比）。 */
+/** AI 概率 → 文案（保留 1 位小数百分比）；null/空值返回 "-"，不得伪装成 0.0%。 */
 function probabilityText(probability) {
+  if (probability === null || probability === undefined || probability === '') return '-'
   const value = Number(probability)
   if (!Number.isFinite(value)) return '-'
   return `${(value * 100).toFixed(1)}%`
@@ -286,6 +288,7 @@ function probabilityText(probability) {
 
 /** AI 概率 → 进度条颜色：高置信紫、次高橙，区别于黑名单红色。 */
 function probabilityColor(probability) {
+  if (probability === null || probability === undefined || probability === '') return '#f59e0b'
   const value = Number(probability)
   return value >= 0.97 ? '#a855f7' : '#f59e0b'
 }

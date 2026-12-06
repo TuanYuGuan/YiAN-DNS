@@ -21,24 +21,34 @@ import java.util.Map;
  * <p>与 API-Server 侧 {@code ai-model-meta.json} 字段对齐；解析使用手写极简解析器
  * {@link FlatJson}（零第三方依赖），仅取顶层标量字段。</p>
  *
- * @param version     语义化版本
- * @param sha256      模型权重文件 SHA-256（小写十六进制）
- * @param sizeBytes   模型权重文件字节数（&lt;=0 表示服务端未提供，跳过长度校验）
- * @param modelFile   模型权重文件名
- * @param metaFile    模型配置文件名
- * @param forceUpdate 云端强制回滚标记：latest 指针指向历史版本时为 true，
- *                    {@link AiModelUpdater} 据此跳过 SemVer“严格大于”门槛直接热替换
+ * @param version      语义化版本
+ * @param sha256       模型权重文件 SHA-256（小写十六进制）
+ * @param sizeBytes    模型权重文件字节数（&lt;=0 表示服务端未提供，跳过长度校验）
+ * @param modelFile    模型权重文件名
+ * @param metaFile     模型配置文件名
+ * @param forceUpdate  云端强制回滚标记：latest 指针指向历史版本时为 true，
+ *                     {@link AiModelUpdater} 据此跳过 SemVer“严格大于”门槛直接热替换
+ * @param accuracy     验证准确率（0~1；服务端未提供或模型内无 meta 段为 0）
+ * @param trainSamples 训练样本总数（服务端未提供或模型内无 meta 段为 0）
+ * @param releaseDate  发布/归档日期（服务端未提供为空串）
  */
 public record AiModelMeta(String version, String sha256, long sizeBytes,
-                          String modelFile, String metaFile, boolean forceUpdate) {
+                          String modelFile, String metaFile, boolean forceUpdate,
+                          double accuracy, long trainSamples, String releaseDate) {
 
     public static final String DEFAULT_MODEL_FILE = "dga_cnn_model.json";
     public static final String DEFAULT_META_FILE = "model_meta.txt";
 
-    /** 5 参便捷构造：{@code forceUpdate} 默认 false（兼容旧服务端响应）。 */
+    /** 5 参便捷构造：{@code forceUpdate} 默认 false、指标字段默认空（兼容旧服务端响应）。 */
     public AiModelMeta(String version, String sha256, long sizeBytes,
                        String modelFile, String metaFile) {
-        this(version, sha256, sizeBytes, modelFile, metaFile, false);
+        this(version, sha256, sizeBytes, modelFile, metaFile, false, 0.0, 0L, "");
+    }
+
+    /** 6 参便捷构造：指标字段默认空（兼容既有调用点）。 */
+    public AiModelMeta(String version, String sha256, long sizeBytes,
+                       String modelFile, String metaFile, boolean forceUpdate) {
+        this(version, sha256, sizeBytes, modelFile, metaFile, forceUpdate, 0.0, 0L, "");
     }
 
     public static AiModelMeta parse(String json) {
@@ -51,13 +61,19 @@ public record AiModelMeta(String version, String sha256, long sizeBytes,
         Object size = map.get("sizeBytes");
         Object model = map.get("modelFile");
         Object meta = map.get("metaFile");
+        Object acc = map.get("accuracy");
+        Object samples = map.get("trainSamples");
+        Object release = map.get("releaseDate");
         return new AiModelMeta(
                 v,
                 sha instanceof String s ? s : "",
                 size instanceof Number n ? n.longValue() : 0L,
                 (model instanceof String m && !m.isBlank()) ? m : DEFAULT_MODEL_FILE,
                 (meta instanceof String mt && !mt.isBlank()) ? mt : DEFAULT_META_FILE,
-                Boolean.TRUE.equals(map.get("forceUpdate")));
+                Boolean.TRUE.equals(map.get("forceUpdate")),
+                acc instanceof Number n ? n.doubleValue() : 0.0,
+                samples instanceof Number n ? n.longValue() : 0L,
+                release instanceof String r ? r : "");
     }
 
     /**

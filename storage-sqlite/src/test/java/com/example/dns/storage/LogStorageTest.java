@@ -226,4 +226,26 @@ class LogStorageTest {
         assertEquals(0L, service.aiDgaLog().countAll(),
                 "清表后 close 排空（已空）不得写回旧条目");
     }
+
+    @Test
+    @DisplayName("AI 概率定点回查：MAX(id) 同域取最新一条，窗口外/未命中域名不进 map")
+    void latestProbabilityByDomainsPicksNewestPerDomain() throws Exception {
+        service = newService(1_000, 1_000);
+        long now = System.currentTimeMillis();
+        service.storage().executeWrite(c -> new AiDgaLogDao().batchInsert(c, List.of(
+                new AiDgaLogRecord(now - 9_000L, "192.0.2.1", "old.latest.cn", 0.40),
+                new AiDgaLogRecord(now - 8_000L, "192.0.2.1", "old.latest.cn", 0.55),
+                new AiDgaLogRecord(now - 5_000L, "192.0.2.1", "old.latest.cn", 0.989),
+                new AiDgaLogRecord(now - 7_200_000L, "192.0.2.1", "out.window.cn", 0.77),
+                new AiDgaLogRecord(now - 4_000L, "192.0.2.1", "second.domain.cn", 0.66))));
+        Map<String, Double> probs = service.aiDgaLog().latestProbabilityByDomains(
+                List.of("old.latest.cn", "out.window.cn", "never.recorded.cn", "second.domain.cn"),
+                now - 3_600_000L, now);
+        assertEquals(2, probs.size(), "窗口外 out.window.cn 与未命中 never.recorded.cn 不得进 map");
+        assertEquals(0.989, probs.get("old.latest.cn"), 1e-9, "同域多行必须取 MAX(id) 最新一条");
+        assertEquals(0.66, probs.get("second.domain.cn"), 1e-9, "多域各自独立取最新");
+        assertTrue(service.aiDgaLog().latestProbabilityByDomains(
+                        List.of(), now - 3_600_000L, now).isEmpty(),
+                "空域名集合必须即刻返回空 map（不发起 SQL）");
+    }
 }

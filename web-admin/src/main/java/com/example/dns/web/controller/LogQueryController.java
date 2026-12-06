@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -272,7 +273,9 @@ public final class LogQueryController {
             case TYPE_QUERY -> {
                 // 解析日志自 v1.1.0-Beta3 起唯一通道为 SQLite；看板以落盘表为准，
                 // WHERE 时间/keyword + LIMIT/OFFSET 物理分页，与综合日志同一红线口径
-                out.addAll(mapQueryLogs(persistence.queryLogStore().queryPage(logQuery)));
+                List<QueryLogEntry> entries = persistence.queryLogStore().queryPage(logQuery);
+                Map<String, Double> aiProbMap = aiDgaProbabilityMap(persistence, logQuery, entries);
+                out.addAll(mapQueryLogs(entries, aiProbMap));
                 yield persistence.queryLogStore().countPage(logQuery);
             }
             default -> throw new IllegalStateException("非法日志类型: " + type);
@@ -373,7 +376,8 @@ public final class LogQueryController {
      * 解析日志行映射：camelCase 字段与早期 {@link QueryLogItemDto} 展示口径完全一致，
      * status/reason 为展示层推导列（拦截/缓存命中/上游异常等），不入库。
      */
-    private static List<Map<String, Object>> mapQueryLogs(List<QueryLogEntry> entries) {
+    private static List<Map<String, Object>> mapQueryLogs(List<QueryLogEntry> entries,
+                                                           Map<String, Double> aiProbMap) {
         List<Map<String, Object>> items = new ArrayList<>();
         for (QueryLogEntry entry : entries) {
             Map<String, Object> item = new LinkedHashMap<>();
@@ -391,9 +395,64 @@ public final class LogQueryController {
             item.put("elapsedMs", entry.elapsedMs());
             item.put("answers", entry.answers());
             item.put("matchedRule", entry.matchedRule());
+            item.put("causeType", entry.causeType());
+            // AI 置信概率：仅 AI DGA 拦截行按归一化域名从 ai_dga_logs 回查（详情抽屉展示），其余 null
+            Double probability = null;
+            if (isAiDgaBlocked(entry)) {
+                probability = aiProbMap.get(normalizeQname(entry.qname()));
+            }
+            item.put("probability", probability);
             items.add(item);
         }
         return items;
+    }
+
+    /**
+     * AI 疑似威胁概率按域名映射：供查询日志详情抽屉回显 AI 引擎置信概率。
+     * 真值仅存在于 {@code ai_dga_logs}（{@code query_logs} 无概率列），两侧键口径不同——
+     * {@code query_logs.domain} 为原始 QNAME（dnsjava 绝对形态：保留大小写、带尾点），
+     * {@code ai_dga_logs.domain} 为归一化值——必须先经 {@link #normalizeQname} 再匹配，
+     * 否则恒 miss。仅取当前页 AI 拦截行的域名集合，同窗按域取最新一条
+     * （{@code MAX(id) GROUP BY domain}），规避旧「全窗 LIMIT 截断」漏查；
+     * 当前页无 AI 拦截行时零查询；查库失败不阻塞主列表（概率为辅助字段）。
+     */
+    private static Map<String, Double> aiDgaProbabilityMap(SqlitePersistenceService persistence,
+                                                           LogQuery query,
+                                                           List<QueryLogEntry> entries) {
+        Set<String> domains = new LinkedHashSet<>();
+        for (QueryLogEntry entry : entries) {
+            if (isAiDgaBlocked(entry)) {
+                domains.add(normalizeQname(entry.qname()));
+            }
+        }
+        if (domains.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            return persistence.aiDgaLog().latestProbabilityByDomains(
+                    new ArrayList<>(domains), query.fromEpochMs(), query.toEpochMs());
+        } catch (SQLException e) {
+            System.err.println("[WARN] AI 概率映射构建失败: " + e.getMessage());
+            return Map.of();
+        }
+    }
+
+    /**
+     * 是否 AI DGA 拦截行（与前端 {@code isAiDgaBlock} 同口径）：causeType 优先，
+     * 兼容旧数据缺 cause_type 时的中文 matchedRule 文案。
+     */
+    private static boolean isAiDgaBlocked(QueryLogEntry entry) {
+        return "AI_DGA_BLOCK".equals(entry.causeType())
+                || "AI 拦截（疑似 DGA）".equals(entry.matchedRule());
+    }
+
+    /** QNAME 归一化：与 {@code DnsRequest.normalizedQname()} 严格同构（小写 + 去尾点）。 */
+    private static String normalizeQname(String qname) {
+        if (qname == null || qname.isEmpty()) {
+            return "";
+        }
+        String n = qname.toLowerCase(Locale.ROOT);
+        return n.endsWith(".") ? n.substring(0, n.length() - 1) : n;
     }
 
     /** {@code /{type}} 接口单表类型判定（不含 all）。 */

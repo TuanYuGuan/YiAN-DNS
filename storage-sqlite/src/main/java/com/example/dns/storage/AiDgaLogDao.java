@@ -17,7 +17,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * AI 疑似 DGA 威胁日志 {@code ai_dga_logs} 表 DAO（纯 JDBC）。
@@ -113,6 +116,50 @@ public final class AiDgaLogDao {
                 return rs.next() ? rs.getLong(1) : 0L;
             }
         }
+    }
+
+    /**
+     * 一组域名在时间窗内的最新恶意概率（查询日志 AI 拦截行回显专用）。
+     *
+     * <p>真值单源是 {@code ai_dga_logs}（{@code query_logs} 无概率列），本方法把
+     * 反查收敛为「当前页域名集合 × 同窗」的定点查询：{@code domain IN (...)} 谓词
+     * 下推后按 {@code MAX(id) GROUP BY domain} 每域取最新一条——{@code id} 为
+     * AUTOINCREMENT 写入序，单调；返回行数 ≤ 域名集合大小，天然规避
+     * 「全窗 LIMIT 截断丢较早命中」的旧缺陷，也不做内存截取。</p>
+     *
+     * @param connection  只读连接
+     * @param fromEpochMs 窗口起点（含）
+     * @param toEpochMs   窗口终点（含）
+     * @param domains     已归一化的域名列表（重复允许，SQL GROUP BY 收敛）
+     * @return 域名 → 最新概率；窗口内无命中行的域名不进 map
+     * @throws SQLException 查询失败
+     */
+    public Map<String, Double> latestProbabilityByDomains(Connection connection, long fromEpochMs,
+                                                           long toEpochMs, List<String> domains)
+            throws SQLException {
+        Map<String, Double> result = new LinkedHashMap<>();
+        if (domains == null || domains.isEmpty()) {
+            return result;
+        }
+        String placeholders = String.join(",", Collections.nCopies(domains.size(), "?"));
+        String sql = "SELECT domain, probability FROM ai_dga_logs WHERE id IN ("
+                + "SELECT MAX(id) FROM ai_dga_logs"
+                + " WHERE timestamp >= ? AND timestamp <= ? AND domain IN (" + placeholders + ")"
+                + " GROUP BY domain)";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            int index = 1;
+            ps.setLong(index++, fromEpochMs);
+            ps.setLong(index++, toEpochMs);
+            for (String domain : domains) {
+                ps.setString(index++, domain);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.put(rs.getString(1), rs.getDouble(2));
+                }
+            }
+        }
+        return result;
     }
 
     /**

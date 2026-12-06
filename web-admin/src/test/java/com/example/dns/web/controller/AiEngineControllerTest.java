@@ -73,10 +73,43 @@ class AiEngineControllerTest {
         HttpResponse<String> status = get("/api/v1/ai/engine/status");
         assertEquals(200, status.statusCode());
         assertTrue(status.body().contains("\"available\":false"));
+        // 防伪红线：降级响应必须携带指标字段且一律 null/空串，绝不返回默认模型指标
+        assertTrue(status.body().contains("\"modelVersion\":\"\""),
+                "降级时 modelVersion 必须为空串");
+        assertTrue(status.body().contains("\"accuracy\":null"),
+                "降级时 accuracy 必须为 null（不得有 95.71 等硬编码）");
+        assertTrue(status.body().contains("\"trainSamples\":null"),
+                "降级时 trainSamples 必须为 null");
+        assertTrue(status.body().contains("\"releaseDate\":\"\""),
+                "降级时 releaseDate 必须为空串");
+        assertTrue(!status.body().contains("95.71") && !status.body().contains("1654383"),
+                "降级响应绝不允许出现任何硬编码指标数值");
 
         HttpResponse<String> versions = get("/api/v1/ai/model/versions");
         assertEquals(200, versions.statusCode());
         assertEquals("{\"versions\":[]}", versions.body(), "未装配返回空表而非 404/500");
+    }
+
+    @Test
+    void facadePassesThroughRealModelMetrics() throws Exception {
+        server.stop(0);
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        snapshot.put("available", true);
+        snapshot.put("engineEnabled", true);
+        snapshot.put("localModelVersion", "v1.0.2-Lite");
+        snapshot.put("modelVersion", "v1.0.2-Lite");
+        snapshot.put("accuracy", 0.9899);
+        snapshot.put("trainSamples", 406692L);
+        snapshot.put("releaseDate", "2026-12-05");
+        startWith(new AiEngineFacade(() -> snapshot, () -> "{\"versions\":[]}", null));
+
+        HttpResponse<String> status = get("/api/v1/ai/engine/status");
+        assertEquals(200, status.statusCode());
+        assertTrue(status.body().contains("\"accuracy\":0.9899"),
+                "已加载模型必须透传真实 accuracy");
+        assertTrue(status.body().contains("\"trainSamples\":406692"),
+                "已加载模型必须透传真实 trainSamples");
+        assertTrue(status.body().contains("\"releaseDate\":\"2026-12-05\""));
     }
 
     @Test
