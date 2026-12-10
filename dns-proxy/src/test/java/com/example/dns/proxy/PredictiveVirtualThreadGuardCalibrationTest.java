@@ -225,10 +225,10 @@ class PredictiveVirtualThreadGuardCalibrationTest {
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.5-Beta2"));
         assertEquals("Your name lit up my world.",
                 DnsGatewayApplication.releaseTagline("1.1.5-Beta2"));
-        // v1.1.5-RC1（AI 置信度回显修复 + 前端五色标签轮）发布口径断言。
-        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.5-RC1"));
+        // v1.1.5（AI 置信度回显修复 + 前端五色标签轮）发布口径断言。
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.5"));
         assertEquals("Your name lit up my world.",
-                DnsGatewayApplication.releaseTagline("1.1.5-RC1"));
+                DnsGatewayApplication.releaseTagline("1.1.5"));
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.0.4-Beta1"));
     }
 }

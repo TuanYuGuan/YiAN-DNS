@@ -123,9 +123,12 @@ class DnsConfigManagerTest {
         assertEquals(1, config.upstreams().size());
         assertEquals("9.9.9.9", config.upstreams().get(0).address());
         assertEquals("UDP", config.upstreams().get(0).protocol());
+        assertTrue(config.upstreams().get(0).psk() == null,
+                "UDP 条目无 psk，应归一为 null");
         Map<?, ?> upstreamNode = (Map<?, ?>) ((List<?>) config.toTree().get("upstreams")).get(0);
         assertFalse(upstreamNode.containsKey("weight"),
                 "手动权重已废弃，toTree 不得再输出 weight");
+        assertFalse(upstreamNode.containsKey("psk"), "无密钥条目不得输出 psk 键");
         assertEquals(List.of("b1.txt", "b2.txt"), config.filter().blocklistPaths());
         assertEquals(List.of("a1.txt"), config.filter().allowlistPaths());
         assertEquals(List.of("r1.txt"), config.filter().rewritePaths());
@@ -135,6 +138,32 @@ class DnsConfigManagerTest {
         assertEquals("DEBUG", config.logging().level());
         assertEquals(false, config.web().enabled());
         assertEquals(Map.of("key", "value"), config.plugins().get("demo"));
+    }
+
+    /** YIANLINK 上游：psk 随条目解析，toTree 原样回写（Web 端保存不得丢密钥）。 */
+    @Test
+    void YIANLINK上游psk经解析与回写不丢失() throws Exception {
+        Path yaml = writeYaml("yianlink-upstream.yaml", """
+                upstreams:
+                  - address: yianlink://192.0.2.5:6833
+                    protocol: YIANLINK
+                    psk: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+                  - address: 223.5.5.5
+                    protocol: UDP
+                """);
+        DnsConfig config = DnsConfigManager.fromFiles(yaml).load();
+
+        assertEquals("YIANLINK", config.upstreams().get(0).protocol());
+        assertEquals("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+                config.upstreams().get(0).psk());
+        assertTrue(config.upstreams().get(1).psk() == null);
+
+        List<?> nodes = (List<?>) config.toTree().get("upstreams");
+        Map<?, ?> first = (Map<?, ?>) nodes.get(0);
+        assertEquals("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", first.get("psk"),
+                "配置回写必须携带 psk，否则 Web 保存一次密钥即丢失");
+        Map<?, ?> second = (Map<?, ?>) nodes.get(1);
+        assertFalse(second.containsKey("psk"), "UDP 条目不得输出 psk 键");
     }
 
     @Test

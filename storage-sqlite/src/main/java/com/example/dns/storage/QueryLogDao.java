@@ -34,7 +34,20 @@ public final class QueryLogDao {
                     + " matched_rule, blocked, cached, upstream, protocol, answers, cause_type)"
                     + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
 
+    private final QueryHourAggregator queryHour;
+
+    /** 兼容构造：不物化 IP 小时桶（仅明细；测试/诊断用）。 */
     QueryLogDao() {
+        this(null);
+    }
+
+    /**
+     * 生产构造：明细落盘事务内同步物化「客户端 IP × 小时」桶（批量 delta UPSERT）。
+     *
+     * @param queryHour IP 小时桶聚合器；null 时跳过物化
+     */
+    QueryLogDao(QueryHourAggregator queryHour) {
+        this.queryHour = queryHour;
     }
 
     /**
@@ -75,6 +88,10 @@ public final class QueryLogDao {
                 return 0;
             }
             ps.executeBatch();
+            if (queryHour != null) {
+                // 同一事务内物化 IP 小时桶（batch 内先合并 delta），与明细原子提交
+                queryHour.accumulateBatch(connection, entries);
+            }
             return bound;
         }
     }

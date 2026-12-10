@@ -24,6 +24,8 @@ import java.util.Objects;
  *   <li>DoT：{@code tls://dot.pub}、{@code dot://dot.pub:853}、{@code dot.pub:853}</li>
 
  *   <li>UDP/TCP：{@code udp://1.1.1.1:53}、{@code tcp://1.1.1.1:53}、{@code 1.1.1.1:53}</li>
+ *   <li>YiAN-Link：{@code yianlink://192.0.2.5:6833}、{@code 192.0.2.5:6833}
+ *       （预共享密钥走上游条目独立 {@code psk} 字段，不随地址传递）</li>
  *   <li>IPv6：{@code [2606:4700::1111]:853}、{@code https://[2606:4700::1111]/dns-query}</li>
  * </ul>
  *
@@ -44,6 +46,7 @@ public final class UpstreamAddressParser {
     private static final int DEFAULT_UDP_TCP_PORT = 53;
     private static final int DEFAULT_DOT_PORT = 853;
     private static final int DEFAULT_DOH_PORT = 443;
+    private static final int DEFAULT_YIANLINK_PORT = 6833;
 
 
     private UpstreamAddressParser() {
@@ -149,10 +152,11 @@ public final class UpstreamAddressParser {
             case "tcp" -> UpstreamProtocol.TCP;
             case "dot", "tls" -> UpstreamProtocol.DOT;
             case "doh", "https" -> UpstreamProtocol.DOH;
+            case "yianlink" -> UpstreamProtocol.YIANLINK;
             case "http" -> throw new IllegalArgumentException(
                     "DoH 上游必须使用 https:// 地址: " + raw);
             default -> throw new IllegalArgumentException(
-                    "不支持的上游地址前缀: " + scheme + "://（允许 udp/tcp/tls/dot/https/doh）");
+                    "不支持的上游地址前缀: " + scheme + "://（允许 udp/tcp/tls/dot/https/doh/yianlink）");
         };
     }
 
@@ -161,6 +165,7 @@ public final class UpstreamAddressParser {
             case UDP, TCP -> DEFAULT_UDP_TCP_PORT;
             case DOT -> DEFAULT_DOT_PORT;
             case DOH -> DEFAULT_DOH_PORT;
+            case YIANLINK -> DEFAULT_YIANLINK_PORT;
         };
     }
 

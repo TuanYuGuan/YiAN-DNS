@@ -13,6 +13,7 @@
 package com.example.dns.proxy.yianlink;
 
 import com.example.dns.metrics.ConnectionsTracker;
+import com.example.dns.upstream.transport.YiANLinkCrypto;
 import org.junit.jupiter.api.Test;
 
 import javax.crypto.Cipher;

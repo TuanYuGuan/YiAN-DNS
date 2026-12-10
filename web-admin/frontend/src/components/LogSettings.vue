@@ -158,6 +158,27 @@
       </el-tab-pane>
       <!-- Tab 5：AI 疑似威胁（DGA 观察模式：模型置信概率超阈值的查询，仅观察落盘、绝不拦截） -->
       <el-tab-pane label="AI 疑似威胁" name="ai_dga">
+        <!-- 顶部双卡排行：二级域名 Top5（紫/红渐变）+ 客户端 IP Top5（橙/黄渐变） -->
+        <div class="ai-top-stats">
+          <el-card shadow="never" class="ai-stat-card">
+            <template #header>
+              <span class="ai-stat-title">被拦截最多的二级域名 Top5</span>
+            </template>
+            <div class="ai-stat-body">
+              <div ref="aiDomainRef" class="ai-stat-chart" />
+              <p v-if="aiDomainEmpty" class="ai-stat-empty">该时间范围内暂无数据</p>
+            </div>
+          </el-card>
+          <el-card shadow="never" class="ai-stat-card">
+            <template #header>
+              <span class="ai-stat-title">被拦截最多的客户端 IP Top5</span>
+            </template>
+            <div class="ai-stat-body">
+              <div ref="aiIpRef" class="ai-stat-chart" />
+              <p v-if="aiIpEmpty" class="ai-stat-empty">该时间范围内暂无数据</p>
+            </div>
+          </el-card>
+        </div>
         <div class="log-toolbar">
           <el-select v-model="rangeKey" class="range-select" @change="changeRange">
             <el-option v-for="option in RANGE_OPTIONS" :key="option.value"
@@ -217,9 +238,16 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { fetchLogs, fetchLogSettings, saveLogSettings } from '../api/logs.js'
+// ECharts 按需引入：仅注册本区块使用的图表/组件/渲染器，禁止全量 import * as echarts
+import * as echarts from 'echarts/core'
+import { BarChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import { fetchAiDgaTopStats, fetchLogs, fetchLogSettings, saveLogSettings } from '../api/logs.js'
+
+echarts.use([BarChart, GridComponent, TooltipComponent, CanvasRenderer])
 
 /** 每页固定 50 条：后端分页，禁止一次性加载整表。 */
 const PAGE_SIZE = 50
@@ -245,6 +273,14 @@ const savingSettings = ref(false)
 /** AI 疑似威胁详情抽屉状态。 */
 const aiDetailVisible = ref(false)
 const aiDetailRow = ref(null)
+
+/** AI 疑似威胁 Top5 双卡：ECharts 实例引用与空态标记。 */
+const aiDomainRef = ref(null)
+const aiIpRef = ref(null)
+const aiDomainEmpty = ref(false)
+const aiIpEmpty = ref(false)
+let aiDomainChart = null
+let aiIpChart = null
 
 const errorThreshold = ref('WARN')
 const slowThresholdMs = ref(500)
@@ -356,25 +392,36 @@ async function loadSettings() {
   }
 }
 
-/** 顶部刷新：同时刷新设置与当前日志页。 */
+/** 顶部刷新：同时刷新设置与当前日志页（AI 页签额外刷新双卡排行）。 */
 function reload() {
   loadSettings()
   loadLogs()
+  if (activeTab.value === 'ai_dga') {
+    loadAiTopStats()
+  }
 }
 
 /** 切换 Tab：显式接收 tab name（不依赖 v-model 刷新时机），回到第一页再查询。 */
-function onTabChange(name) {
+async function onTabChange(name) {
   activeTab.value = name
   rows.value = []
   total.value = 0
   page.value = 1
   loadLogs()
+  if (name === 'ai_dga') {
+    // 切到 AI 页签：等待容器可见后再初始化/渲染图表（隐藏容器宽高为 0 会导致图表不显示）
+    await nextTick()
+    loadAiTopStats()
+  }
 }
 
-/** 切换时间范围：回到第一页。 */
+/** 切换时间范围：回到第一页，图表与表格同步刷新。 */
 function changeRange() {
   page.value = 1
   loadLogs()
+  if (activeTab.value === 'ai_dga') {
+    loadAiTopStats()
+  }
 }
 
 /** 分页变化。 */
@@ -450,15 +497,120 @@ function scheduleLoad() {
   }, 300)
 }
 
+// ---------------------------------------------------------------- AI 疑似威胁 Top5 双卡
+/** 左卡二级域名渐变（紫 → 红）。 */
+const AI_DOMAIN_GRADIENT = [
+  { offset: 0, color: '#8b5cf6' },
+  { offset: 1, color: '#ef4444' }
+]
+/** 右卡客户端 IP 渐变（橙 → 黄）。 */
+const AI_IP_GRADIENT = [
+  { offset: 0, color: '#f97316' },
+  { offset: 1, color: '#fbbf24' }
+]
+
+/** 超长标签（域名/IPv6）截断显示，Tooltip 仍展示全量。 */
+function shortenAiLabel(text) {
+  const s = String(text ?? '')
+  return s.length > 20 ? `${s.slice(0, 19)}…` : s
+}
+
+/** 共享 Top5 横向条形图配置构造器（仅渐变色不同）。 */
+function buildAiBarOption(items, colorStops) {
+  const list = Array.isArray(items) ? items.slice(0, 5) : []
+  return {
+    tooltip: {
+      trigger: 'item',
+      formatter: p => `${list[p.dataIndex]?.name ?? p.name}<br/>次数: ${Number(p.value).toLocaleString('zh-CN')}`
+    },
+    grid: { left: 8, right: 28, top: 10, bottom: 8, containLabel: true },
+    xAxis: {
+      type: 'value',
+      axisLabel: { color: '#5b6b7f', formatter: v => Number(v).toLocaleString('zh-CN') },
+      splitLine: { lineStyle: { color: '#f0f2f5' } }
+    },
+    yAxis: {
+      type: 'category',
+      inverse: true,
+      data: list.map(item => shortenAiLabel(item.name)),
+      axisTick: { show: false },
+      axisLine: { show: false },
+      axisLabel: { color: '#3c4a5a', fontSize: 12 }
+    },
+    series: [
+      {
+        type: 'bar',
+        barWidth: 16,
+        data: list.map(item => Number(item.value) || 0),
+        itemStyle: {
+          borderRadius: [0, 9, 9, 0],
+          color: { type: 'linear', x: 0, y: 0, x2: 1, y2: 0, colorStops }
+        }
+      }
+    ]
+  }
+}
+
+/** 惰性初始化两个 ECharts 实例（容器隐藏时 init 会得到 0 尺寸，需切页后可见再 init）。 */
+function ensureAiCharts() {
+  if (aiDomainRef.value && !aiDomainChart) {
+    aiDomainChart = echarts.init(aiDomainRef.value)
+  }
+  if (aiIpRef.value && !aiIpChart) {
+    aiIpChart = echarts.init(aiIpRef.value)
+  }
+}
+
+/** 释放图表实例（组件卸载时避免内存泄漏）。 */
+function disposeAiCharts() {
+  if (aiDomainChart) {
+    aiDomainChart.dispose()
+    aiDomainChart = null
+  }
+  if (aiIpChart) {
+    aiIpChart.dispose()
+    aiIpChart = null
+  }
+}
+
+/** 加载并渲染两张 Top5 横向条形图（与当前时间范围同步刷新）。 */
+async function loadAiTopStats() {
+  const now = Date.now()
+  try {
+    const data = await fetchAiDgaTopStats({ from: now - rangeMs.value, to: now })
+    const topDomains = Array.isArray(data?.topDomains) ? data.topDomains : []
+    const topIps = Array.isArray(data?.topIps) ? data.topIps : []
+    aiDomainEmpty.value = topDomains.length === 0
+    aiIpEmpty.value = topIps.length === 0
+    ensureAiCharts()
+    aiDomainChart?.setOption(buildAiBarOption(topDomains, AI_DOMAIN_GRADIENT), true)
+    aiIpChart?.setOption(buildAiBarOption(topIps, AI_IP_GRADIENT), true)
+    aiDomainChart?.resize()
+    aiIpChart?.resize()
+  } catch (e) {
+    // 排行图为辅助信息：失败不阻断日志列表，仅控制台留痕
+    console.error('[DNS控制台] AI Top5 统计加载失败:', e)
+  }
+}
+
+/** 窗口尺寸变化时重绘（图表容器随布局变化）。 */
+function handleAiResize() {
+  aiDomainChart?.resize()
+  aiIpChart?.resize()
+}
+
 watch(keyword, scheduleLoad)
 
 onMounted(() => {
   loadSettings()
   loadLogs()
+  window.addEventListener('resize', handleAiResize)
 })
 
 onBeforeUnmount(() => {
   if (debounceTimer) clearTimeout(debounceTimer)
+  window.removeEventListener('resize', handleAiResize)
+  disposeAiCharts()
 })
 </script>
 
@@ -557,5 +709,38 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   color: #7c3aed;
   border-color: #d8b4fe;
+}
+/* AI 疑似威胁顶部双卡：左右并排，窄屏自动换行 */
+.ai-top-stats {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.ai-stat-card {
+  flex: 1 1 320px;
+  min-width: 280px;
+}
+.ai-stat-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #334155;
+}
+.ai-stat-body {
+  position: relative;
+}
+.ai-stat-chart {
+  width: 100%;
+  height: 220px;
+}
+.ai-stat-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  color: #9aa8b6;
+  font-size: 13px;
 }
 </style>

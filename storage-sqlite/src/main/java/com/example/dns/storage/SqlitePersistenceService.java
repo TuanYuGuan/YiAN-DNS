@@ -73,6 +73,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final SqliteStorage storage;
     private final StatisticsDao statisticsDao;
     private final QueryLogDao queryLogDao;
+    private final QueryHourDao queryHourDao;
+    private final QueryHourAggregator queryHour;
     private final AuditLogDao auditLogDao;
     private final ErrorLogDao errorLogDao;
     private final RuntimeLogDao runtimeLogDao;
@@ -83,6 +85,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final ErrorLogService errorLog;
     private final RuntimeLogService runtimeLog;
     private final SlowLogService slowLog;
+    private final SldMinuteDao sldMinuteDao;
+    private final SldMinuteAggregator sldMinute;
     private final AiDgaLogDao aiDgaLogDao;
     private final AiDgaLogService aiDgaLog;
     private final UnifiedLogService unifiedLog;
@@ -102,18 +106,26 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final AtomicLong statsErrors = new AtomicLong();
     private final Thread statsLoop;
     private final Thread cleanerLoop;
+    private final Thread sldMinuteBackfillThread;
+    private final Thread queryHourBackfillThread;
     private final Thread shutdownHook;
     private volatile QueryLogService attachedQueryLog;
 
     private SqlitePersistenceService(Builder builder) throws IOException, SQLException {
         this.storage = SqliteStorage.open(builder.dbFile);
         this.statisticsDao = new StatisticsDao();
-        this.queryLogDao = new QueryLogDao();
+        this.queryHourDao = new QueryHourDao();
+        this.queryHour = new QueryHourAggregator(storage, queryHourDao);
+        this.queryLogDao = new QueryLogDao(queryHour);
         this.auditLogDao = new AuditLogDao();
         this.errorLogDao = new ErrorLogDao();
         this.runtimeLogDao = new RuntimeLogDao();
         this.slowLogDao = new SlowLogDao();
-        this.aiDgaLogDao = new AiDgaLogDao();
+        this.sldMinuteDao = new SldMinuteDao();
+        this.sldMinute = new SldMinuteAggregator(storage, sldMinuteDao,
+                new TokenBucket(builder.sldMinuteTokenCapacity,
+                        builder.sldMinuteTokenRatePerSecond));
+        this.aiDgaLogDao = new AiDgaLogDao(sldMinute);
         this.unifiedLogDao = new UnifiedLogDao();
         this.metricsPredictDao = new MetricsPredictDao();
         this.statisticsRetentionMillis = builder.statisticsRetentionMillis;
@@ -125,7 +137,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.statsCollector = builder.statsCollector;
         this.statsRestorer = builder.statsRestorer;
         this.logSettings = new LogRuntimeSettings(resolveLogSettingsFile(builder));
-        this.queryLogStore = new SqliteQueryLogStore(storage, queryLogDao, queryLogRetentionMillis);
+        this.queryLogStore = new SqliteQueryLogStore(storage, queryLogDao, queryHour,
+                queryLogRetentionMillis);
         // 审计 VIP 通道：丢弃回调由装配方注入（dns-proxy 桥接到 metrics 指标
         // dns.audit.dropped_total），保证审计丢弃可感知、可告警（等保合规红线）；
         // 队列满时的降级落盘文件默认为数据库同目录 audit_fallback.log（绝不丢审计）
@@ -145,6 +158,14 @@ public final class SqlitePersistenceService implements AutoCloseable {
                 : Thread.ofVirtual().name("sqlite-stats-flusher").start(this::statsLoopBody);
         this.cleanerLoop = Thread.ofVirtual().name("sqlite-retention-cleaner")
                 .start(this::cleanerLoopBody);
+        this.sldMinuteBackfillThread = builder.sldMinuteBackfillOnStartup
+                ? Thread.ofVirtual().name("sqlite-sld-minute-backfill")
+                        .start(this::backfillSldMinuteQuietly)
+                : null;
+        this.queryHourBackfillThread = builder.queryHourBackfillOnStartup
+                ? Thread.ofVirtual().name("sqlite-query-hour-backfill")
+                        .start(this::backfillQueryHourQuietly)
+                : null;
         this.shutdownHook = new Thread(this::shutdownHookBody, "sqlite-storage-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
     }
@@ -224,6 +245,10 @@ public final class SqlitePersistenceService implements AutoCloseable {
         // AI 疑似 DGA 威胁日志同样沿用「解析日志保留时长」作为时间清理口径（与解析/审计一致）
         int aiDgaDeleted = storage.executeWrite(
                 connection -> aiDgaLogDao.deleteBefore(connection, logCutoff));
+        // 分钟桶物化表同样沿用「解析日志保留时长」（默认 7d）滚动清理
+        int sldMinuteDeleted = sldMinute.deleteBefore(logCutoff);
+        // 客户端 IP 小时桶沿用「解析日志保留时长」（默认 7d）滚动清理
+        int queryHourDeleted = queryHour.deleteBefore(logCutoff);
         // 行数硬上限：防止死循环报错/慢查询在保留期内就撑爆磁盘
         int errorTrimmed = storage.executeWrite(
                 connection -> errorLogDao.trimToMaxRows(connection, errorLogMaxRows));
@@ -247,6 +272,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
         report.put("runtimeLogsDeleted", runtimeDeleted);
         report.put("slowLogsDeleted", slowDeleted);
         report.put("aiDgaLogsDeleted", aiDgaDeleted);
+        report.put("sldMinuteDeleted", sldMinuteDeleted);
+        report.put("queryHourDeleted", queryHourDeleted);
         report.put("errorLogsTrimmed", errorTrimmed);
         report.put("slowLogsTrimmed", slowTrimmed);
         report.put("metricsHourlyTrafficDeleted", metricsHourlyDeleted);
@@ -288,6 +315,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
         runtimeLog.clearAll();
         slowLog.clearAll();
         aiDgaLog.clearAll();
+        // 物化分钟桶同步清空，避免「清除保存数据」后旧 Top5 仍残留
+        sldMinute.clear();
     }
 
     /** 解析日志 SQLite store（v1.1.0-Beta3 起为 QueryLogService 的唯一持久化通道）。 */
@@ -307,8 +336,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
      */
     public List<QueryLogDao.ClientHit> topClientIps(long sinceEpochMs, int limit)
             throws SQLException {
-        return storage.executeRead(connection ->
-                queryLogDao.topClients(connection, sinceEpochMs, limit));
+        // 只读 qlog_hour 小时桶做 SUM（时间积分），绝不扫 query_logs 明细
+        return queryHour.topClientIps(sinceEpochMs, limit);
     }
 
     /**
@@ -360,6 +389,42 @@ public final class SqlitePersistenceService implements AutoCloseable {
     /** AI 疑似 DGA 威胁日志异步刷盘服务（观察模式，绝不拦截）。 */
     public AiDgaLogService aiDgaLog() {
         return aiDgaLog;
+    }
+
+    /**
+     * AI 疑似威胁 Top5 聚合器（只读 {@code sld_minute} 分钟桶做 SUM，绝不扫明细）。
+     *
+     * @return 分钟桶聚合器
+     */
+    public SldMinuteAggregator sldMinute() {
+        return sldMinute;
+    }
+
+    /**
+     * 流量看板客户端 IP 排行聚合器（只读 {@code qlog_hour} 小时桶 SUM，绝不扫明细）。
+     *
+     * @return IP 小时桶聚合器
+     */
+    public QueryHourAggregator queryHour() {
+        return queryHour;
+    }
+
+    /**
+     * 同步触发一次 query_logs 历史明细回填到 IP 小时桶（测试/运维入口；幂等覆盖）。
+     *
+     * @throws SQLException 回填失败
+     */
+    public void backfillQueryHourNow() throws SQLException {
+        queryHour.backfill();
+    }
+
+    /**
+     * 同步触发一次历史明细回填到分钟桶（测试/运维入口；幂等覆盖）。
+     *
+     * @throws SQLException 回填失败
+     */
+    public void backfillSldMinuteNow() throws SQLException {
+        sldMinute.backfill();
     }
 
     /**
@@ -546,6 +611,14 @@ public final class SqlitePersistenceService implements AutoCloseable {
             cleanerLoop.interrupt();
             joinQuietly(cleanerLoop);
         }
+        if (sldMinuteBackfillThread != null) {
+            sldMinuteBackfillThread.interrupt();
+            joinQuietly(sldMinuteBackfillThread);
+        }
+        if (queryHourBackfillThread != null) {
+            queryHourBackfillThread.interrupt();
+            joinQuietly(queryHourBackfillThread);
+        }
         writeStatsSnapshot();
         try {
             queryLogStore.close();
@@ -556,6 +629,24 @@ public final class SqlitePersistenceService implements AutoCloseable {
             Runtime.getRuntime().removeShutdownHook(shutdownHook);
         } catch (IllegalStateException ignored) {
             // JVM already shutting down
+        }
+    }
+
+    /** 启动后台回填一次 query_logs 历史到 IP 小时桶（幂等覆盖）；失败仅 WARN。 */
+    private void backfillQueryHourQuietly() {
+        try {
+            queryHour.backfill();
+        } catch (SQLException | RuntimeException e) {
+            System.err.println("[WARN] qlog_hour 历史回填失败: " + e.getMessage());
+        }
+    }
+
+    /** 启动后台回填一次历史明细到分钟桶（幂等覆盖）；失败仅 WARN，不影响服务。 */
+    private void backfillSldMinuteQuietly() {
+        try {
+            sldMinute.backfill();
+        } catch (SQLException | RuntimeException e) {
+            System.err.println("[WARN] sld_minute 历史回填失败: " + e.getMessage());
         }
     }
 
@@ -578,6 +669,14 @@ public final class SqlitePersistenceService implements AutoCloseable {
         private int errorLogQueueCapacity = ErrorLogService.DEFAULT_QUEUE_CAPACITY;
         private int runtimeLogQueueCapacity = RuntimeLogService.DEFAULT_QUEUE_CAPACITY;
         private int slowLogQueueCapacity = SlowLogService.DEFAULT_QUEUE_CAPACITY;
+        /** sld_minute 令牌桶容量（默认 5000）。 */
+        private long sldMinuteTokenCapacity = TokenBucket.DEFAULT_CAPACITY;
+        /** sld_minute 令牌桶令牌生成速率（个/秒，默认 1000）。 */
+        private double sldMinuteTokenRatePerSecond = TokenBucket.DEFAULT_REFILL_PER_SECOND;
+        /** 启动时是否后台回填历史明细到 sld_minute（默认 true）。 */
+        private boolean sldMinuteBackfillOnStartup = true;
+        /** 启动时是否后台回填 query_logs 历史到 qlog_hour（默认 true）。 */
+        private boolean queryHourBackfillOnStartup = true;
         private int errorLogMaxRows = ErrorLogService.DEFAULT_MAX_ROWS;
         private int slowLogMaxRows = SlowLogService.DEFAULT_MAX_ROWS;
         private Supplier<Map<String, Double>> statsCollector;
@@ -653,6 +752,50 @@ public final class SqlitePersistenceService implements AutoCloseable {
         /** 慢日志有界队列容量。 */
         public Builder slowLogQueueCapacity(int value) {
             this.slowLogQueueCapacity = Math.max(64, value);
+            return this;
+        }
+
+        /**
+         * sld_minute 令牌桶容量（可吸收的瞬时突发物化次数）。
+         *
+         * @param value 容量，非正回退默认 5000
+         * @return this
+         */
+        public Builder sldMinuteTokenCapacity(long value) {
+            this.sldMinuteTokenCapacity = value <= 0L ? TokenBucket.DEFAULT_CAPACITY : value;
+            return this;
+        }
+
+        /**
+         * sld_minute 令牌桶令牌生成速率（个/秒）。
+         *
+         * @param value 速率，负数归零
+         * @return this
+         */
+        public Builder sldMinuteTokenRatePerSecond(double value) {
+            this.sldMinuteTokenRatePerSecond = Math.max(0.0d, value);
+            return this;
+        }
+
+        /**
+         * 启动时是否后台回填历史明细到 sld_minute（测试可关以获确定性）。
+         *
+         * @param value true 启用后台回填
+         * @return this
+         */
+        public Builder sldMinuteBackfillOnStartup(boolean value) {
+            this.sldMinuteBackfillOnStartup = value;
+            return this;
+        }
+
+        /**
+         * 启动时是否后台回填 query_logs 历史到 qlog_hour（测试可关以获确定性）。
+         *
+         * @param value true 启用后台回填
+         * @return this
+         */
+        public Builder queryHourBackfillOnStartup(boolean value) {
+            this.queryHourBackfillOnStartup = value;
             return this;
         }
 

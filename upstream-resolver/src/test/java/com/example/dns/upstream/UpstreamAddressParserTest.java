@@ -153,6 +153,39 @@ class UpstreamAddressParserTest {
     }
 
     @Test
+    void YiANLink前缀与默认端口6833() {
+        UpstreamAddressParser.Parsed full =
+                UpstreamAddressParser.parse("yianlink://192.0.2.5:6833", UpstreamProtocol.YIANLINK);
+        assertEquals("192.0.2.5", full.host());
+        assertEquals(6833, full.port());
+        assertNull(full.dohPath());
+
+        UpstreamAddressParser.Parsed defaulted =
+                UpstreamAddressParser.parse("yianlink://gw.example.com", UpstreamProtocol.YIANLINK);
+        assertEquals("gw.example.com", defaulted.host());
+        assertEquals(6833, defaulted.port());
+
+        UpstreamAddressParser.Parsed bare =
+                UpstreamAddressParser.parse("192.0.2.5:16833", UpstreamProtocol.YIANLINK);
+        assertEquals("192.0.2.5", bare.host());
+        assertEquals(16833, bare.port());
+
+        // 无协议参数时按前缀推导（域名分流等地址自带协议的场景口径）
+        assertEquals(UpstreamProtocol.YIANLINK,
+                UpstreamAddressParser.parse("yianlink://gw.local:6833").protocol());
+    }
+
+    @Test
+    void YiANLink前缀与协议不匹配或携带路径报错() {
+        assertThrows(IllegalArgumentException.class, () ->
+                UpstreamAddressParser.parse("yianlink://gw.local", UpstreamProtocol.UDP));
+        assertThrows(IllegalArgumentException.class, () ->
+                UpstreamAddressParser.parse("udp://gw.local", UpstreamProtocol.YIANLINK));
+        assertThrows(IllegalArgumentException.class, () ->
+                UpstreamAddressParser.parse("yianlink://gw.local/path", UpstreamProtocol.YIANLINK));
+    }
+
+    @Test
     void 非法地址与端口给出明确错误() {
         assertThrows(IllegalArgumentException.class, () ->
                 UpstreamAddressParser.parse("", UpstreamProtocol.UDP));

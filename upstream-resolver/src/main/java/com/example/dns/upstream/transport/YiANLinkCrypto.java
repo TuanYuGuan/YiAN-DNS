@@ -10,7 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
-package com.example.dns.proxy.yianlink;
+package com.example.dns.upstream.transport;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
@@ -34,6 +34,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   <li>解密失败（含 AEADBadTagException、帧长非法）→ 抛 {@link CryptoException}，调用方必须断开该 TCP 连接；</li>
  *   <li>时间戳偏差超过 {@value #MAX_CLOCK_SKEW_SECONDS} 秒 → 静默丢弃，decrypt 返回 null（不断连接）。</li>
  * </ul>
+ *
+ * <p>本类为协议单一实现，服务端（dns-proxy {@code YiANLinkServer}）与上游客户端
+ * （{@link YiANLinkUpstreamTransport}）共用；防重放窗口语义双向一致。</p>
  *
  * <p>线程安全：所有方法可被多线程/虚拟线程并发调用（Cipher 走 ThreadLocal 复用，IV 每帧随机生成）。
  */

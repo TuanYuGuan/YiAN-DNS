@@ -14,6 +14,7 @@ package com.example.dns.proxy.yianlink;
 
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.proxy.ListenBinding;
+import com.example.dns.upstream.transport.YiANLinkCrypto;
 
 import java.io.IOException;
 import java.io.InputStream;

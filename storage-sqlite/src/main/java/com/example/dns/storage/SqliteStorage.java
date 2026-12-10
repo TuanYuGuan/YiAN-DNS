@@ -118,7 +118,34 @@ public final class SqliteStorage implements AutoCloseable {
                 timestamp INTEGER NOT NULL,
                 client_ip TEXT NOT NULL DEFAULT '',
                 domain TEXT NOT NULL,
+                sld TEXT NOT NULL DEFAULT '',
                 probability REAL NOT NULL
+            )""";
+
+    /**
+     * 滑动窗口聚合「分钟桶」物化表：把 Top5 聚合从「扫明细」降为「SUM 桶」的时间积分。
+     * 主键 (sld_type, sld, minute_ts) 保证实时 UPSERT 幂等累加；sld_type 区分 domain/ip。
+     */
+    static final String DDL_SLD_MINUTE = """
+            CREATE TABLE IF NOT EXISTS sld_minute (
+                sld_type TEXT NOT NULL,
+                sld TEXT NOT NULL,
+                minute_ts INTEGER NOT NULL,
+                cnt INTEGER NOT NULL,
+                PRIMARY KEY (sld_type, sld, minute_ts)
+            )""";
+
+    /**
+     * 流量看板「客户端 IP × 小时」物化桶：把首页「请求客户端 IP Top5」从
+     * 24h 扫 query_logs 明细降为 SUM 小时桶（时间积分）。IP 基数大，故用小时粒度。
+     */
+    static final String DDL_QLOG_HOUR = """
+            CREATE TABLE IF NOT EXISTS qlog_hour (
+                sld_type TEXT NOT NULL,
+                sld TEXT NOT NULL,
+                hour_ts INTEGER NOT NULL,
+                cnt INTEGER NOT NULL,
+                PRIMARY KEY (sld_type, sld, hour_ts)
             )""";
 
     /**
@@ -160,11 +187,19 @@ public final class SqliteStorage implements AutoCloseable {
     private static final String[] DDL_INDEXES = {
             "CREATE INDEX IF NOT EXISTS idx_statistics_updated_at ON statistics(updated_at)",
             "CREATE INDEX IF NOT EXISTS idx_query_logs_timestamp ON query_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_query_logs_domain ON query_logs(domain)",
+            "CREATE INDEX IF NOT EXISTS idx_query_logs_client_ip ON query_logs(client_ip)",
             "CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_error_logs_timestamp ON error_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_runtime_logs_timestamp ON runtime_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_slow_logs_timestamp ON slow_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_ai_dga_logs_timestamp ON ai_dga_logs(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_ai_dga_logs_sld ON ai_dga_logs(sld)",
+            "CREATE INDEX IF NOT EXISTS idx_ai_dga_logs_client_ip ON ai_dga_logs(client_ip)",
+            // 分钟桶区间聚合：sld_type 等值 + minute_ts 范围扫描，配合 GROUP BY sld 只读桶
+            "CREATE INDEX IF NOT EXISTS idx_sld_minute_type_ts ON sld_minute(sld_type, minute_ts)",
+            // 客户端 IP 小时桶区间聚合：type 等值 + hour_ts 范围扫描
+            "CREATE INDEX IF NOT EXISTS idx_qlog_hour_type_ts ON qlog_hour(sld_type, hour_ts)",
             "CREATE INDEX IF NOT EXISTS idx_metrics_prediction_predicted_at ON metrics_prediction(predicted_at_ms)",
             "CREATE INDEX IF NOT EXISTS idx_metrics_prediction_target_hour ON metrics_prediction(target_hour_bucket)"
     };
@@ -230,6 +265,8 @@ public final class SqliteStorage implements AutoCloseable {
             st.execute(DDL_RUNTIME_LOGS);
             st.execute(DDL_SLOW_LOGS);
             st.execute(DDL_AI_DGA_LOGS);
+            st.execute(DDL_SLD_MINUTE);
+            st.execute(DDL_QLOG_HOUR);
             st.execute(DDL_METRICS_HOURLY_TRAFFIC);
             st.execute(DDL_METRICS_PREDICTION);
             st.execute(DDL_PREDICTION_META);
@@ -240,6 +277,9 @@ public final class SqliteStorage implements AutoCloseable {
             // 对已存在的旧库不生效，导致 QueryLogDao SELECT cause_type 抛
             // no such column → 看板 500「查询日志加载失败」。
             ensureColumn(st, "query_logs", "cause_type", "TEXT NOT NULL DEFAULT ''");
+            // AI 疑似威胁 Top5 聚合：写入时预计算二级域名列 sld（旧库缺列时补列，新写入行才有值，
+            // 历史行 sld='' 由聚合 SQL 的 sld<>'' 过滤掉，随保留期 7d 自然滚动淘汰）。
+            ensureColumn(st, "ai_dga_logs", "sld", "TEXT NOT NULL DEFAULT ''");
             for (String index : DDL_INDEXES) {
                 st.execute(index);
             }

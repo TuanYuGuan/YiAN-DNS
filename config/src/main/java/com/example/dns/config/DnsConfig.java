@@ -370,22 +370,32 @@ public record DnsConfig(
     }
 
     /**
-     * 上游服务器条目：地址 + 协议。
+     * 上游服务器条目：地址 + 协议（+ YiAN-Link 条目级预共享密钥）。
      *
      * <p>节点权重已全面废弃：所有节点权重由「趋势预测」策略的后台调度器
      * （{@code DynamicWeightScheduler}）每秒自动计算，不再接受用户静态输入。</p>
+     *
+     * <p>{@code psk} 仅 {@code YIANLINK} 协议使用（256 位 Base64，对端
+     * {@code yianlink.psk} 同值），其余协议为 null；配置回写（toTree）只在
+     * 非空时输出，避免污染其它协议条目。</p>
      */
-    public record UpstreamEntry(String address, String protocol) {
+    public record UpstreamEntry(String address, String protocol, String psk) {
         public UpstreamEntry {
             Objects.requireNonNull(address, "address");
             address = address.trim();
             protocol = protocol == null || protocol.isBlank()
                     ? "UDP" : protocol.trim().toUpperCase(Locale.ROOT);
+            psk = psk == null || psk.isBlank() ? null : psk.trim();
+        }
+
+        /** 两参形态：无条目级 PSK（UDP/TCP/DOT/DOH 场景）。 */
+        public UpstreamEntry(String address, String protocol) {
+            this(address, protocol, null);
         }
 
         /** 兼容旧签名：weight 已废弃并忽略，避免旧代码/旧配置文件编译或解析失败。 */
         public UpstreamEntry(String address, String protocol, int ignoredWeight) {
-            this(address, protocol);
+            this(address, protocol, null);
         }
 
         public static UpstreamEntry defaults() {
@@ -669,6 +679,10 @@ public record DnsConfig(
             Map<String, Object> node = new LinkedHashMap<>();
             node.put("address", entry.address());
             node.put("protocol", entry.protocol());
+            if (entry.psk() != null) {
+                // 仅 YIANLINK 条目会携带；非空回写保证 Web 保存后密钥不丢失
+                node.put("psk", entry.psk());
+            }
 
             upstreamNodes.add(node);
         }

@@ -69,9 +69,11 @@ final class ConfigMapping {
                     if (map.containsKey("weight")) {
                         System.err.println("[WARN] 上游手动权重已废弃，该字段将被忽略: " + address);
                     }
+                    Object psk = map.get("psk");
                     upstreams.add(new DnsConfig.UpstreamEntry(
                             String.valueOf(address),
-                            map.get("protocol") == null ? "UDP" : String.valueOf(map.get("protocol"))));
+                            map.get("protocol") == null ? "UDP" : String.valueOf(map.get("protocol")),
+                            psk == null ? null : String.valueOf(psk)));
                 } else if (item != null) {
                     upstreams.add(new DnsConfig.UpstreamEntry(String.valueOf(item), "UDP"));
                 }

@@ -61,6 +61,8 @@ class TrafficStatsControllerTest {
         persistence = SqlitePersistenceService.builder()
                 .dbFile(dir.resolve("board.db"))
                 .cleanupOnStartup(false)
+                // 关闭异步回填，用例在 seed 后显式触发同步回填，保证查询前桶就绪
+                .queryHourBackfillOnStartup(false)
                 .open();
         AuthService auth = new AuthService("admin", "admin");
         HttpRouter router = new HttpRouter(auth);
@@ -160,6 +162,8 @@ class TrafficStatsControllerTest {
         insertLog(now - HOUR, "2001:db8::1");
         insertLog(now - HOUR, "2001:db8::1");
         insertLog(now - HOUR, "10.0.0.2");
+        // 把 query_logs 明细聚合进 IP 小时桶（生产为后台回填；此处显式触发）
+        persistence.backfillQueryHourNow();
 
         JsonNode body = get("/api/v1/stats");
         JsonNode hourly = body.get("hourlyTraffic");

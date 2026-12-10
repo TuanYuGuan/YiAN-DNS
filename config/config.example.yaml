@@ -49,11 +49,15 @@ yianlink:                   # YiAN-Link 私有应用层传输（仅搬运加密 
 
 upstreams:                  # 上游 DNS
   - address: 223.5.5.5      # 阿里 DNS
-    protocol: UDP           # UDP / TCP / DOT / DOH（默认端口 53/53/853/443）
+    protocol: UDP           # UDP / TCP / DOT / DOH / YIANLINK（默认端口 53/53/853/443/6833；YIANLINK 条目需另配 psk）
   - address: 119.29.29.29   # 腾讯 DNSPod
     protocol: UDP
   - address: 1.1.1.1        # Cloudflare DoT
     protocol: DOT
+# YiAN-Link 私有加密上游示例（密钥按条目 psk 配置，与对端网关 yianlink.psk 同值）：
+#  - address: yianlink://192.0.2.5:6833
+#    protocol: YIANLINK
+#    psk: "<256 位 Base64 预共享密钥>"
 
 
 upstream:                   # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）

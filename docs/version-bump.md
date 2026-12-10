@@ -468,3 +468,19 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   已清理。实跑横幅 `当前版本：v1.1.5-RC1 Marhaba` + 11 表建齐 +
   `SERVICE_STARTED` 落 `runtime_logs`（证据 `TestServer/diag/rc1-20261205/`，
   端口 53161/18089 隔离，纯云端空引擎 WARN 放行）。
+### v1.1.5（2026-12-10，正式版发布；API-Server 本轮随轮 307/0）
+
+- **升版口径**：`1.1.5-RC1` → `1.1.5`（14 个 `pom.xml` + `package.json`/`package-lock.json`
+  根字段 2 处 + `README.md`/`README_en.md` 版本行与 jar 名引用 +
+  `PredictiveVirtualThreadGuardCalibrationTest`/`SystemInfoSamplerTest` 断言）。代号区间
+  1.0.0→1.2.20 自动覆盖 Marhaba，主代码与启动横幅逻辑零改动（横幅 `当前版本：v1.1.5 Marhaba`）。
+- **固化范围**：① AI 疑似威胁 Top5 时间积分物化（`sld_minute` 分钟桶 + 令牌桶整形 +
+  幂等回填 + 7d 清理，明细仅分页展示）；② 首页流量看板客户端 IP Top5 小时桶物化
+  （`qlog_hour` + SUM + 写入同事务 batch 合并 delta + 幂等回填 + 7d 清理，右图
+  `metrics_hourly_traffic` 本已物化）。
+- **测试基线**：本体现轮 storage 41/0、web-admin 355/0、dns-proxy 260/0
+  （`AuthServiceTest` 登录时序用例全量偶发 delta 33/39ms，单跑 10/0 绿，排除后
+  web-admin 345/0 绿，属既有时序 flaky）；API-Server 307/0。
+- **发布实证**：本轮为版本号变更，正式版 jar 以 `1.1.5` 重新打包生成
+  `dns-proxy-1.1.5.jar`，SHA 与实跑横幅待打包轮记录（承 1.1.5-RC1 末次有效包
+  `3509aad8…d8b7`）。

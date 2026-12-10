@@ -207,7 +207,7 @@
         <el-form-item label="上游 DNS 服务器">
           <div class="upstream-block">
             <div class="upstream-toolbar">
-              <span class="form-tip">支持 UDP / TCP / DOT / DOH；保存后立即生效，无需重启</span>
+              <span class="form-tip">支持 UDP / TCP / DOT / DOH / YIANLINK；保存后立即生效，无需重启</span>
               <div class="upstream-actions">
                 <el-button size="small" :loading="resettingUpstreams" @click="resetUpstreams">
                   重置上游状态
@@ -219,7 +219,7 @@
               <el-table-column label="地址" min-width="200">
                 <template #default="{ row }">
                   <el-input v-model="row.address"
-                            placeholder="223.5.5.5 / https://doh.pub/dns-query / tls://dot.pub" />
+                            placeholder="223.5.5.5 / https://doh.pub/dns-query / tls://dot.pub / yianlink://192.0.2.5:6833" />
                 </template>
               </el-table-column>
               <el-table-column label="协议" width="130">
@@ -227,6 +227,14 @@
                   <el-select v-model="row.protocol">
                     <el-option v-for="p in UPSTREAM_PROTOCOLS" :key="p" :label="p" :value="p" />
                   </el-select>
+                </template>
+              </el-table-column>
+              <el-table-column label="YiANLink 密钥" width="250">
+                <template #default="{ row }">
+                  <el-input v-if="row.protocol === 'YIANLINK'" v-model="row.psk"
+                            type="password" show-password
+                            placeholder="256 位 Base64 预共享密钥" />
+                  <span v-else class="form-tip">—</span>
                 </template>
               </el-table-column>
 
@@ -673,14 +681,15 @@ import {
 import { fetchLicenseStatus } from '../api/license.js'
 
 
-const UPSTREAM_PROTOCOLS = ['UDP', 'TCP', 'DOT', 'DOH']
+const UPSTREAM_PROTOCOLS = ['UDP', 'TCP', 'DOT', 'DOH', 'YIANLINK']
 
-// 地址前缀与协议允许的映射：DoH 用 https/doh，DoT 用 tls/dot，与后端 UpstreamAddressParser 保持一致
+// 地址前缀与协议允许的映射：DoH 用 https/doh，DoT 用 tls/dot，YiAN-Link 用 yianlink，与后端 UpstreamAddressParser 保持一致
 const UPSTREAM_SCHEMES = {
   UDP: ['udp'],
   TCP: ['tcp'],
   DOT: ['dot', 'tls'],
-  DOH: ['doh', 'https']
+  DOH: ['doh', 'https'],
+  YIANLINK: ['yianlink']
 }
 
 // 只校验「前缀与协议是否匹配」，端口/IPv6/路径解析仍以后端为准，避免两端口径漂移
@@ -1319,7 +1328,7 @@ function formatRetention(hours) {
 }
 
 function addUpstream() {
-  service.upstreams.push({ address: '', protocol: 'UDP' })
+  service.upstreams.push({ address: '', protocol: 'UDP', psk: '' })
 }
 
 function removeUpstream(index) {
@@ -1349,7 +1358,8 @@ async function loadAll() {
 
     service.upstreams = (cfg.upstreams || []).map(u => ({
       address: u.address ?? '',
-      protocol: String(u.protocol ?? 'UDP').toUpperCase()
+      protocol: String(u.protocol ?? 'UDP').toUpperCase(),
+      psk: u.psk ?? ''
     }))
     const strategy = String(cfg.upstream?.strategy ?? 'ROUND_ROBIN').toUpperCase()
     service.strategy = ['PARALLEL', 'TREND_PREDICTION'].includes(strategy)
@@ -1530,7 +1540,8 @@ async function saveService() {
     .filter(u => (u.address || '').trim().length > 0)
     .map(u => ({
       address: u.address.trim(),
-      protocol: String(u.protocol || 'UDP').toUpperCase()
+      protocol: String(u.protocol || 'UDP').toUpperCase(),
+      psk: String(u.psk || '').trim()
     }))
   if (upstreams.length === 0) {
     ElMessage.warning('至少需要添加一个上游 DNS 服务器')
@@ -1540,6 +1551,10 @@ async function saveService() {
     const problem = upstreamAddressProblem(upstream.address, upstream.protocol)
     if (problem) {
       ElMessage.warning(problem)
+      return
+    }
+    if (upstream.protocol === 'YIANLINK' && !isValidYianLinkPsk(upstream.psk)) {
+      ElMessage.warning('YIANLINK 上游必须配置 psk（256 位 Base64 预共享密钥）')
       return
     }
   }
@@ -1620,14 +1635,19 @@ function isValidYianLinkPsk(value) {
 }
 
 function generateYianLinkPsk() {
+  protocol.yianLinkPsk = randomYianLinkPsk()
+  ElMessage.success('已生成 256 位 PSK，请同步配置到客户端')
+}
+
+// 随机 256 位 Base64 PSK（仅服务端监听段「随机生成」使用；YIANLINK 上游条目只提供输入框，无生成入口）
+function randomYianLinkPsk() {
   const bytes = new Uint8Array(32)
   crypto.getRandomValues(bytes)
   let binary = ''
   for (const byte of bytes) {
     binary += String.fromCharCode(byte)
   }
-  protocol.yianLinkPsk = btoa(binary)
-  ElMessage.success('已生成 256 位 PSK，请同步配置到客户端')
+  return btoa(binary)
 }
 
 async function confirmClear(kind) {
@@ -2269,6 +2289,7 @@ onBeforeUnmount(stopSystemInfoPolling)
   align-items: center;
   gap: 8px;
 }
+
 .upstream-edit-table {
   width: 100%;
   min-width: 680px;

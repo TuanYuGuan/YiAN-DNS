@@ -1,16 +1,16 @@
 English | [简体中文](README.md) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki) | [Software Privacy Policy](https://www.yiancloud.com.cn/yiandns-rivacy)
 
-# 易安云网联DNS网关系统(YiANDNS) (v1.1.5-RC1 Marhaba)
+# 易安云网联DNS网关系统(YiANDNS) (v1.1.5 Marhaba)
 
 A production-grade DNS server: dual-stack UDP/TCP listeners, DoT/DoH/DoQ plus YiAN-Link encrypted transport, ad/tracker filtering, per-client group policies with Split DNS, frequency-aware dynamic-TTL caching, multi-upstream load balancing / trend prediction / parallel requests with circuit breaking and fail-safe degradation, query logging and home-page performance monitoring, a Web admin REST API, and ServiceLoader plugin extensions.
 
-- **Version**: v1.1.5-RC1 Marhaba
+- **Version**: v1.1.5 Marhaba
 - **Runtime**: JDK 21+ (built with `--release 21`)
 - **Layout**: Maven multi-module — 1 parent POM + 11 code modules, 12 reactor projects in total
 
 ## Release Codename
 
-- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.1.5-RC1 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.1.5-RC1` (spaces and quotes are not permitted in semantic versions).
+- Releases from **v1.0.0** through **v1.2.20** share the release codename **Marhaba**; the current version is `v1.1.5 Marhaba`. The codename is used for release presentation only (README, startup banner), while the Maven `pom` and manifest build version remain the plain semantic version `1.1.5` (spaces and quotes are not permitted in semantic versions).
 
 ---
 
@@ -41,7 +41,7 @@ We deeply understand that "trust" is the soul of network protocols. YiANDNS is c
 
 ### 1. Get the Release
 
-- If a Release is published: grab the prebuilt `dns-proxy-1.1.5-RC1.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If a Release is published: grab the prebuilt `dns-proxy-1.1.5.jar` from the **Releases** page on the project host (Gitee) — no local build required.
 - If no Release is out yet, or you need a custom build: follow "Building from Source" below.
 
 > `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.
@@ -50,7 +50,7 @@ We deeply understand that "trust" is the soul of network protocols. YiANDNS is c
 
 ```powershell
 # Start with the sample config (DNS on 0.0.0.0:53, Web admin on 127.0.0.1:8080)
-java -jar "dns-proxy\target\dns-proxy-1.1.5-RC1.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.1.5.jar" "config\config.example.yaml"
 
 # With no arguments, the launcher auto-detects config.yaml / config.yml / config.json
 # in the working directory; if none exist, it falls back to built-in defaults.
@@ -90,7 +90,7 @@ docker run -d --name yiandns \
   -v /opt/yiandns/data:/app/data \
   -v /opt/yiandns/config:/app/config \
   -v /opt/yiandns/TLS:/app/TLS \
-  yiandns/dns-proxy:1.1.5-RC1
+  yiandns/dns-proxy:1.1.5
 ```
 
 `data/` also holds `yiandns.db`, `license.json`, and other runtime state, so mounting it
@@ -105,7 +105,7 @@ Press `Ctrl+C` in the foreground to fire the shutdown hook: stop Web admin → D
 ## CLI & Exit Codes
 
 ```
-java -jar dns-proxy-1.1.5-RC1.jar [path/to/config]
+java -jar dns-proxy-1.1.5.jar [path/to/config]
 ```
 
 | Exit code | Constant | Meaning |
@@ -156,9 +156,12 @@ yianlink:            # YiAN-Link private encrypted transport (moves DNS payloads
   psk: ""             # 256-bit Base64 pre-shared key (32 bytes after decoding); required when enabled
 upstreams:           # Upstream DNS (at least one; node weights are computed automatically by Trend Prediction)
   - address: https://doh.pub/dns-query   # host / host:port / full URL (DoH may carry a path)
-    protocol: DOH            # UDP / TCP / DOT / DOH (default ports 53/53/853/443)
+    protocol: DOH            # UDP / TCP / DOT / DOH / YIANLINK (default ports 53/53/853/443/6833)
   - address: tls://dot.pub  # DoT may use tls://dot.pub (same as dot.pub:853)
     protocol: DOT            # the address scheme must match protocol, otherwise the entry is skipped with a warning
+  - address: yianlink://192.0.2.5:6833   # YiAN-Link private encrypted upstream (AES-256-GCM framed protocol, default port 6833)
+    protocol: YIANLINK       # per-entry pre-shared key via psk (must equal the peer gateway's yianlink.psk); validation fails when missing
+    psk: ""                  # 256-bit Base64 (32 bytes after decoding)
 upstream:            # Upstream query strategy (Settings → DNS Service → Upstream strategy; hot-reloadable)
   strategy: ROUND_ROBIN      # ROUND_ROBIN load balancing / TREND_PREDICTION trend prediction / PARALLEL parallel requests
   resetStateOnUpdate: false  # reset circuit-breaker and RTT state when saving config (false = keep as much as possible)
@@ -328,7 +331,7 @@ The `package` phase uses maven-shade-plugin in the `dns-proxy` module to produce
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.1.5-RC1
+Implementation-Version: 1.1.5
 ```
 
 ---
@@ -347,7 +350,7 @@ Implementation-Version: 1.1.5-RC1
 | storage-sqlite | SQLite persistence: auto-DDL for statistics/query_logs/audit_logs/error_logs/runtime_logs/slow_logs, bounded-queue async flush, time retention + hard row caps, restart recovery |
 | metrics | In-memory metrics registry (counters/latency/gauges) + home-page performance facade (QPS ring buffer, peak & lifetime, latency percentile histograms, failure classification, 12h hourly buckets) |
 | filter-engine | AdGuard-style rule parsing, blocklist/allowlist/rewrite matching, per-client-group filtering engine |
-| upstream-resolver | UDP/TCP/DoT/DoH upstream transports, load balancing / Trend Prediction (RTT cost-energy + SWRR) / parallel requests, circuit-breaker health checks |
+| upstream-resolver | UDP/TCP/DoT/DoH/YiAN-Link upstream transports, load balancing / Trend Prediction (RTT cost-energy + SWRR) / parallel requests, circuit-breaker health checks |
 | cache | Frequency-aware dynamic TTL cache (access-frequency TTL scaling, negative caching, stats; `-Ddns.cache.engine=caffeine` falls back to Caffeine W-TinyLFU) |
 | dns-proxy | UDP/TCP/DoT/DoH/DoQ/YiAN-Link proxy servers, query pipeline (filter → cache → Split DNS → upstream), main entry point |
 | web-admin | Web admin REST API (JDK HttpServer + virtual threads, PBKDF2 passwords, Bearer sessions), including home monitoring, comprehensive logs (audit/error/runtime/slow), rule management, DNS protocol and system settings |

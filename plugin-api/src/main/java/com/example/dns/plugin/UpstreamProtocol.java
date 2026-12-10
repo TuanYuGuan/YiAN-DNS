@@ -16,5 +16,7 @@ public enum UpstreamProtocol {
     UDP,
     TCP,
     DOT,
-    DOH
+    DOH,
+    /** YiAN-Link 私有加密传输上游（密钥不下发插件视图，仅地址与协议）。 */
+    YIANLINK
 }

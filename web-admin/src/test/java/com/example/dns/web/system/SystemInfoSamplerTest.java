@@ -82,7 +82,7 @@ class SystemInfoSamplerTest {
         assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.1.0-RC2"), "1.1.0-RC2 仍在代号区间");
         assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.1.5-Beta1"), "1.1.5-Beta1 仍在代号区间");
         assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.1.5-Beta2"), "1.1.5-Beta2 仍在代号区间");
-        assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.1.5-RC1"), "1.1.5-RC1 仍在代号区间");
+        assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.1.5"), "1.1.5 仍在代号区间");
         assertEquals("Marhaba", SystemInfoSampler.releaseCodename("1.2.20"));
         assertEquals("", SystemInfoSampler.releaseCodename("1.2.21"), "超出 1.0.0→1.2.20 区间无代号");
         assertEquals("", SystemInfoSampler.releaseCodename("2.0.0"));

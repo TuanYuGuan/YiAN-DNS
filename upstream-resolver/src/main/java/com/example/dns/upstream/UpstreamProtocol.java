@@ -16,5 +16,7 @@ public enum UpstreamProtocol {
     UDP,
     TCP,
     DOH,
-    DOT
+    DOT,
+    /** YiAN-Link 私有加密传输（TCP 帧协议，需条目级 psk，默认端口 6833）。 */
+    YIANLINK
 }

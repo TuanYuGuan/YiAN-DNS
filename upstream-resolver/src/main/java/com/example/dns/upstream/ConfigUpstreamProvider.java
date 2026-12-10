@@ -49,6 +49,7 @@ public final class ConfigUpstreamProvider implements DnsUpstreamProvider {
             case TCP -> com.example.dns.plugin.UpstreamProtocol.TCP;
             case DOT -> com.example.dns.plugin.UpstreamProtocol.DOT;
             case DOH -> com.example.dns.plugin.UpstreamProtocol.DOH;
+            case YIANLINK -> com.example.dns.plugin.UpstreamProtocol.YIANLINK;
 
         };
     }
@@ -65,7 +66,7 @@ public final class ConfigUpstreamProvider implements DnsUpstreamProvider {
 
     @Override
     public String getDescription() {
-        return "基于 UpstreamConfig 的上游服务器列表提供者（UDP/TCP/DoT/DoH）";
+        return "基于 UpstreamConfig 的上游服务器列表提供者（UDP/TCP/DoT/DoH/YiAN-Link）";
     }
 
     @Override

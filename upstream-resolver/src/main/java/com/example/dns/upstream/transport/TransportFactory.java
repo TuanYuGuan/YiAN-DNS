@@ -32,6 +32,7 @@ public final class TransportFactory {
             case TCP -> new TcpUpstreamTransport(resolve(endpoint));
             case DOT -> new DotUpstreamTransport(resolve(endpoint), endpoint.tlsServerName());
             case DOH -> new DohUpstreamTransport(endpoint);
+            case YIANLINK -> new YiANLinkUpstreamTransport(resolve(endpoint), endpoint.psk());
         };
     }
 

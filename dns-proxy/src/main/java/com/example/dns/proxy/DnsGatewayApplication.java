@@ -48,8 +48,8 @@ import com.example.dns.proxy.secure.DoTServer;
 import com.example.dns.proxy.secure.TlsMaterial;
 import com.example.dns.proxy.secure.TlsMaterialLoader;
 
-import com.example.dns.proxy.yianlink.YiANLinkCrypto;
 import com.example.dns.proxy.yianlink.YiANLinkServer;
+import com.example.dns.upstream.transport.YiANLinkCrypto;
 import com.example.dns.upstream.LoadBalanceStrategy;
 import com.example.dns.upstream.UpstreamAddressParser;
 import com.example.dns.upstream.UpstreamCandidate;
@@ -1963,9 +1963,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
         // 协议以配置项为准，scheme 仅用于推导默认端口与 DoH 路径（不再把整段 URL 当主机名）
         UpstreamAddressParser.Parsed parsed = UpstreamAddressParser.parse(entry.address(), protocol);
         String tlsServerName = protocol == UpstreamProtocol.DOT ? parsed.host() : null;
-        // 节点权重统一由「趋势预测」后台调度器计算，priority 固定 0
+        // 节点权重统一由「趋势预测」后台调度器计算，priority 固定 0；
+        // psk 仅 YIANLINK 使用（条目级），其余协议恒 null
         return new UpstreamEndpoint(parsed.host(), parsed.port(), protocol, 0, 0,
-                parsed.dohPath(), tlsServerName);
+                parsed.dohPath(), tlsServerName, entry.psk());
     }
 
     private FilterEngine buildFilterEngine(DnsConfig config, RuleService dynamicRules) {

@@ -39,13 +39,16 @@ public final class SqliteQueryLogStore implements QueryLogStore {
 
     private final SqliteStorage storage;
     private final QueryLogDao dao;
+    private final QueryHourAggregator queryHour;
     private final long retentionMillis;
     private final List<QueryLogEntry> buffer;
     private boolean closed;
 
-    SqliteQueryLogStore(SqliteStorage storage, QueryLogDao dao, long retentionMillis) {
+    SqliteQueryLogStore(SqliteStorage storage, QueryLogDao dao, QueryHourAggregator queryHour,
+                        long retentionMillis) {
         this.storage = storage;
         this.dao = dao;
+        this.queryHour = queryHour;
         this.retentionMillis = retentionMillis;
         this.buffer = new ArrayList<>(BATCH_THRESHOLD);
     }
@@ -98,7 +101,14 @@ public final class SqliteQueryLogStore implements QueryLogStore {
     public synchronized void clear() throws IOException {
         buffer.clear();
         try {
-            storage.executeWrite(dao::clear);
+            // 同事务清空 query_logs 与 IP 小时桶，避免清表后旧 Top5 残留
+            storage.executeWrite(connection -> {
+                int removed = dao.clear(connection);
+                if (queryHour != null) {
+                    queryHour.clearInTransaction(connection);
+                }
+                return removed;
+            });
         } catch (SQLException | RuntimeException e) {
             throw new IOException("SQLite 查询日志清空失败: " + e.getMessage(), e);
         }

@@ -24,6 +24,7 @@ import com.example.dns.storage.QueryLogReason;
 import com.example.dns.storage.RuntimeLogRecord;
 import com.example.dns.storage.SlowLogRecord;
 import com.example.dns.storage.SqlitePersistenceService;
+import com.example.dns.storage.TopStatItem;
 import com.example.dns.storage.UnifiedLogRow;
 import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.dto.ApiError;
@@ -92,6 +93,8 @@ public final class LogQueryController {
      * COUNT 必须携带时间范围约束（百万行级无条件全表 COUNT 是明确禁止的雷区）。
      */
     static final long DASHBOARD_DEFAULT_WINDOW_MS = 3_600_000L;
+    /** AI 疑似威胁 Top 排行图条数：需求固定 Top5。 */
+    static final int TOP_STATS_LIMIT = 5;
 
     private final SqlitePersistenceService persistence;
     private final AuthService auth;
@@ -119,6 +122,8 @@ public final class LogQueryController {
     public void register(HttpRouter router) {
         // 显式路由优先于模板：/api/v1/logs/settings 不会被 {type} 捕获
         router.get("/api/v1/logs", this::dashboard);
+        // AI 疑似威胁 Top5 聚合（段数 5，与单段模板 /api/v1/logs/{type} 不冲突，精确路由优先）
+        router.get("/api/v1/logs/ai_dga/top_stats", this::aiDgaTopStats);
         router.get("/api/v1/logs/settings", this::settings);
         router.put("/api/v1/logs/settings", this::updateSettings);
         router.template("GET", "/api/v1/logs/{type}", this::list);
@@ -236,6 +241,63 @@ public final class LogQueryController {
         }
         HttpRouter.respondJson(exchange, 200, new PageResult<>(
                 total, rows, logQuery.limit(), logQuery.offset(), type));
+    }
+
+    /**
+     * AI 疑似威胁 Top5 聚合（{@code GET /api/v1/logs/ai_dga/top_stats}）。
+     *
+     * <p>供页面顶部双卡排行图消费：返回时间窗内 {@code topDomains}（被判定为 AI 疑似
+     * 威胁的二级域名 Top5）与 {@code topIps}（客户端 IP Top5）。</p>
+     *
+     * <p><b>性能红线</b>：{@code from}/{@code to} 为 <b>强制必传</b>（缺失/非法直接 400），
+     * 杜绝无条件全表聚合；域名侧在写入时已预计算二级域名列 {@code sld}，此处仅
+     * {@code GROUP BY ... ORDER BY COUNT(*) DESC LIMIT 5} 物理聚合，不回内存排序。</p>
+     */
+    private void aiDgaTopStats(HttpExchange exchange, Map<String, String> query) throws Exception {
+        if (persistence == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
+                    "SQLite 持久化未启用，无可聚合日志"));
+            return;
+        }
+        String rawFrom = query.get("from");
+        String rawTo = query.get("to");
+        if (rawFrom == null || rawFrom.isBlank() || rawTo == null || rawTo.isBlank()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("TIME_RANGE_REQUIRED",
+                    "必须指定 from 与 to 时间范围（epoch 毫秒），禁止无时间限制的全表聚合"));
+            return;
+        }
+        long from;
+        long to;
+        try {
+            from = Long.parseLong(rawFrom.trim());
+            to = Long.parseLong(rawTo.trim());
+        } catch (NumberFormatException e) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_TIME_RANGE",
+                    "from/to 必须是整数毫秒时间戳"));
+            return;
+        }
+        if (from < 0L || to <= 0L || from > to) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_TIME_RANGE",
+                    "from/to 非法或时间倒挂（需 0 <= from <= to）"));
+            return;
+        }
+        List<TopStatItem> topDomains;
+        List<TopStatItem> topIps;
+        try {
+            // 只读「对象 × 分钟」物化桶做 SUM（时间积分），绝不扫 ai_dga_logs 明细
+            topDomains = persistence.sldMinute().topDomains(from, to, TOP_STATS_LIMIT);
+            topIps = persistence.sldMinute().topClientIps(from, to, TOP_STATS_LIMIT);
+        } catch (SQLException e) {
+            HttpRouter.respondJson(exchange, 500, ApiError.of("TOP_STATS_FAILED",
+                    "Top5 聚合失败: " + e.getMessage()));
+            return;
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("from", from);
+        body.put("to", to);
+        body.put("topDomains", topDomains);
+        body.put("topIps", topIps);
+        HttpRouter.respondJson(exchange, 200, body);
     }
 
     /**

@@ -32,6 +32,27 @@ export function fetchLogs(type, params = {}) {
 }
 
 /**
+ * AI 疑似威胁 Top5 聚合（GET /api/v1/logs/ai_dga/top_stats）。
+ *
+ * <p>返回时间窗内「被判定为 AI 疑似威胁」的二级域名 Top5 与客户端 IP Top5，
+ * 供「AI 疑似威胁」页签顶部双卡横向条形图消费。from/to 为强制必传（后端缺失/非法 400），
+ * 域名侧聚合口径为标准 eTLD+1（如 a.b.com.cn → b.com.cn）。</p>
+ *
+ * @param {object} params 查询参数
+ * @param {number} params.from 起始时间（epoch 毫秒，必传）
+ * @param {number} params.to 结束时间（epoch 毫秒，必传）
+ * @returns {Promise<{from:number,to:number,
+ *   topDomains:Array<{name:string,value:number}>,
+ *   topIps:Array<{name:string,value:number}>}>}
+ */
+export function fetchAiDgaTopStats(params = {}) {
+  const query = new URLSearchParams()
+  if (params.from) query.set('from', String(params.from))
+  if (params.to) query.set('to', String(params.to))
+  return request(`/api/v1/logs/ai_dga/top_stats?${query.toString()}`)
+}
+
+/**
  * 查询日志（原「日志看板」）物理分页查询（GET /api/v1/logs，服务端 LIMIT/OFFSET，绝不全量返回）。
  *
  * <p>看板正文口径为解析日志流：{@code params.type='query'}（早期「查询日志」页面的

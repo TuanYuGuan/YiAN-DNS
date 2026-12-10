@@ -32,12 +32,25 @@ import java.util.Map;
 public final class AiDgaLogDao {
 
     private static final String INSERT_SQL =
-            "INSERT INTO ai_dga_logs (timestamp, client_ip, domain, probability)"
-                    + " VALUES (?,?,?,?)";
+            "INSERT INTO ai_dga_logs (timestamp, client_ip, domain, sld, probability)"
+                    + " VALUES (?,?,?,?,?)";
     private static final String SELECT_COLUMNS =
             "SELECT timestamp, client_ip, domain, probability FROM ai_dga_logs";
 
+    private final SldMinuteAggregator sldMinute;
+
+    /** 兼容构造：不物化分钟桶（仅明细；测试/诊断用）。 */
     AiDgaLogDao() {
+        this(null);
+    }
+
+    /**
+     * 生产构造：明细落盘事务内同步物化分钟桶（令牌桶整形）。
+     *
+     * @param sldMinute 分钟桶聚合器；null 时跳过物化
+     */
+    AiDgaLogDao(SldMinuteAggregator sldMinute) {
+        this.sldMinute = sldMinute;
     }
 
     /**
@@ -62,7 +75,10 @@ public final class AiDgaLogDao {
                 ps.setLong(1, record.timestampEpochMs());
                 ps.setString(2, record.clientIp());
                 ps.setString(3, record.domain());
-                ps.setDouble(4, record.probability());
+                // 写入时预计算二级域名（eTLD+1），把 O(n²) 的查询期后缀解析挪到一次性的写路径，
+                // 使 Top5 聚合退化为纯 GROUP BY 索引扫描（海量数据毫秒级）。
+                ps.setString(4, DomainSld.sld(record.domain()));
+                ps.setDouble(5, record.probability());
                 ps.addBatch();
                 bound++;
             }
@@ -70,6 +86,10 @@ public final class AiDgaLogDao {
                 return 0;
             }
             ps.executeBatch();
+            if (sldMinute != null) {
+                // 同一事务内物化分钟桶：与明细插入原子提交；令牌桶限流只丢物化桶、不丢明细
+                sldMinute.accumulateBatch(connection, records);
+            }
             return bound;
         }
     }
@@ -163,6 +183,7 @@ public final class AiDgaLogDao {
     }
 
     /**
+
      * 删除时间早于阈值的记录。
      *
      * @param connection    事务内连接

@@ -24,7 +24,8 @@ import java.util.regex.Pattern;
  */
 public final class ConfigValidator {
 
-    private static final Set<String> ALLOWED_PROTOCOLS = Set.of("UDP", "TCP", "DOT", "DOH");
+    private static final Set<String> ALLOWED_PROTOCOLS =
+            Set.of("UDP", "TCP", "DOT", "DOH", "YIANLINK");
 
     private static final Pattern DOH_PATH_PATTERN = Pattern.compile("^/[a-zA-Z0-9_\\-/]*$");
 
@@ -55,20 +56,8 @@ public final class ConfigValidator {
             return;
         }
         validatePort("yianlink.port", link.port(), false, errors);
-        if (link.psk().isBlank()) {
-            errors.add(new ConfigError("yianlink.psk",
-                    "启用 YiAN-Link 时必须配置 256 位 Base64 预共享密钥"));
-        } else {
-            try {
-                byte[] raw = java.util.Base64.getDecoder().decode(link.psk());
-                if (raw.length != 32) {
-                    errors.add(new ConfigError("yianlink.psk",
-                            "PSK 必须为 256 位（Base64 解码后 32 字节），当前 " + raw.length * 8 + " 位"));
-                }
-            } catch (IllegalArgumentException e) {
-                errors.add(new ConfigError("yianlink.psk", "PSK 不是合法的 Base64 文本"));
-            }
-        }
+        validatePsk("yianlink.psk", link.psk(),
+                "启用 YiAN-Link 时必须配置 256 位 Base64 预共享密钥", errors);
         DnsConfig.ServerConfig server = config.server();
         if (server.tcpPort() > 0 && link.port() == server.tcpPort()) {
             errors.add(new ConfigError("yianlink.port",
@@ -158,9 +147,35 @@ public final class ConfigValidator {
                 errors.add(new ConfigError(base + ".protocol", "不支持 HTTP 明文上游"));
             } else if (!ALLOWED_PROTOCOLS.contains(entry.protocol())) {
                 errors.add(new ConfigError(base + ".protocol",
-                        "不支持的协议: " + entry.protocol() + "（允许 UDP/TCP/DOT/DOH）"));
+                        "不支持的协议: " + entry.protocol() + "（允许 UDP/TCP/DOT/DOH/YIANLINK）"));
             }
+            // YIANLINK 上游必须携带条目级 psk（编解码与对端监听密钥同值校验）
+            if ("YIANLINK".equals(entry.protocol())) {
+                validatePsk(base + ".psk", entry.psk(),
+                        "YIANLINK 上游必须配置 psk（256 位 Base64 预共享密钥）", errors);
+            }
+        }
+    }
 
+    /**
+     * PSK 文本校验：非空 + Base64 可解码 + 解码后恰为 32 字节（256 位）。
+     * 供服务端 {@code yianlink.psk} 与上游条目 {@code upstreams[i].psk} 两处共用；
+     * 空值提示语由调用方按场景传入，其余两条错误文案两场景一致。
+     */
+    private static void validatePsk(String path, String psk, String blankHint,
+                                    List<ConfigError> errors) {
+        if (psk == null || psk.isBlank()) {
+            errors.add(new ConfigError(path, blankHint));
+            return;
+        }
+        try {
+            byte[] raw = java.util.Base64.getDecoder().decode(psk);
+            if (raw.length != 32) {
+                errors.add(new ConfigError(path,
+                        "PSK 必须为 256 位（Base64 解码后 32 字节），当前 " + raw.length * 8 + " 位"));
+            }
+        } catch (IllegalArgumentException e) {
+            errors.add(new ConfigError(path, "PSK 不是合法的 Base64 文本"));
         }
     }
 
