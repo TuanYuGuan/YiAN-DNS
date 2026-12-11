@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
+
 /**
  * 运行时状态采样器：仅使用 JDK 自带的 java.lang.management 实现，不引入任何第三方库。
  * <ul>
@@ -336,9 +337,49 @@ public final class SystemInfoSampler {
     }
 
     /**
+     * GC 名称标准化映射（后端唯一展示出口）：
+     * 先对原始名称做 {@code toLowerCase()} 匹配已知策略，命中即返回固定标准串，
+     * 严禁对原串整体 {@code toUpperCase()}（否则 "zgc" 可能被拼成 "ZGCGC"）；
+     * 未命中才走兜底——仅将 {@code gc} 全局替换为 {@code GC} 并保证首字母大写。
+     */
+    static String standardizeGcName(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            return "Unknown GC";
+        }
+        String key = rawName.trim().toLowerCase(Locale.ROOT);
+        // OpenJ9：partial gc 与 balanced 同属 Balanced 策略族
+        if (key.contains("partial gc") || key.contains("balanced")) {
+            return "OpenJ9 Balanced GC";
+        }
+        if (key.contains("metronome")) {
+            return "Metronome GC";
+        }
+        if (key.contains("gencon")) {
+            return "Gencon GC";
+        }
+        // HotSpot
+        if (key.contains("g1 young generation")) {
+            return "G1 GC";
+        }
+        if (key.contains("zgc")) {
+            return "ZGC";
+        }
+        if (key.contains("shenandoah")) {
+            return "Shenandoah GC";
+        }
+        if (key.contains("parallel scavenge") || key.contains("ps scavenge")) {
+            return "Parallel GC";
+        }
+        // 兜底：仅 gc → GC 全局替换 + 首字母大写，保留原串其余大小写形态
+        String replaced = rawName.trim().replaceAll("(?i)gc", "GC");
+        return Character.toUpperCase(replaced.charAt(0)) + replaced.substring(1);
+    }
+
+    /**
      * 从 GC Bean 名称解析人类可读策略名（优先级从高到低）：
      * OpenJ9 特异词（gencon/balanced/metronome）→ HotSpot 特异词（ZGC/Shenandoah/G1/CMS/Parallel/Serial）
-     * → OpenJ9 gencon 双 Bean 形态（Scavenge+Compact）→ nursery 池红线回落 "Gencon" → 首个 Bean 名 → Unknown GC。
+     * → OpenJ9 gencon 双 Bean 形态（Scavenge+Compact）→ nursery 池红线回落 "Gencon GC" → 首个 Bean 名 → Unknown GC。
+     * <p>所有返回值均经 {@link #standardizeGcName(String)} 输出标准展示名。</p>
      */
     static String resolveGcStrategy(List<GcBeanStat> gcBeans, boolean nurseryPool) {
         StringBuilder joined = new StringBuilder();
@@ -352,53 +393,53 @@ public final class SystemInfoSampler {
 
         // OpenJ9：GC Bean 名即策略，没有 Young/Old 关键字
         if (names.contains("metronome")) {
-            return "Metronome";
+            return standardizeGcName("metronome");
         }
-        if (names.contains("balanced")) {
-            return "Balanced";
+        if (names.contains("partial gc") || names.contains("balanced")) {
+            return standardizeGcName("partial gc");
         }
         if (names.contains("gencon")) {
-            return "Gencon";
+            return standardizeGcName("gencon");
         }
         if (names.contains("optthruput") || names.contains("thruput")) {
-            return "Optthruput";
+            return standardizeGcName("optthruput");
         }
         // HotSpot 非分代：ZGC / Shenandoah（Bean 名不带分代字样）
         if (names.contains("zgc")) {
-            return "ZGC";
+            return standardizeGcName("zgc");
         }
         if (names.contains("shenandoah")) {
-            return "Shenandoah";
+            return standardizeGcName("shenandoah");
         }
         // HotSpot 分代：G1（"G1 Young Generation" / "G1 Old Generation"）
         if (names.contains("g1")) {
-            return "G1GC";
+            return standardizeGcName("g1 young generation");
         }
-        // HotSpot：CMS（ConcurrentMarkSweep 老年代 + ParNew 新生代）
+        // HotSpot：CMS（ConcurrentMarkSweep 老年代 + ParNew 新生代）——映射表未列，保留既有标准名
         if (names.contains("concurrentmarksweep") || names.contains("cms") || names.contains("parnew")) {
             return "CMS";
         }
         // HotSpot Parallel：PS Scavenge + PS MarkSweep（名称不含 "parallel" 字样，须按 PS 前缀匹配）
         if (names.contains("ps scavenge") || names.contains("ps marksweep") || names.contains("parallel")) {
-            return "Parallel GC";
+            return standardizeGcName("parallel scavenge");
         }
-        // HotSpot Serial：Copy + MarkSweep
+        // HotSpot Serial：Copy + MarkSweep——映射表未列，保留既有标准名
         if (names.contains("copy") && names.contains("marksweep")) {
             return "Serial GC";
         }
         // OpenJ9 gencon 双 Bean 形态：Scavenge + Compact（均无 Young/Old 关键字）
         if (names.contains("scavenge") && names.contains("compact")) {
-            return "Gencon";
+            return standardizeGcName("gencon");
         }
         // 红线回落：Memory Pool 含 nursery/scavenge → Gencon
         if (nurseryPool) {
-            return "Gencon";
+            return standardizeGcName("gencon");
         }
-        // 兜底：取首个非空 Bean 名，否则 Unknown GC
+        // 兜底：取首个非空 Bean 名并标准化，否则 Unknown GC
         for (GcBeanStat bean : gcBeans) {
             String name = bean.name();
             if (name != null && !name.isBlank()) {
-                return name.trim();
+                return standardizeGcName(name);
             }
         }
         return "Unknown GC";

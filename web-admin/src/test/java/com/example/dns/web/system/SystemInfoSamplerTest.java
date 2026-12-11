@@ -107,7 +107,7 @@ class SystemInfoSamplerTest {
 
     /**
      * 核心场景：模拟 OpenJ9 gencon —— GC Bean 名 "gencon" 没有 Young/Old 关键字，
-     * 必须靠 Memory Pool 的 "nursery" 判定为分代，策略名提取为 Gencon。
+     * 必须靠 Memory Pool 的 "nursery" 判定为分代，策略名标准化为 Gencon GC。
      */
     @Test
     void openJ9GenconWithNurseryPoolClassifiedAsGenerational() {
@@ -116,7 +116,7 @@ class SystemInfoSamplerTest {
         var result = SystemInfoSampler.classifyGc(beans, poolNames);
 
         assertTrue(result.isGenerational(), "OpenJ9 gencon + nursery 池必须识别为分代");
-        assertEquals("Gencon", result.gcStrategy());
+        assertEquals("Gencon GC", result.gcStrategy());
         assertEquals(135, result.totalCount());
         assertEquals(3400, result.totalTimeMs());
         assertEquals(0, result.youngCount(), "单 Bean 形态无分代计数数据源，young 退化为 0");
@@ -133,7 +133,7 @@ class SystemInfoSamplerTest {
         var result = SystemInfoSampler.classifyGc(beans, List.of("nursery", "tenured"));
 
         assertTrue(result.isGenerational());
-        assertEquals("Gencon", result.gcStrategy());
+        assertEquals("Gencon GC", result.gcStrategy());
         assertEquals(120, result.youngCount(), "Scavenge 归 young");
         assertEquals(2100, result.youngTimeMs());
         assertEquals(15, result.oldCount(), "Compact 归 old");
@@ -149,7 +149,7 @@ class SystemInfoSamplerTest {
         var result = SystemInfoSampler.classifyGc(beans, List.of("balanced heap"));
 
         assertFalse(result.isGenerational(), "Balanced 无 nursery 池应为非分代");
-        assertEquals("Balanced", result.gcStrategy());
+        assertEquals("OpenJ9 Balanced GC", result.gcStrategy());
         assertEquals(40, result.totalCount());
         assertEquals(800, result.totalTimeMs());
         assertEquals(0, result.youngCount());
@@ -171,7 +171,7 @@ class SystemInfoSamplerTest {
         assertEquals(0, result.youngCount());
     }
 
-    /** HotSpot G1：GC Bean 名含 Young/Old → 分代 + G1GC，按 Bean 名分桶。 */
+    /** HotSpot G1：GC Bean 名含 Young/Old → 分代 + G1 GC，按 Bean 名分桶。 */
     @Test
     void hotSpotG1ClassifiedAsGenerationalByYoungOldNames() {
         var beans = List.of(
@@ -180,7 +180,7 @@ class SystemInfoSamplerTest {
         var result = SystemInfoSampler.classifyGc(beans, List.of("G1 Eden Space", "G1 Old Gen"));
 
         assertTrue(result.isGenerational(), "G1 Young/Old Bean 名必须识别为分代");
-        assertEquals("G1GC", result.gcStrategy());
+        assertEquals("G1 GC", result.gcStrategy());
         assertEquals(100, result.youngCount());
         assertEquals(500, result.youngTimeMs());
         assertEquals(5, result.oldCount());
@@ -231,5 +231,46 @@ class SystemInfoSamplerTest {
         } else if (vmName.contains("hotspot") || vmName.contains("openjdk") || vmName.contains("server vm")) {
             assertEquals("OpenJDK", vendor, "HotSpot 运行时应识别为 OpenJDK");
         }
+    }
+
+    // ==================== GC 名称标准化映射（后端统一出口） ====================
+
+    @Test
+    void standardizeGcNameMapsHotSpotStrategies() {
+        assertEquals("G1 GC", SystemInfoSampler.standardizeGcName("g1 young generation"));
+        assertEquals("G1 GC", SystemInfoSampler.standardizeGcName("G1 Young Generation"), "匹配忽略大小写");
+        assertEquals("ZGC", SystemInfoSampler.standardizeGcName("zgc"));
+        assertEquals("ZGC", SystemInfoSampler.standardizeGcName("ZGC Cycles"));
+        assertEquals("Shenandoah GC", SystemInfoSampler.standardizeGcName("shenandoah"));
+        assertEquals("Shenandoah GC", SystemInfoSampler.standardizeGcName("Shenandoah Pauses"));
+        assertEquals("Parallel GC", SystemInfoSampler.standardizeGcName("parallel scavenge"));
+        assertEquals("Parallel GC", SystemInfoSampler.standardizeGcName("PS Scavenge"));
+    }
+
+    @Test
+    void standardizeGcNameMapsOpenJ9Strategies() {
+        assertEquals("OpenJ9 Balanced GC", SystemInfoSampler.standardizeGcName("partial gc"));
+        assertEquals("OpenJ9 Balanced GC", SystemInfoSampler.standardizeGcName("balanced"));
+        assertEquals("Gencon GC", SystemInfoSampler.standardizeGcName("gencon"));
+        assertEquals("Metronome GC", SystemInfoSampler.standardizeGcName("metronome"));
+    }
+
+    /** 兜底：仅 gc → GC 全局替换 + 首字母大写，且已标准名不得二次膨胀（"ZGC" ≠ "ZGCGC"）。 */
+    @Test
+    void standardizeGcNameFallbackReplacesGcAndCapitalizesWithoutDoubling() {
+        assertEquals("Parallel GC", SystemInfoSampler.standardizeGcName("parallel gc"));
+        assertEquals("Unsupported GC", SystemInfoSampler.standardizeGcName("unsupported gc"));
+        assertEquals("Epsilon", SystemInfoSampler.standardizeGcName("epsilon"));
+        assertEquals("ZGC", SystemInfoSampler.standardizeGcName("ZGC"));
+        assertEquals("Unknown GC", SystemInfoSampler.standardizeGcName(null), "空值回落兜底名称");
+        assertEquals("Unknown GC", SystemInfoSampler.standardizeGcName("   "), "空白回落兜底名称");
+    }
+
+    /** 兜底分支（无任何已识别关键字）返回的裸 Bean 名同样必须经过标准化。 */
+    @Test
+    void fallbackGcStrategyIsStandardized() {
+        var result = SystemInfoSampler.classifyGc(
+                List.of(new SystemInfoSampler.GcBeanStat("epsilon", 1, 2)), List.of());
+        assertEquals("Epsilon", result.gcStrategy());
     }
 }
