@@ -41,7 +41,7 @@ We deeply understand that "trust" is the soul of network protocols. YiANDNS is c
 
 ### 1. Get the Release
 
-- If a Release is published: grab the prebuilt `dns-proxy-1.1.5.jar` from the **Releases** page on the project host (Gitee) — no local build required.
+- If a Release is published: grab the prebuilt `dns-proxy-1.1.5.jar` from the **Releases** page on the project host (AtomGit) — no local build required.
 - If no Release is out yet, or you need a custom build: follow "Building from Source" below.
 
 > `.gitignore` excludes `target/` and `*.jar`; build artifacts never ship with the source. After `git clone`, build it yourself to produce the executable jar.

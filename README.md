@@ -42,7 +42,7 @@ YiANDNS 坚信，底层网络基础设施的演进离不开真实环境的数据
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（Gitee）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.1.5.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（AtomGit）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.1.5.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
