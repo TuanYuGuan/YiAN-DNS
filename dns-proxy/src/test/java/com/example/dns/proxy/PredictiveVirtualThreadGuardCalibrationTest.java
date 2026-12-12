@@ -229,6 +229,14 @@ class PredictiveVirtualThreadGuardCalibrationTest {
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.5"));
         assertEquals("Your name lit up my world.",
                 DnsGatewayApplication.releaseTagline("1.1.5"));
+        // 主干开发版本（1.2.0-SNAPSHOT）与 LTS 维护线（1.1.5-LTS.x）代号覆盖断言；
+        // 区间判定取首个 '-' 前的 core，SNAPSHOT/LTS 后缀均不影响代号判定。
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.2.0-SNAPSHOT"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.2.0-SNAPSHOT"));
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.5-LTS.0"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.1.5-LTS.0"));
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.0.4-Beta1"));
     }
 }
