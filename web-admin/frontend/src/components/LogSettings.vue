@@ -1,7 +1,7 @@
 <template>
-  <div class="log-panel">
+  <div class="page-wrapper log-panel">
     <div class="log-head">
-      <div class="section-title">综合日志</div>
+      <div class="section-title page-title">综合日志</div>
       <div class="head-actions">
         <el-tag type="success" size="small" effect="plain">
           错误阈值 {{ settings.errorLogThreshold }}
@@ -156,98 +156,15 @@
                        layout="total, prev, pager, next, jumper"
                        @current-change="changePage" />
       </el-tab-pane>
-      <!-- Tab 5：AI 疑似威胁（DGA 观察模式：模型置信概率超阈值的查询，仅观察落盘、绝不拦截） -->
-      <el-tab-pane label="AI 疑似威胁" name="ai_dga">
-        <!-- 顶部双卡排行：二级域名 Top5（紫/红渐变）+ 客户端 IP Top5（橙/黄渐变） -->
-        <div class="ai-top-stats">
-          <el-card shadow="never" class="ai-stat-card">
-            <template #header>
-              <span class="ai-stat-title">被拦截最多的二级域名 Top5</span>
-            </template>
-            <div class="ai-stat-body">
-              <div ref="aiDomainRef" class="ai-stat-chart" />
-              <p v-if="aiDomainEmpty" class="ai-stat-empty">该时间范围内暂无数据</p>
-            </div>
-          </el-card>
-          <el-card shadow="never" class="ai-stat-card">
-            <template #header>
-              <span class="ai-stat-title">被拦截最多的客户端 IP Top5</span>
-            </template>
-            <div class="ai-stat-body">
-              <div ref="aiIpRef" class="ai-stat-chart" />
-              <p v-if="aiIpEmpty" class="ai-stat-empty">该时间范围内暂无数据</p>
-            </div>
-          </el-card>
-        </div>
-        <div class="log-toolbar">
-          <el-select v-model="rangeKey" class="range-select" @change="changeRange">
-            <el-option v-for="option in RANGE_OPTIONS" :key="option.value"
-                       :label="option.label" :value="option.value" />
-          </el-select>
-          <el-input v-model="keyword" class="search-input" clearable
-                    placeholder="客户端 IP / 查询域名"
-                    @keyup.enter="search" />
-          <el-button type="primary" :loading="loading" @click="search">查询</el-button>
-          <span class="toolbar-hint">共 {{ total }} 条 · 每页 {{ PAGE_SIZE }} 条 · 观察模式（不拦截）</span>
-        </div>
-        <el-table v-loading="loading" :data="rows" size="small" border stripe
-                  class="log-table" empty-text="该时间范围内暂无 AI 疑似威胁">
-          <el-table-column label="时间" width="180">
-            <template #default="{ row }">{{ formatTime(row.timestamp) }}</template>
-          </el-table-column>
-          <el-table-column prop="clientIp" label="客户端 IP" width="180" show-overflow-tooltip />
-          <el-table-column prop="domain" label="查询域名" min-width="280" show-overflow-tooltip />
-          <el-table-column label="AI 置信概率" width="240">
-            <template #default="{ row }">
-              <div class="ai-prob-cell">
-                <el-progress :percentage="probabilityPercent(row.probability)"
-                             :stroke-width="12" :color="probabilityColor(row.probability)"
-                             :show-text="false" class="ai-prob-bar" />
-                <el-tag type="warning" size="small" effect="plain" class="ai-prob-tag">
-                  {{ probabilityText(row.probability) }}
-                </el-tag>
-              </div>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="90" fixed="right">
-            <template #default="{ row }">
-              <el-button link type="primary" size="small" @click="openAiDetail(row)">详情</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-        <el-pagination class="log-pagination" background :total="total"
-                       :page-size="PAGE_SIZE" :current-page="page"
-                       layout="total, prev, pager, next, jumper"
-                       @current-change="changePage" />
-      </el-tab-pane>
     </el-tabs>
 
-    <!-- AI 疑似威胁详情抽屉（紫色系，与黑名单红色区分；明确标注"仅观察不拦截"） -->
-    <el-drawer v-model="aiDetailVisible" title="AI 疑似威胁详情" size="40%">
-      <el-descriptions :column="1" border size="small">
-        <el-descriptions-item label="判定时间">{{ formatTime(aiDetailRow?.timestamp) }}</el-descriptions-item>
-        <el-descriptions-item label="客户端 IP">{{ aiDetailRow?.clientIp || '-' }}</el-descriptions-item>
-        <el-descriptions-item label="查询域名">{{ aiDetailRow?.domain || '-' }}</el-descriptions-item>
-        <el-descriptions-item label="AI 置信概率">
-          <el-tag type="warning" effect="dark">{{ probabilityText(aiDetailRow?.probability) }}</el-tag>
-        </el-descriptions-item>
-        <el-descriptions-item label="处置说明">观察模式：仅记录，不拦截、不修改 DNS 响应</el-descriptions-item>
-      </el-descriptions>
-    </el-drawer>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-// ECharts 按需引入：仅注册本区块使用的图表/组件/渲染器，禁止全量 import * as echarts
-import * as echarts from 'echarts/core'
-import { BarChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent } from 'echarts/components'
-import { CanvasRenderer } from 'echarts/renderers'
-import { fetchAiDgaTopStats, fetchLogs, fetchLogSettings, saveLogSettings } from '../api/logs.js'
-
-echarts.use([BarChart, GridComponent, TooltipComponent, CanvasRenderer])
+import { fetchLogs, fetchLogSettings, saveLogSettings } from '../api/logs.js'
 
 /** 每页固定 50 条：后端分页，禁止一次性加载整表。 */
 const PAGE_SIZE = 50
@@ -270,18 +187,6 @@ const rows = ref([])
 const total = ref(0)
 const loading = ref(false)
 const savingSettings = ref(false)
-/** AI 疑似威胁详情抽屉状态。 */
-const aiDetailVisible = ref(false)
-const aiDetailRow = ref(null)
-
-/** AI 疑似威胁 Top5 双卡：ECharts 实例引用与空态标记。 */
-const aiDomainRef = ref(null)
-const aiIpRef = ref(null)
-const aiDomainEmpty = ref(false)
-const aiIpEmpty = ref(false)
-let aiDomainChart = null
-let aiIpChart = null
-
 const errorThreshold = ref('WARN')
 const slowThresholdMs = ref(500)
 const settings = reactive({
@@ -304,35 +209,6 @@ function formatTime(timestamp) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '-'
   return date.toLocaleString('zh-CN', { hour12: false })
-}
-
-/** AI 概率 → 进度条百分比（0~100 整数）；null/空值按 0（Number(null)===0 陷阱显式拦截）。 */
-function probabilityPercent(probability) {
-  if (probability === null || probability === undefined || probability === '') return 0
-  const value = Number(probability)
-  if (!Number.isFinite(value)) return 0
-  return Math.max(0, Math.min(100, Math.round(value * 100)))
-}
-
-/** AI 概率 → 文案（保留 1 位小数百分比）；null/空值返回 "-"，不得伪装成 0.0%。 */
-function probabilityText(probability) {
-  if (probability === null || probability === undefined || probability === '') return '-'
-  const value = Number(probability)
-  if (!Number.isFinite(value)) return '-'
-  return `${(value * 100).toFixed(1)}%`
-}
-
-/** AI 概率 → 进度条颜色：高置信紫、次高橙，区别于黑名单红色。 */
-function probabilityColor(probability) {
-  if (probability === null || probability === undefined || probability === '') return '#f59e0b'
-  const value = Number(probability)
-  return value >= 0.97 ? '#a855f7' : '#f59e0b'
-}
-
-/** 打开 AI 疑似威胁详情抽屉。 */
-function openAiDetail(row) {
-  aiDetailRow.value = row
-  aiDetailVisible.value = true
 }
 
 /** 操作详情：target + details 合并展示，避免丢失上下文。 */
@@ -392,13 +268,10 @@ async function loadSettings() {
   }
 }
 
-/** 顶部刷新：同时刷新设置与当前日志页（AI 页签额外刷新双卡排行）。 */
+/** 顶部刷新：同时刷新设置与当前日志页。 */
 function reload() {
   loadSettings()
   loadLogs()
-  if (activeTab.value === 'ai_dga') {
-    loadAiTopStats()
-  }
 }
 
 /** 切换 Tab：显式接收 tab name（不依赖 v-model 刷新时机），回到第一页再查询。 */
@@ -408,20 +281,12 @@ async function onTabChange(name) {
   total.value = 0
   page.value = 1
   loadLogs()
-  if (name === 'ai_dga') {
-    // 切到 AI 页签：等待容器可见后再初始化/渲染图表（隐藏容器宽高为 0 会导致图表不显示）
-    await nextTick()
-    loadAiTopStats()
-  }
 }
 
 /** 切换时间范围：回到第一页，图表与表格同步刷新。 */
 function changeRange() {
   page.value = 1
   loadLogs()
-  if (activeTab.value === 'ai_dga') {
-    loadAiTopStats()
-  }
 }
 
 /** 分页变化。 */
@@ -497,120 +362,15 @@ function scheduleLoad() {
   }, 300)
 }
 
-// ---------------------------------------------------------------- AI 疑似威胁 Top5 双卡
-/** 左卡二级域名渐变（紫 → 红）。 */
-const AI_DOMAIN_GRADIENT = [
-  { offset: 0, color: '#8b5cf6' },
-  { offset: 1, color: '#ef4444' }
-]
-/** 右卡客户端 IP 渐变（橙 → 黄）。 */
-const AI_IP_GRADIENT = [
-  { offset: 0, color: '#f97316' },
-  { offset: 1, color: '#fbbf24' }
-]
-
-/** 超长标签（域名/IPv6）截断显示，Tooltip 仍展示全量。 */
-function shortenAiLabel(text) {
-  const s = String(text ?? '')
-  return s.length > 20 ? `${s.slice(0, 19)}…` : s
-}
-
-/** 共享 Top5 横向条形图配置构造器（仅渐变色不同）。 */
-function buildAiBarOption(items, colorStops) {
-  const list = Array.isArray(items) ? items.slice(0, 5) : []
-  return {
-    tooltip: {
-      trigger: 'item',
-      formatter: p => `${list[p.dataIndex]?.name ?? p.name}<br/>次数: ${Number(p.value).toLocaleString('zh-CN')}`
-    },
-    grid: { left: 8, right: 28, top: 10, bottom: 8, containLabel: true },
-    xAxis: {
-      type: 'value',
-      axisLabel: { color: '#5b6b7f', formatter: v => Number(v).toLocaleString('zh-CN') },
-      splitLine: { lineStyle: { color: '#f0f2f5' } }
-    },
-    yAxis: {
-      type: 'category',
-      inverse: true,
-      data: list.map(item => shortenAiLabel(item.name)),
-      axisTick: { show: false },
-      axisLine: { show: false },
-      axisLabel: { color: '#3c4a5a', fontSize: 12 }
-    },
-    series: [
-      {
-        type: 'bar',
-        barWidth: 16,
-        data: list.map(item => Number(item.value) || 0),
-        itemStyle: {
-          borderRadius: [0, 9, 9, 0],
-          color: { type: 'linear', x: 0, y: 0, x2: 1, y2: 0, colorStops }
-        }
-      }
-    ]
-  }
-}
-
-/** 惰性初始化两个 ECharts 实例（容器隐藏时 init 会得到 0 尺寸，需切页后可见再 init）。 */
-function ensureAiCharts() {
-  if (aiDomainRef.value && !aiDomainChart) {
-    aiDomainChart = echarts.init(aiDomainRef.value)
-  }
-  if (aiIpRef.value && !aiIpChart) {
-    aiIpChart = echarts.init(aiIpRef.value)
-  }
-}
-
-/** 释放图表实例（组件卸载时避免内存泄漏）。 */
-function disposeAiCharts() {
-  if (aiDomainChart) {
-    aiDomainChart.dispose()
-    aiDomainChart = null
-  }
-  if (aiIpChart) {
-    aiIpChart.dispose()
-    aiIpChart = null
-  }
-}
-
-/** 加载并渲染两张 Top5 横向条形图（与当前时间范围同步刷新）。 */
-async function loadAiTopStats() {
-  const now = Date.now()
-  try {
-    const data = await fetchAiDgaTopStats({ from: now - rangeMs.value, to: now })
-    const topDomains = Array.isArray(data?.topDomains) ? data.topDomains : []
-    const topIps = Array.isArray(data?.topIps) ? data.topIps : []
-    aiDomainEmpty.value = topDomains.length === 0
-    aiIpEmpty.value = topIps.length === 0
-    ensureAiCharts()
-    aiDomainChart?.setOption(buildAiBarOption(topDomains, AI_DOMAIN_GRADIENT), true)
-    aiIpChart?.setOption(buildAiBarOption(topIps, AI_IP_GRADIENT), true)
-    aiDomainChart?.resize()
-    aiIpChart?.resize()
-  } catch (e) {
-    // 排行图为辅助信息：失败不阻断日志列表，仅控制台留痕
-    console.error('[DNS控制台] AI Top5 统计加载失败:', e)
-  }
-}
-
-/** 窗口尺寸变化时重绘（图表容器随布局变化）。 */
-function handleAiResize() {
-  aiDomainChart?.resize()
-  aiIpChart?.resize()
-}
-
 watch(keyword, scheduleLoad)
 
 onMounted(() => {
   loadSettings()
   loadLogs()
-  window.addEventListener('resize', handleAiResize)
 })
 
 onBeforeUnmount(() => {
   if (debounceTimer) clearTimeout(debounceTimer)
-  window.removeEventListener('resize', handleAiResize)
-  disposeAiCharts()
 })
 </script>
 
@@ -625,11 +385,18 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+.log-head .section-title {
+  /* 标题在 head 行内布局：全局 .page-title 的 16px 下边距在此归零 */
+  margin-bottom: 0;
 }
 .section-title {
-  font-size: 18px;
+  /* 页级标题对齐全局 .page-title 规范（蓝竖线挂类后由全局绘制；
+     此值不同步会把全局 20px 压回旧 18px——scoped 属性选择器优先级更高） */
+  font-size: 20px;
   font-weight: 600;
-  color: #1f2d3d;
+  color: var(--yd-title-color, #333);
 }
 .head-actions {
   display: flex;
@@ -644,12 +411,13 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 12px 14px;
+  padding: 14px 18px;
   margin-bottom: 12px;
-  background: #fff;
-  border: 1px solid #eef2f7;
-  border-radius: 12px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  /* 无界极简：外层 .page-wrapper 提供留白，筛选条为浅底工具区（无边框无阴影） */
+  background: #f8fafc;
+  border: none;
+  border-radius: 8px;
+  box-shadow: none;
 }
 .range-select {
   width: 140px;
@@ -695,52 +463,5 @@ onBeforeUnmount(() => {
 .slow-critical {
   color: #ef4444;
   font-weight: 600;
-}
-.ai-prob-cell {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.ai-prob-bar {
-  flex: 1;
-  min-width: 90px;
-}
-.ai-prob-tag {
-  font-variant-numeric: tabular-nums;
-  color: #7c3aed;
-  border-color: #d8b4fe;
-}
-/* AI 疑似威胁顶部双卡：左右并排，窄屏自动换行 */
-.ai-top-stats {
-  display: flex;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-.ai-stat-card {
-  flex: 1 1 320px;
-  min-width: 280px;
-}
-.ai-stat-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: #334155;
-}
-.ai-stat-body {
-  position: relative;
-}
-.ai-stat-chart {
-  width: 100%;
-  height: 220px;
-}
-.ai-stat-empty {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin: 0;
-  color: #9aa8b6;
-  font-size: 13px;
 }
 </style>

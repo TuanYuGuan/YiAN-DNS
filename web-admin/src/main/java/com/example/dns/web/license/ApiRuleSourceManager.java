@@ -280,6 +280,7 @@ public final class ApiRuleSourceManager implements AutoCloseable {
         return FilterRuleGroup.builder("api-" + meta.id())
                 .name(meta.name())
                 .type(type)
+                .origin(com.example.dns.filter.rule.RuleOrigin.CLOUD)
                 .priority(-1)
                 .addRules(rules)
                 .build();

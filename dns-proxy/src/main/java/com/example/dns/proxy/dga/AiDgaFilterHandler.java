@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * AI 疑似 DGA 检测拦截器（双运行模式，由 {@code filter.aiDgaMode} 决定）。
  *
- * <p>在过滤引擎未命中之后、缓存/上游转发之前被 {@code DnsHandlerPipeline} 调用，
+ * <p>在黑白名单短路之后、缓存/上游转发之前被 {@code DnsHandlerPipeline} 调用，
  * 对查询 QNAME 跑 1D-CNN 推理，按模式处置：</p>
  * <ul>
  *   <li><b>{@link AiDgaMode#OBSERVE}</b>（默认）：仅记录日志与告警，
@@ -40,6 +40,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * 仅在命中阈值时分配一条轻量 {@link com.example.dns.storage.AiDgaLogRecord} 入队。</p>
  */
 public final class AiDgaFilterHandler {
+
+    /** AI-DGA 拦截原因口径（查询日志 causeType；系统唯一 AI 拦截类型）。 */
+    public static final String CAUSE_AI_DGA_BLOCK = "AI_DGA_BLOCK";
+    /** AI-DGA 拦截原因列文案（查询日志 matchedRule）。 */
+    public static final String RULE_AI_DGA_BLOCK = "AI 拦截（疑似 DGA）";
+
+    /** 一次 AI 判定结果（不可变）：BLOCK 命中高危时非 null，{@code null}=放行。 */
+    public record Verdict(DnsResponse response, String causeType, String matchedRule) {
+    }
 
     private final AtomicReference<CnnInferenceEngine> engineRef;
     private final AiDgaLogService logService;
@@ -69,8 +78,7 @@ public final class AiDgaFilterHandler {
      *
      * <p><b>空引擎合法</b>（v1.1.5-Beta2 纯云端下发模式）：jar 不再内置模型权重，
      * 首次启动无本地缓存时以 {@code ref.get()==null} 挂载——检测对每次查询直接
-     * 放行（{@link #inspect} 判空），直到 {@link AiModelUpdater} 从云端命中并
-     * {@code set} 引擎后自动生效，全程免重启。</p>
+     * 放行，直到 {@link AiModelUpdater} 从云端命中并 {@code set} 引擎后自动生效。</p>
      *
      * @param engineRef  共享引擎引用（非 null；初始引擎可为 null=待云端热装载）
      * @param logService AI 疑似威胁日志异步落盘服务（可为 null）
@@ -89,16 +97,37 @@ public final class AiDgaFilterHandler {
     }
 
     /**
-     * 对一次查询执行 AI 疑似 DGA 检测并按运行模式处置。
+     * 对一次查询执行 AI 疑似 DGA 检测并按运行模式处置（保留旧签名：
+     * 仅关心响应报文的调用方使用本方法；流水线需要拦截原因口径时用
+     * {@link #inspectVerdict}）。
      *
      * <p>OBSERVE 恒返回 {@code null}（放行）；BLOCK 且 {@code probability > 阈值}
-     * 时返回 NXDOMAIN 拦截响应。返回值之外的任何路径（未启用/白名单豁免/模型异常）
-     * 均为 {@code null}，绝不改变查询走向。</p>
+     * 时返回 NXDOMAIN 拦截响应。返回值之外的任何路径（未启用/白名单豁免/
+     * 模型异常）均为 {@code null}，绝不改变查询走向。</p>
      *
      * @param request 当前 DNS 请求（非 null）
      * @return 拦截响应（仅 BLOCK 命中高危时非 null）；{@code null}=放行
      */
     public DnsResponse inspect(DnsRequest request) {
+        Verdict verdict = inspectVerdict(request);
+        return verdict == null ? null : verdict.response();
+    }
+
+    /**
+     * 全量判定入口（流水线唯一调用点）：云端 AI 白名单豁免 → 1D-CNN 推理 → 按模式处置。
+     *
+     * <ul>
+     *   <li>白名单命中或 {@code probability <= 阈值} → 返回 {@code null} 放行；</li>
+     *   <li>{@link AiDgaMode#BLOCK} 且超阈值 → 返回携带 {@link #CAUSE_AI_DGA_BLOCK}
+     *       口径的 NXDOMAIN；</li>
+     *   <li>{@link AiDgaMode#OBSERVE} 超阈值 → 落盘/上报后仍返回 {@code null}
+     *       （只留痕、绝不下断）。</li>
+     * </ul>
+     *
+     * @param request 当前 DNS 请求（非 null）
+     * @return 拦截判定（含响应报文与查询日志原因口径）；{@code null}=放行
+     */
+    public Verdict inspectVerdict(DnsRequest request) {
         if (!enabled || request == null) {
             return null;
         }
@@ -106,40 +135,38 @@ public final class AiDgaFilterHandler {
         if (domain == null || domain.isEmpty()) {
             return null;
         }
-        // 降噪豁免：云端 AI 拦截白名单命中的域名（后缀/通配归一匹配）不进
-        // 推理与上报——解析走向不受影响，观察日志噪声消除（更新器缺席则跳过）
-        AiAllowlistUpdater allowlist = this.allowlist;
-        if (allowlist != null && allowlist.matches(domain)) {
+        // 云端 AI 白名单降噪豁免：命中即跳过推理/上报（流水线第 3 层已兜底，
+        // 此处为直接调用 handler 的场景保留同口径防御）。
+        AiAllowlistUpdater al = this.allowlist;
+        if (al != null && al.matches(domain)) {
             return null;
         }
-        final float probability;
         CnnInferenceEngine engine = engineRef.get();
         if (engine == null) {
             return null;
         }
-        boolean blocking = mode == AiDgaMode.BLOCK;
+        float probability;
         try {
             probability = engine.predict(domain);
         } catch (RuntimeException e) {
-            // 检测链路必须自愈：模型异常绝不能反噬 DNS 主链路（含拦截模式，
-            // 推理不可用时宁可漏拦也不误断网）
+            // 检测链路自愈：模型异常绝不反噬 DNS 主链路（宁可漏拦不误断网）
             return null;
         }
-        if (probability > threshold) {
-            if (logService != null) {
-                logService.record(request.clientAddress(), domain, probability);
-            }
-            // 众包上报（独立开关 filter.aiReportEnabled）：仅 domain+probability
-            // 入有界队列即返回，队列满丢弃、网络失败弃批，绝不阻塞解析线程
-            AiThreatReporter reporter = this.threatReporter;
-            if (reporter != null) {
-                reporter.report(domain, probability);
-            }
-            // BLOCK 模式高危直断 NXDOMAIN（观察日志与上报照常，先记后断）；
-            // OBSERVE 恒放行——判定与降级方向由配置模式唯一决定
-            if (blocking) {
-                return ResponseFactory.nxdomain(request.id());
-            }
+        if (Float.isNaN(probability) || probability <= threshold) {
+            return null;
+        }
+        if (logService != null) {
+            logService.record(request.clientAddress(), domain, probability);
+        }
+        // 众包上报（独立开关）：仅 domain+probability 入有界队列即返回
+        AiThreatReporter reporter = this.threatReporter;
+        if (reporter != null) {
+            reporter.report(domain, probability);
+        }
+        // BLOCK 模式高危直断 NXDOMAIN；OBSERVE 恒放行（先记后放）
+        if (mode == AiDgaMode.BLOCK) {
+            return new Verdict(ResponseFactory.nxdomain(request.id()),
+                    CAUSE_AI_DGA_BLOCK, RULE_AI_DGA_BLOCK);
         }
         return null;
     }
@@ -166,6 +193,11 @@ public final class AiDgaFilterHandler {
     /** 当前运行模式。 */
     public AiDgaMode mode() {
         return mode;
+    }
+
+    /** 当前挂接的云端 AI 白名单（未挂接为 null；流水线第 3 层判定用）。 */
+    public AiAllowlistUpdater allowlist() {
+        return allowlist;
     }
 
     /**

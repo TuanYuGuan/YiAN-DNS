@@ -30,5 +30,23 @@ public interface FilterEngine {
                 : FilterResult.allowed();
     }
 
+    /**
+     * 分段评估（七层判定流水线专用）：只在指定 {@link FilterStage} 覆盖的规则组内匹配，
+     * 命中返回该段结果，未命中返回 {@link FilterResult#allowed()} 交由流水线下一段继续。
+     *
+     * <p>默认实现按段退化（白名单段恒放行、规则段走整体评估），供仅实现旧接口的
+     * 引擎兼容；{@code UserAwareFilterEngine} 与 {@code InMemoryFilterEngine} 覆盖为精确分段。</p>
+     *
+     * @param request 当前查询（非 null）
+     * @param stage   判定层级（本地/云端 × 白名单/规则）
+     * @return 本段命中结果；未命中恒为 {@code allowed()}（matchedRule 为 null）
+     */
+    default FilterResult evaluateStage(DnsRequest request, FilterStage stage) {
+        if (stage == FilterStage.LOCAL_ALLOWLIST || stage == FilterStage.CLOUD_ALLOWLIST) {
+            return FilterResult.allowed();
+        }
+        return evaluate(request);
+    }
+
     void reload();
 }

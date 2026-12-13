@@ -86,6 +86,7 @@ public final class WebAdminServer implements AdminServer {
     private final com.example.dns.web.PredictionSource predictionSource;
     /** AI Engine 运行时门面（可为 null：未装配时/status 降级端点仍注册）。 */
     private final AiEngineFacade aiEngine;
+
     private final Executor executor;
     /** Zone 写锁注入（测试用）；null 时 start() 自建。 */
     private final ReentrantLock zoneWriteLock;
@@ -112,6 +113,7 @@ public final class WebAdminServer implements AdminServer {
         this.sqlitePersistence = builder.sqlitePersistence;
         this.predictionSource = builder.predictionSource;
         this.aiEngine = builder.aiEngine;
+
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
@@ -163,6 +165,7 @@ public final class WebAdminServer implements AdminServer {
         new UpstreamController(upstreamStateResetter).register(router);
         // AI Engine：状态/云端版本透传/立即对齐（facade 未装配时端点降级 200，不 404）
         new com.example.dns.web.controller.AiEngineController(aiEngine).register(router);
+
         // 本地 Zone：状态查询 + .zone 文件上传（ZoneManager 为空时接口返回 503）
         // DDNS：Basic 鉴权动态更新 A/AAAA（与 ZoneController 共享同一把 Zone 写锁，防并发写同一文件）
         // 写锁可注入（测试用）：占住注入锁即可端到端验证 503 SERVICE_BUSY 防死锁降级

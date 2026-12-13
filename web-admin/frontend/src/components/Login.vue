@@ -88,11 +88,12 @@ async function onSubmit() {
 }
 .login-card {
   width: 360px;
-  background: #fff;
-  border: 1px solid #eef2f7;
-  border-radius: 14px;
-  padding: 36px 32px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  max-width: calc(100vw - 32px);   /* 响应式红线：极窄屏不溢出 */
+  background: var(--yd-card-bg, #fff);
+  border: none;
+  border-radius: var(--yd-card-radius, 8px);
+  padding: 36px 28px;
+  box-shadow: var(--yd-card-shadow, 0 2px 12px 0 rgba(0, 0, 0, 0.05));
 }
 .login-logo {
   font-size: 17px;

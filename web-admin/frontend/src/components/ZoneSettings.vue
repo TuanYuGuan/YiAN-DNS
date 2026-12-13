@@ -1,7 +1,7 @@
 <template>
-  <div class="zone-panel">
+  <div class="page-wrapper zone-panel">
     <div class="zone-head">
-      <div class="section-title">Zone 区</div>
+      <div class="section-title page-title">Zone 区</div>
       <div class="zone-head-actions">
         <el-tag :type="status.watcherActive ? 'success' : 'info'" size="small">
           {{ status.watcherActive ? '热更新已启用' : '热更新未启用' }}
@@ -995,19 +995,14 @@ onMounted(load)
 .section-title {
   display: flex;
   align-items: center;
-  font-size: 18px;
+  /* 页级标题对齐全局 .page-title 规范 */
+  font-size: 20px;
   font-weight: 600;
-  color: #0f172a;
+  color: var(--yd-title-color, #333);
   letter-spacing: 0.5px;
 }
-.section-title::before {
-  content: '';
-  width: 4px;
-  height: 18px;
-  margin-right: 10px;
-  border-radius: 2px;
-  background: #2563eb;
-}
+/* 蓝竖线统一由全局 .page-title 的 border-left 绘制——移除旧 ::before
+   竖条，避免与挂类后 border-left 形成双重蓝线 */
 .zone-tabs :deep(.el-tabs__header) {
   margin-bottom: 14px;
 }
@@ -1019,8 +1014,12 @@ onMounted(load)
   margin-bottom: 12px;
   padding: 12px 14px;
   background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  /* 无界极简：卡内工具条去硬边框，浅底自成一区 */
+  border: none;
   border-radius: 8px;
+}
+.zone-head .page-title {
+  margin-bottom: 0;
 }
 .zone-select {
   width: 320px;

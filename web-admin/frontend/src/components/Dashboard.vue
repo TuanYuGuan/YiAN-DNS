@@ -32,10 +32,9 @@
               <span>设置</span>
             </template>
             <el-menu-item index="settings:basic">基本设置</el-menu-item>
-            <el-menu-item index="settings:service">DNS服务</el-menu-item>
+            <el-menu-item index="settings:service">DNS 服务</el-menu-item>
             <el-menu-item index="settings:rules">管控规则</el-menu-item>
-            <el-menu-item index="settings:ai">AI Engine</el-menu-item>
-            <el-menu-item index="settings:protocol">DNS协议</el-menu-item>
+
           </el-sub-menu>
           <el-menu-item index="zones">
             <el-icon><Location /></el-icon>
@@ -44,6 +43,12 @@
           <el-menu-item index="api-settings">
             <el-icon><Connection /></el-icon>
             <span>API 设置</span>
+          </el-menu-item>
+          <!-- AI Engine 一级菜单（v1.2.0-Beta.1 导航重构：自「设置」子项提升，
+               置于「API 设置」与「综合日志」之间） -->
+          <el-menu-item index="ai-engine">
+            <el-icon><MagicStick /></el-icon>
+            <span>AI Engine</span>
           </el-menu-item>
           <el-menu-item index="logs">
             <el-icon><Document /></el-icon>
@@ -63,7 +68,9 @@
       </div>
     </aside>
 
-    <main class="dashboard">
+    <!-- 首页仪表盘保留 24px 主区边距；功能页由 .page-wrapper 自行提供留白，
+         避免 24px + 24px 双重缩进（仅布局类切换，不动业务逻辑） -->
+    <main class="dashboard" :class="{ 'dashboard--flush': activeNav !== 'status' }">
       <div class="dashboard-inner">
         <template v-if="activeNav === 'status'">
           <el-row :gutter="20" class="card-row">
@@ -189,6 +196,9 @@
 
         <ApiSettings v-else-if="activeNav === 'api-settings'" />
 
+        <!-- AI Engine 一级页（AI 设置 / C2·隧道威胁 / DGA 威胁三页签） -->
+        <AiEngine v-else-if="activeNav === 'ai-engine'" />
+
         <DashboardLogs v-else-if="activeNav === 'log-board'" />
 
 
@@ -202,7 +212,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, markRaw } from 'vue'
 import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
-import { Histogram, Setting, Document, Connection, Location, DataBoard, TrendCharts } from '@element-plus/icons-vue'
+import { Histogram, Setting, Document, Connection, Location, DataBoard, TrendCharts, MagicStick } from '@element-plus/icons-vue'
 import StatCard from './StatCard.vue'
 import ChartCard from './ChartCard.vue'
 import LogSettings from './LogSettings.vue'
@@ -210,6 +220,7 @@ import DashboardLogs from './DashboardLogs.vue'
 import DashboardMetrics from './DashboardMetrics.vue'
 import SettingsPanel from './SettingsPanel.vue'
 import ApiSettings from './ApiSettings.vue'
+import AiEngine from './AiEngine.vue'
 import ZoneSettings from './ZoneSettings.vue'
 import { request, clearToken } from '../api/http.js'
 
@@ -721,7 +732,7 @@ onBeforeUnmount(() => {
   width: 220px;
   flex-shrink: 0;
   background: #F5F5F5;
-  border-right: 1px solid #eef2f7;
+  border-right: 1px solid var(--yd-line-row, #ebeef5);
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -808,12 +819,15 @@ onBeforeUnmount(() => {
   color: #0f172a;
 }
 .sidebar-menu .el-menu-item.is-active {
-  color: #3b82f6;
-  background: rgba(59, 130, 246, 0.10);
+  /* 无界极简：浅蓝底 + 蓝字加粗，无粗边框/右侧线 */
+  color: #409eff;
+  background: #ecf5ff;
   font-weight: 600;
+  border-right: none;
+  box-shadow: none;
 }
 .sidebar-menu .el-menu-item.is-active .el-icon {
-  color: #3b82f6;
+  color: #409eff;
 }
 .sidebar-menu .el-menu-item .el-icon {
   margin-right: 8px;
@@ -861,7 +875,7 @@ onBeforeUnmount(() => {
 
 .sidebar-footer {
   padding: 12px 18px;
-  border-top: 1px solid #eef2f7;
+  border-top: 1px solid var(--yd-line-row, #ebeef5);
 }
 .logout-btn {
   width: 100%;
@@ -879,6 +893,10 @@ onBeforeUnmount(() => {
   /* 滚动条收敛为右侧细条，避免出现在内容框中部 */
   scrollbar-width: thin;
   scrollbar-color: #cfd8e3 transparent;
+}
+/* 功能页：外层留白交给 .page-wrapper（24px），主区不再叠加第二层 24px */
+.dashboard--flush {
+  padding: 0;
 }
 .dashboard::-webkit-scrollbar {
   width: 8px;
@@ -905,11 +923,11 @@ onBeforeUnmount(() => {
   margin-bottom: 20px;
 }
 .panel {
-  background: #fff;
-  border: 1px solid #eef2f7;
-  border-radius: 12px;
+  background: var(--yd-card-bg, #fff);
+  border: none;
+  border-radius: var(--yd-card-radius, 8px);
   padding: 18px 20px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--yd-card-shadow, 0 2px 12px 0 rgba(0, 0, 0, 0.05));
   height: 356px;
 }
 .panel-title {
@@ -933,7 +951,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   padding: 12px 16px;
   background: #f8fafc;
-  border: 1px solid #eef2f7;
+  /* 无界极简：卡内 mini 条去描边，靠浅灰底色自成一区 */
+  border: none;
   border-radius: 8px;
 }
 .conn-name {

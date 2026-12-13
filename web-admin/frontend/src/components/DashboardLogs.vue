@@ -1,7 +1,7 @@
 <template>
-  <div class="board-panel">
+  <div class="page-wrapper board-panel">
     <div class="board-head">
-      <div class="section-title">查询日志</div>
+      <div class="section-title page-title">查询日志</div>
       <el-tag type="info" size="small" effect="plain">
         解析日志流（落盘 SQLite，攒批刷盘存在秒级延迟）
       </el-tag>
@@ -379,6 +379,7 @@ function statusLabel(status) {
   /**
    * 原因列格式化映射（cause 字段）：去掉「命中拦截规则」通用前缀，按 causeType 推导。
    * - BLOCKED + AI_DGA_BLOCK        → "AI 拦截（疑似 DGA）"
+
    * - BLOCKED + LOCAL_BLACKLIST     → "本地黑名单：<规则名>"
    * - BLOCKED + API_BLACKLIST       → "API黑名单：<规则名>"
    * - 其余（PROCESSED 放行 / ERROR） → 后端放行/错误原因，空则 "-"
@@ -388,6 +389,7 @@ function statusLabel(status) {
     if (row.status === 'BLOCKED') {
       const type = row.causeType || ''
       if (type === 'AI_DGA_BLOCK') return 'AI 拦截（疑似 DGA）'
+
       if (type === 'LOCAL_BLACKLIST') return `本地黑名单：${row.matchedRule || ''}`
       if (type === 'API_BLACKLIST') return `API黑名单：${row.matchedRule || ''}`
       // 兼容旧数据：后端未下发 causeType 时，AI DGA 的 matchedRule 即展示文案
@@ -397,9 +399,14 @@ function statusLabel(status) {
     return row.reason || '-'
   }
 
-  /** 是否 AI DGA 拦截行：用于紫色高亮标签。 */
+  /**
+   * 是否 AI 拦截行（紫标签口径）：仅 AI_DGA_BLOCK（1D-CNN 概率拦截）渲染紫色
+   * 「AI 拦截」标签；causeType 优先，matchedRule 中文文案兜底旧数据。
+   */
   function isAiDgaBlock(row) {
-    return !!row && (row.causeType === 'AI_DGA_BLOCK' || row.matchedRule === 'AI 拦截（疑似 DGA）')
+    if (!row) return false
+    if (row.causeType === 'AI_DGA_BLOCK') return true
+    return row.matchedRule === 'AI 拦截（疑似 DGA）'
   }
 
   /**
@@ -470,20 +477,22 @@ function statusLabel(status) {
   gap: 12px;
 }
 .section-title {
-  font-size: 18px;
+  /* 页级标题对齐全局 .page-title 规范（见综合日志同款注释） */
+  font-size: 20px;
   font-weight: 600;
-  color: #1f2d3d;
+  color: var(--yd-title-color, #333);
 }
 .board-toolbar {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 12px 14px;
-  background: #fff;
-  border: 1px solid #eef2f7;
-  border-radius: 12px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  padding: 14px 18px;
+  /* 无界极简：外层 .page-wrapper 提供留白，筛选栏为浅底工具区（无边框无阴影） */
+  background: #f8fafc;
+  border: none;
+  border-radius: 8px;
+  box-shadow: none;
 }
 .range-select {
   width: 140px;

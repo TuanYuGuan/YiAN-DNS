@@ -218,6 +218,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private com.example.dns.proxy.dga.AiAllowlistUpdater aiAllowlistUpdater;
     /** AI 疑似威胁云端众包上报器（filter.aiReportEnabled，默认关；有界队列异步批报）。 */
     private com.example.dns.proxy.dga.AiThreatReporter aiThreatReporter;
+
     /** 上报门槛未满足的最近一次原因（相同原因不重复 WARN，原因变化即再告警）。 */
     private String aiReportGateReason;
     private DnsConfig appliedConfig;
@@ -396,6 +397,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     PluginLoader.ofType(plugins, DnsResponseFilter.class),
                     queryLog, metrics);
             pipeline.setZoneResolver(new LocalZoneResolver(zoneManager));
+            // 阶段二受信路由短路：注入域名分流匹配树供应器，Split DNS 命中的未知流量
+            // 直连指定上游、跳过 AI 检测（转发器重建/规则热更后 Supplier 取当前树）
+            pipeline.setDomainMatcherSupplier(forwarder::domainMatcher);
             // 全局递归开关：未命中本地 Zone 时是否作为递归服务器对外提供外部解析；
             // RA 位最终在 pipeline.finish() 出口按本开关与 Zone 命中情况统一校准
             pipeline.setRecursionEnabled(config.server().recursionEnabled());
@@ -1009,6 +1013,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     new com.example.dns.proxy.dga.AiDgaFilterHandler(engineRef,
                             sqliteStorage.aiDgaLog(), true, filter.aiDgaThreshold());
             handler.updateMode(filter.aiDgaMode());
+
             startAiModelUpdater(engineRef, aiDir, filter.aiModelVersion());
             startAiAllowlistUpdater(aiDir, handler);
             startAiThreatReporter(handler, filter.aiReportEnabled());
@@ -1456,6 +1461,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         try {
             if (pipeline != null) {
                 pipeline.updateResolver(rebuilt.forwarder());
+                pipeline.setDomainMatcherSupplier(rebuilt.forwarder()::domainMatcher);
             }
         } catch (RuntimeException e) {
             // 注入失败：释放新装配，旧转发器继续服务
@@ -1933,6 +1939,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .upstreamStateResetter(this::resetUpstreamState)
                 .sqlitePersistence(sqliteStorage)
                 .predictionSource(trafficPredictionService)
+
                 // AI Engine：状态/版本列表由 lambda 闭包捕获更新器（web-admin 不依赖
                 // dga 类型）；更新器未装配（AI 关/FREE）时快照 available:false
                 .aiEngine(new WebAdminServer.AiEngineFacade(
@@ -2078,6 +2085,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                                   List<FilterRule> safeRewrites) {
         FilterRuleGroup block = FilterRuleGroup.builder("dynamic-blocklist")
                 .type(RuleGroupType.BLOCKLIST)
+                .origin(com.example.dns.filter.rule.RuleOrigin.CLOUD)
                 .addRules(snapshot.blockRules())
                 .build();
         if (block.ruleCount() > 0) {
@@ -2085,6 +2093,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         }
         FilterRuleGroup allow = FilterRuleGroup.builder("dynamic-allowlist")
                 .type(RuleGroupType.ALLOWLIST)
+                .origin(com.example.dns.filter.rule.RuleOrigin.CLOUD)
                 .addRules(snapshot.allowRules())
                 .build();
         if (allow.ruleCount() > 0) {
@@ -2092,6 +2101,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
         }
         FilterRuleGroup rewrites = FilterRuleGroup.builder("dynamic-rewrites")
                 .type(RuleGroupType.REWRITE)
+                .origin(com.example.dns.filter.rule.RuleOrigin.CLOUD)
                 .addRules(safeRewrites)
                 .build();
         logWarnings("动态重写", rewrites);

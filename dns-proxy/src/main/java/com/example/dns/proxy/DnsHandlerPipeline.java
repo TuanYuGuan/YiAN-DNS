@@ -26,6 +26,7 @@ import com.example.dns.filter.FilterActionType;
 
 import com.example.dns.filter.FilterEngine;
 import com.example.dns.filter.FilterResult;
+import com.example.dns.filter.FilterStage;
 import com.example.dns.logging.QueryLogEntry;
 import com.example.dns.logging.QueryLogWriter;
 import com.example.dns.metrics.MetricsRegistry;
@@ -33,9 +34,12 @@ import com.example.dns.plugin.DnsRequestFilter;
 import com.example.dns.plugin.DnsResponseFilter;
 import com.example.dns.plugin.RequestFilterDecision;
 import com.example.dns.plugin.ResponseFilterDecision;
+import com.example.dns.proxy.dga.AiAllowlistUpdater;
 import com.example.dns.proxy.dga.AiDgaFilterHandler;
+
 import com.example.dns.storage.ErrorLogService;
 import com.example.dns.storage.SlowLogService;
+import com.example.dns.upstream.routing.DomainMatcher;
 import com.example.dns.zone.ZoneResolver;
 
 import java.util.ArrayList;
@@ -63,6 +67,11 @@ public final class DnsHandlerPipeline {
     private final FilterEngine filterEngine;
     private volatile DnsCache cache;
     private volatile Function<DnsRequest, CompletionStage<DnsResponse>> resolver;
+    /**
+     * 域名分流匹配树供应器（阶段二受信路由短路预判；可 null=未注入）。
+     * 用 Supplier 而非实例：转发器重建或分流规则热更新都会换树，查询时取当前树。
+     */
+    private volatile java.util.function.Supplier<DomainMatcher> domainMatcherSupplier;
     /**
      * 本地 Zone 权威解析入口：缓存未命中后、Split DNS/上游转发前拦截。
      * 为 null 表示未启用；内部快照由 ZoneManager 负责热替换，本字段本身无需重建。
@@ -175,6 +184,74 @@ public final class DnsHandlerPipeline {
         this.recursionEnabled = enabled;
     }
 
+    /**
+     * 注入域名分流匹配树供应器（阶段二受信路由短路）：命中分流的未知流量直连指定上游、
+     * 跳过 AI 检测。传 null 表示不做分流预判（仍由转发器内部完成实际分流）。
+     */
+    public void setDomainMatcherSupplier(java.util.function.Supplier<DomainMatcher> supplier) {
+        this.domainMatcherSupplier = supplier;
+    }
+
+    /** AI 判定命中出口：落 blocked/causeType/matchedRule 口径、计指标并短路返回。 */
+    private CompletionStage<DnsResponse> handleAiVerdict(DnsExchange exchange, DnsRequest request,
+                                                         AiDgaFilterHandler.Verdict verdict,
+                                                         long start) {
+        exchange.attribute(ATTR_BLOCKED, true);
+        exchange.attribute(ATTR_FILTER_BLOCKED, true);
+        exchange.attribute(ATTR_MATCHED_RULE, verdict.matchedRule());
+        exchange.attribute(ATTR_CAUSE_TYPE, verdict.causeType());
+        metrics.incrementCounter("dns.query.blocked");
+        metrics.incrementCounter("dns.query.ai.blocked");
+        return CompletableFuture.completedFuture(
+                finish(exchange, request, verdict.response(), start));
+    }
+
+    /**
+     * 受信/回源解析路径（阶段一白名单放行与阶段四共用）：Zone → 缓存 → 上游。
+     *
+     * <p>{@code skipZone=true} 表示本地 Zone 已在阶段二查过（未命中），避免非白名单流量
+     * 重复查询；白名单放行走 {@code skipZone=false}，同样享受本地权威优先。</p>
+     */
+    private CompletionStage<DnsResponse> resolveTrusted(DnsExchange exchange, DnsRequest request,
+                                                        long start, boolean skipZone) {
+        String cacheKey = request.normalizedQname() + "|" + request.qtype().name();
+        if (!skipZone && zoneResolver != null) {
+            Optional<DnsResponse> zone = zoneResolver.resolve(request);
+            if (zone.isPresent()) {
+                metrics.incrementCounter("dns.query.zone.hit");
+                return CompletableFuture.completedFuture(
+                        finish(exchange, request, zone.get(), start));
+            }
+            metrics.incrementCounter("dns.query.zone.miss");
+        }
+        // 递归关闭时缓存内容全部来自上游转发，不属于权威数据，不再对外服务
+        DnsResponse cached = cache != null && recursionEnabled ? cache.get(cacheKey) : null;
+        if (cached != null) {
+            metrics.incrementCounter("dns.query.cache.hit");
+            DnsResponse hit = new DnsResponse(request.id(), cached.rcode(), cached.answers(),
+                    true, cached.upstreamAddress(), 0, cached.authoritative());
+            // RA 交给 finish() 出口按全局开关重新校准，避免缓存对象携带过期标志位
+            return CompletableFuture.completedFuture(finish(exchange, request, hit, start));
+        }
+        if (!recursionEnabled) {
+            return CompletableFuture.completedFuture(
+                    finish(exchange, request,
+                            DnsResponse.error(request.id(), DnsErrorCode.REFUSED), start));
+        }
+        return resolver.apply(request)
+                .thenApply(response -> {
+                    if (cache != null && isCacheable(response.rcode())) {
+                        cache.put(cacheKey, response, minTtlSeconds(response));
+                    }
+                    return finish(exchange, request, response, start);
+                })
+                .exceptionally(ex -> {
+                    recordUpstreamFailure(request, ex);
+                    return finish(exchange, request,
+                            DnsResponse.error(request.id(), DnsErrorCode.UPSTREAM_FAILURE), start);
+                });
+    }
+
     public CompletionStage<DnsResponse> handle(DnsExchange exchange) {
         long start = System.currentTimeMillis();
         DnsRequest request = exchange.request();
@@ -193,81 +270,62 @@ public final class DnsHandlerPipeline {
                     finish(exchange, current, outcome.shortCircuit(), start));
         }
 
+        // ====================================================================
+        // 威胁判定流水线：严格「命中即短路」的顺序 if-return 结构
+        //   阶段一 受信/黑白名单：1 本地白 → 2 本地黑 → 3 云端白 → 4 云端黑
+        //   阶段二 受信路由短路：本地 Zone / 域名分流（Split DNS）
+        //   阶段三 AI 威胁检测：DGA → C2/隧道硬规则（受 OBSERVE 接管）
+        //   阶段四 正常回源：缓存 → 上游
+        // 任一阶段命中即 return，绝不向下穿透。
+        // ====================================================================
+
+        // ---------- 阶段一 1：本地白名单 → 命中即放行 ----------
         if (filterEngine != null) {
-            FilterResult filterResult = filterEngine.evaluate(current);
-            if (filterResult instanceof FilterResult.Blocked blocked) {
-                if (blocked.matchedRule() != null) {
-                    exchange.attribute(ATTR_MATCHED_RULE, blocked.matchedRule());
-                }
-                // 拦截来源判别：dynamic-blocklist 来自 RuleService 远程/API 下发 → API_BLACKLIST；
-                // 其余（global/client-blocklist 来自本地配置路径）→ LOCAL_BLACKLIST
-                exchange.attribute(ATTR_CAUSE_TYPE,
-                        "dynamic-blocklist".equals(blocked.groupName()) ? "API_BLACKLIST" : "LOCAL_BLACKLIST");
-                // 拦截口径：仅黑名单与自定义拦截（BLOCK_NXDOMAIN）计入 dns.query.blocked；
-                // 白名单不拦截、重写（REWRITE_A/AAAA、CUSTOM_CNAME）属改写而非拦截，均不计入。
-                boolean blockNxdomain = blocked.action().type() == FilterActionType.BLOCK_NXDOMAIN;
-                exchange.attribute(ATTR_BLOCKED, blockNxdomain);
-                // 过滤命中（拦截或重写）都不回源，统一排除在缓存命中率统计之外。
-                exchange.attribute(ATTR_FILTER_BLOCKED,
-                        blocked.action().type() != FilterActionType.PASS);
-                if (blockNxdomain) {
-                    metrics.incrementCounter("dns.query.blocked");
-                } else {
-                    metrics.incrementCounter("dns.query.rewritten");
-                }
-                if (blocked.action().type() == FilterActionType.CUSTOM_CNAME) {
-                    return completeCname(exchange, current, blocked, start);
-                }
-                DnsResponse filterResponse = buildFilterResponse(current, blocked);
-                return CompletableFuture.completedFuture(
-                        finish(exchange, current, filterResponse, start));
-            }
-            if (filterResult instanceof FilterResult.Allowed allowed
-                    && allowed.matchedRule() != null) {
+            FilterResult localAllow = filterEngine.evaluateStage(current, FilterStage.LOCAL_ALLOWLIST);
+            if (localAllow instanceof FilterResult.Allowed allowed && allowed.matchedRule() != null) {
                 exchange.attribute(ATTR_MATCHED_RULE, allowed.matchedRule());
                 metrics.incrementCounter("dns.query.filter.allow");
+                return resolveTrusted(exchange, current, start, false);
             }
         }
-
-        // AI 疑似 DGA 检测（filter.aiDgaMode 双模式）：位于过滤引擎未命中之后、
-        // 缓存/上游转发之前。OBSERVE 模式 inspect 恒返回 null（仅观察日志与上报，
-        // 绝不改响应）；BLOCK 模式命中高危返回 NXDOMAIN，阻断缓存与上游回源。
-        // 判定为一次 volatile 枚举读 + 分支，热路径零分配零阻塞。
+        // ---------- 阶段一 2：本地黑名单（含本地重写）→ 命中即拦截/改写 ----------
+        if (filterEngine != null) {
+            FilterResult localRules = filterEngine.evaluateStage(current, FilterStage.LOCAL_RULES);
+            if (localRules instanceof FilterResult.Blocked blocked) {
+                return respondFilteredBlock(exchange, current, blocked, "LOCAL_BLACKLIST", start);
+            }
+        }
+        // ---------- 阶段一 3：云端/AI 白名单 → 命中即放行 ----------
+        // 两个来源同层：过滤引擎的下发白名单组（dynamic-allowlist）+ AiAllowlistUpdater 后缀集合
         AiDgaFilterHandler aiDga = aiDgaHandler;
-        if (aiDga != null) {
-            DnsResponse aiBlocked = aiDga.inspect(current);
-            if (aiBlocked != null) {
-                // 查询日志口径：状态列记「已拦截」（blocked=true），原因列记
-                // 「AI 拦截（疑似 DGA）」（matchedRule）；与黑名单拦截同样
-                // 计入 dns.query.blocked 并排除出缓存命中率统计
-                exchange.attribute(ATTR_BLOCKED, true);
-                exchange.attribute(ATTR_FILTER_BLOCKED, true);
-                exchange.attribute(ATTR_MATCHED_RULE, "AI 拦截（疑似 DGA）");
-                exchange.attribute(ATTR_CAUSE_TYPE, "AI_DGA_BLOCK");
-                metrics.incrementCounter("dns.query.blocked");
-                metrics.incrementCounter("dns.query.ai.blocked");
-                return CompletableFuture.completedFuture(
-                        finish(exchange, current, aiBlocked, start));
+        AiAllowlistUpdater aiAllowlist = aiDga == null ? null : aiDga.allowlist();
+        boolean cloudAllowHit = false;
+        if (filterEngine != null) {
+            FilterResult cloudAllow = filterEngine.evaluateStage(current, FilterStage.CLOUD_ALLOWLIST);
+            if (cloudAllow instanceof FilterResult.Allowed allowed && allowed.matchedRule() != null) {
+                exchange.attribute(ATTR_MATCHED_RULE, allowed.matchedRule());
+                cloudAllowHit = true;
+            }
+        }
+        if (!cloudAllowHit && aiAllowlist != null
+                && aiAllowlist.matches(current.normalizedQname())) {
+            exchange.attribute(ATTR_MATCHED_RULE, "AI 云白名单");
+            cloudAllowHit = true;
+        }
+        if (cloudAllowHit) {
+            metrics.incrementCounter("dns.query.filter.allow");
+            return resolveTrusted(exchange, current, start, false);
+        }
+        // ---------- 阶段一 4：云端黑名单（强指令，无视 OBSERVE）→ 命中即拦截 ----------
+        if (filterEngine != null) {
+            FilterResult cloudRules = filterEngine.evaluateStage(current, FilterStage.CLOUD_RULES);
+            if (cloudRules instanceof FilterResult.Blocked blocked) {
+                return respondFilteredBlock(exchange, current, blocked, "API_BLACKLIST", start);
             }
         }
 
-        String cacheKey = current.normalizedQname() + "|" + current.qtype().name();
-        // 递归关闭时缓存内容全部来自上游转发，不属于权威数据，不再对外服务：
-        // 与下方的 REFUSED 拦截保持同一口径（只服务本地 Zone 权威应答）。
-        DnsResponse cached = cache != null && recursionEnabled ? cache.get(cacheKey) : null;
-        if (cached != null) {
-            metrics.incrementCounter("dns.query.cache.hit");
-            DnsResponse hit = new DnsResponse(current.id(), cached.rcode(), cached.answers(),
-                    true, cached.upstreamAddress(), 0, cached.authoritative());
-            // RA 不在此处定死：复用缓存对象后统一交给 finish() 出口按全局开关重新校准，
-            // 避免缓存对象携带过期标志位污染后续应答。
-            return CompletableFuture.completedFuture(finish(exchange, current, hit, start));
-        }
-
-        // 本地 Zone 权威解析：位于缓存未命中之后、Split DNS/上游转发之前。
-        // 命中即直接返回（AA=1），不再进入 forwarder 的域名分流与上游调度。
-        // RA 由 finish() 出口强制校准为 0：权威数据（含 CNAME 跨界的部分权威）
-        // 不经递归获得，无论全局递归开关取值如何都必须声明 RA=0。
+        // ---------- 阶段二：受信路由短路（本地 Zone / 域名分流）----------
+        // 命中受信配置的请求直接进入解析/转发，绝不进入下方 AI 检测。
         if (zoneResolver != null) {
             Optional<DnsResponse> zone = zoneResolver.resolve(current);
             if (zone.isPresent()) {
@@ -277,27 +335,24 @@ public final class DnsHandlerPipeline {
             }
             metrics.incrementCounter("dns.query.zone.miss");
         }
-
-        // 全局递归关闭：未命中本地 Zone 即拒绝服务（RFC 1034 §6.2 标准行为），
-        // 不再进入 Split DNS 与上游转发；RA 由 finish() 出口置 0。
-        if (!recursionEnabled) {
-            return CompletableFuture.completedFuture(
-                    finish(exchange, current,
-                            DnsResponse.error(current.id(), DnsErrorCode.REFUSED), start));
+        java.util.function.Supplier<DomainMatcher> matcherSupplier = this.domainMatcherSupplier;
+        DomainMatcher matcher = matcherSupplier == null ? null : matcherSupplier.get();
+        if (matcher != null && matcher.match(current.normalizedQname()) != null) {
+            // 域名分流（Split DNS）命中：直连指定上游，跳过 AI 检测
+            metrics.incrementCounter("dns.query.routing.hit");
+            return resolveTrusted(exchange, current, start, true);
         }
 
-        return resolver.apply(current)
-                .thenApply(response -> {
-                    if (cache != null && isCacheable(response.rcode())) {
-                        cache.put(cacheKey, response, minTtlSeconds(response));
-                    }
-                    return finish(exchange, current, response, start);
-                })
-                .exceptionally(ex -> {
-                    recordUpstreamFailure(current, ex);
-                    return finish(exchange, current,
-                            DnsResponse.error(current.id(), DnsErrorCode.UPSTREAM_FAILURE), start);
-                });
+        // ---------- 阶段三：AI-DGA 推理（仅未知流量兜底）----------
+        if (aiDga != null) {
+            AiDgaFilterHandler.Verdict verdict = aiDga.inspectVerdict(current);
+            if (verdict != null) {
+                return handleAiVerdict(exchange, current, verdict, start);
+            }
+        }
+
+        // ---------- 阶段四：正常回源（缓存 → 上游；Zone 已在阶段二查过）----------
+        return resolveTrusted(exchange, current, start, true);
     }
 
     /**
@@ -347,6 +402,42 @@ public final class DnsHandlerPipeline {
             return finish(exchange, request, new DnsResponse(request.id(), DnsErrorCode.NOERROR,
                     answers, false, upstreamAddress, 0), start);
         });
+    }
+
+    /**
+
+     * 过滤层命中（第 2 层本地黑名单/重写、第 4 层云端黑名单）的统一出口：
+     * 落日志口径、记指标、按动作构造响应，CUSTOM_CNAME 走补全链路。
+     *
+     * @param causeType 拦截来源：本地规则 → {@code LOCAL_BLACKLIST}、
+     *                  云端下发 → {@code API_BLACKLIST}（按判定层级而非组名区分，
+     *                  避免 API 规则源组被误记为本地）
+     */
+    private CompletionStage<DnsResponse> respondFilteredBlock(DnsExchange exchange,
+                                                              DnsRequest request,
+                                                              FilterResult.Blocked blocked,
+                                                              String causeType, long start) {
+        if (blocked.matchedRule() != null) {
+            exchange.attribute(ATTR_MATCHED_RULE, blocked.matchedRule());
+        }
+        exchange.attribute(ATTR_CAUSE_TYPE, causeType);
+        // 拦截口径：仅黑名单与自定义拦截（BLOCK_NXDOMAIN）计入 dns.query.blocked；
+        // 白名单不拦截、重写（REWRITE_A/AAAA、CUSTOM_CNAME）属改写而非拦截，均不计入。
+        boolean blockNxdomain = blocked.action().type() == FilterActionType.BLOCK_NXDOMAIN;
+        exchange.attribute(ATTR_BLOCKED, blockNxdomain);
+        // 过滤命中（拦截或重写）都不回源，统一排除在缓存命中率统计之外。
+        exchange.attribute(ATTR_FILTER_BLOCKED, blocked.action().type() != FilterActionType.PASS);
+        if (blockNxdomain) {
+            metrics.incrementCounter("dns.query.blocked");
+        } else {
+            metrics.incrementCounter("dns.query.rewritten");
+        }
+        if (blocked.action().type() == FilterActionType.CUSTOM_CNAME) {
+            return completeCname(exchange, request, blocked, start);
+        }
+        DnsResponse filterResponse = buildFilterResponse(request, blocked);
+        return CompletableFuture.completedFuture(
+                finish(exchange, request, filterResponse, start));
     }
 
     private DnsResponse buildFilterResponse(DnsRequest request, FilterResult.Blocked blocked) {

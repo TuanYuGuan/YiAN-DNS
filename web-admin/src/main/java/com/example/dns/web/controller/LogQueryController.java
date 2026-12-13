@@ -17,6 +17,7 @@ import com.example.dns.storage.AiDgaLogRecord;
 import com.example.dns.storage.AuditLogRecord;
 import com.example.dns.storage.ErrorLogRecord;
 import com.example.dns.storage.ErrorLogService;
+
 import com.example.dns.storage.LogLevel;
 import com.example.dns.storage.LogQuery;
 import com.example.dns.storage.LogRuntimeSettings;
@@ -80,6 +81,7 @@ public final class LogQueryController {
     private static final String TYPE_SLOW = "slow";
     /** AI 疑似 DGA 威胁日志（观察模式）：{@code ai_dga_logs} 表物理分页。 */
     static final String TYPE_AI_DGA = "ai_dga";
+
     /** 看板 ALL 模式：{@code error_logs} + {@code slow_logs} 统一视图（不含 audit/runtime）。 */
     static final String TYPE_ALL = "all";
     /** 看板解析日志口径：{@code query_logs} 表物理分页（早期「查询日志」页面的数据流）。 */
@@ -124,6 +126,7 @@ public final class LogQueryController {
         router.get("/api/v1/logs", this::dashboard);
         // AI 疑似威胁 Top5 聚合（段数 5，与单段模板 /api/v1/logs/{type} 不冲突，精确路由优先）
         router.get("/api/v1/logs/ai_dga/top_stats", this::aiDgaTopStats);
+
         router.get("/api/v1/logs/settings", this::settings);
         router.put("/api/v1/logs/settings", this::updateSettings);
         router.template("GET", "/api/v1/logs/{type}", this::list);
@@ -328,6 +331,7 @@ public final class LogQueryController {
                 out.addAll(mapAiDga(persistence.aiDgaLog().query(logQuery)));
                 yield persistence.aiDgaLog().count(logQuery);
             }
+
             case TYPE_ALL -> {
                 out.addAll(mapUnified(persistence.unifiedLog().query(logQuery)));
                 yield persistence.unifiedLog().count(logQuery);
@@ -500,6 +504,7 @@ public final class LogQueryController {
     }
 
     /**
+
      * 是否 AI DGA 拦截行（与前端 {@code isAiDgaBlock} 同口径）：causeType 优先，
      * 兼容旧数据缺 cause_type 时的中文 matchedRule 文案。
      */

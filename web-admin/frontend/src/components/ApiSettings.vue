@@ -1,6 +1,9 @@
 <template>
-  <div class="api-settings">
-    <el-tabs v-model="activeTab" class="api-tabs">
+  <div class="page-wrapper page-container">
+    <!-- 页面级标题：蓝竖线统一由全局 .page-title 绘制 -->
+    <div class="page-title">API 设置</div>
+    <div class="api-settings">
+      <el-tabs v-model="activeTab" class="api-tabs">
       <!-- ===== 区域 A：授权状态 ===== -->
       <el-tab-pane label="授权状态" name="license">
         <div v-loading="statusLoading" class="license-panel">
@@ -171,7 +174,8 @@
           </el-table>
         </div>
       </el-tab-pane>
-    </el-tabs>
+      </el-tabs>
+    </div>
   </div>
 </template>
 
@@ -468,11 +472,8 @@ onMounted(() => {
 
 <style scoped>
 .api-settings {
-  background: #fff;
-  border: 1px solid #eef2f7;
-  border-radius: 12px;
-  padding: 18px 20px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  /* 外层留白由 .page-wrapper 提供；此处只保留布局约束，避免重复套壳 */
+  min-width: 0;
 }
 
 .api-tabs :deep(.el-tabs__header) {
@@ -557,7 +558,8 @@ onMounted(() => {
   gap: 8px;
   margin-left: auto;
   padding-left: 14px;
-  border-left: 1px solid #e2e8f0;
+  /* 排版分隔线统一引用全局线色令牌（非卡片边框） */
+  border-left: 1px solid var(--yd-line-row, #ebeef5);
 }
 
 .auto-label {

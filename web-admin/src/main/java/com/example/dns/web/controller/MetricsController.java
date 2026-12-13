@@ -43,7 +43,11 @@ public final class MetricsController {
             // dns.connections.active 为 gauge 型瞬时值，从 ConnectionsTracker 读出后并入 counters
             "dns.connections.rejected", "dns.connections.slowloris_killed",
             // AI 模型热更新累计成功/失败（由 dns-proxy 的 AiModelUpdater 埋点）
-            "ai.model.update.success", "ai.model.update.failed");
+            "ai.model.update.success", "ai.model.update.failed",
+            // AI 链拦截：DGA 概率拦截（总拦截口径仍在 dns.query.blocked，这里逐项审计）
+            "dns.query.ai.blocked",
+            // 阶段二受信路由命中（域名分流 Split DNS）：直连指定上游、跳过 AI 检测
+            "dns.query.routing.hit");
 
     private static final List<ProtocolCounter> PROTOCOLS = List.of(
             new ProtocolCounter("UDP", "UDP"),

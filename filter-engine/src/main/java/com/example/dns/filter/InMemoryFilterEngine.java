@@ -12,6 +12,7 @@
 
 package com.example.dns.filter;
 
+import com.example.dns.api.DnsRequest;
 import com.example.dns.core.util.DomainName;
 
 import java.util.Set;
@@ -36,6 +37,31 @@ public final class InMemoryFilterEngine implements FilterEngine {
             }
         }
         return FilterDecision.DEFAULT;
+    }
+
+    /**
+     * 分段评估：本引擎只持有本地名单，白名单段查 allowlist、本地规则段查 blocklist、
+     * 云端两段恒放行（云端组由 {@code UserAwareFilterEngine} 的动态组承载）。
+     */
+    @Override
+    public FilterResult evaluateStage(DnsRequest request, FilterStage stage) {
+        String qname = DomainName.normalize(request.normalizedQname());
+        if (stage == FilterStage.LOCAL_RULES) {
+            for (String blocked : blocklist) {
+                if (DomainName.isSubdomainOf(qname, blocked)) {
+                    return FilterResult.blockedNx();
+                }
+            }
+            return FilterResult.allowed();
+        }
+        if (stage == FilterStage.LOCAL_ALLOWLIST) {
+            for (String allowed : allowlist) {
+                if (DomainName.isSubdomainOf(qname, allowed)) {
+                    return FilterResult.allowedBy(allowed, "allowlist");
+                }
+            }
+        }
+        return FilterResult.allowed();
     }
 
     @Override

@@ -189,6 +189,11 @@ public final class SqliteStorage implements AutoCloseable {
             "CREATE INDEX IF NOT EXISTS idx_query_logs_timestamp ON query_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_query_logs_domain ON query_logs(domain)",
             "CREATE INDEX IF NOT EXISTS idx_query_logs_client_ip ON query_logs(client_ip)",
+            // AI 拦截研判：query_logs 的 cause_type 窗口筛选（AI_DGA_BLOCK）与
+            // 时间排序走本复合索引——扫描代价只与拦截行数相关；
+            // IF NOT EXISTS 对存量库幂等即刻生效
+            "CREATE INDEX IF NOT EXISTS idx_query_logs_cause_ts"
+                    + " ON query_logs(cause_type, timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_error_logs_timestamp ON error_logs(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_runtime_logs_timestamp ON runtime_logs(timestamp)",

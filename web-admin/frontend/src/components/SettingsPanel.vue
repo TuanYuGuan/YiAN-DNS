@@ -1,7 +1,7 @@
 <template>
-  <div class="panel settings-panel">
+  <div class="page-wrapper page-container settings-panel">
     <div class="settings-head">
-      <div class="settings-heading">
+      <div class="settings-heading page-title">
         <span class="settings-caption">设置</span>
         <span class="settings-current">{{ sectionTitle }}</span>
       </div>
@@ -201,104 +201,42 @@
       </el-tabs>
     </el-form>
 
-    <el-form v-else-if="section === 'service'" label-width="150px" class="settings-form" @submit.prevent>
-      <section class="settings-section">
-        <div class="section-title">上游设置</div>
-        <el-form-item label="上游 DNS 服务器">
-          <div class="upstream-block">
-            <div class="upstream-toolbar">
-              <span class="form-tip">支持 UDP / TCP / DOT / DOH / YIANLINK；保存后立即生效，无需重启</span>
-              <div class="upstream-actions">
-                <el-button size="small" :loading="resettingUpstreams" @click="resetUpstreams">
-                  重置上游状态
-                </el-button>
-                <el-button type="primary" plain size="small" @click="addUpstream">+ 添加</el-button>
-              </div>
-            </div>
-            <el-table :data="service.upstreams" size="small" border class="upstream-edit-table">
-              <el-table-column label="地址" min-width="200">
-                <template #default="{ row }">
-                  <el-input v-model="row.address"
-                            placeholder="223.5.5.5 / https://doh.pub/dns-query / tls://dot.pub / yianlink://192.0.2.5:6833" />
-                </template>
-              </el-table-column>
-              <el-table-column label="协议" width="130">
-                <template #default="{ row }">
-                  <el-select v-model="row.protocol">
-                    <el-option v-for="p in UPSTREAM_PROTOCOLS" :key="p" :label="p" :value="p" />
-                  </el-select>
-                </template>
-              </el-table-column>
-              <el-table-column label="YiANLink 密钥" width="250">
-                <template #default="{ row }">
-                  <el-input v-if="row.protocol === 'YIANLINK'" v-model="row.psk"
-                            type="password" show-password
-                            placeholder="256 位 Base64 预共享密钥" />
-                  <span v-else class="form-tip">—</span>
-                </template>
-              </el-table-column>
-
-              <el-table-column label="操作" width="80" align="center">
-                <template #default="{ $index }">
-                  <el-button link type="danger" @click="removeUpstream($index)">删除</el-button>
-                </template>
-              </el-table-column>
-            </el-table>
-          </div>
-        </el-form-item>
-
-        <el-form-item label="上游查询方式">
-          <el-select v-model="service.strategy" class="time-select">
-            <el-option label="负载均衡" value="ROUND_ROBIN" />
-            <el-option label="趋势预测" value="TREND_PREDICTION" />
-            <el-option label="并行请求" value="PARALLEL" />
-          </el-select>
-        </el-form-item>
-
-        <el-form-item label="保存时重置状态">
-          <el-switch v-model="service.resetStateOnUpdate" />
-          <span class="form-tip">开启后每次保存都会清空熔断计数与 RTT 积分；关闭则尽量复用（上游节点增删会自动重置）</span>
-        </el-form-item>
-      </section>
-
-      <div class="section-divider"></div>
-
-      <section class="settings-section">
-        <div class="section-title">缓存设置</div>
-        <el-form-item label="开启缓存">
-          <el-switch v-model="service.cache.enabled" />
-        </el-form-item>
-        <el-form-item label="最大缓存时间">
-          <el-input-number v-model="service.cache.maxTtlSeconds" :min="0" :max="604800"
-                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-          <span class="time-hint">秒（0 = 不限制，超过则截断）</span>
-        </el-form-item>
-        <el-form-item label="最小缓存时间">
-          <el-input-number v-model="service.cache.minTtlSeconds" :min="0" :max="604800"
-                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-          <span class="time-hint">秒（0 = 不限制，低于则提升）</span>
-        </el-form-item>
-        <el-form-item label="缓存条目">
-          <el-input-number v-model="service.cache.maxEntries" :min="1" :max="10000000"
-                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-        </el-form-item>
-        <el-form-item label="默认 TTL">
-          <el-input-number v-model="service.cache.defaultTtlSeconds" :min="1" :max="604800"
-                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-          <span class="time-hint">秒（上游未返回 TTL 时使用）</span>
-        </el-form-item>
-        <el-form-item label="否定缓存 TTL">
-          <el-input-number v-model="service.cache.negativeTtlSeconds" :min="0" :max="604800"
-                           controls-position="right" :disabled="!service.cache.enabled" class="cache-input" />
-          <span class="time-hint">秒（NXDOMAIN 负缓存）</span>
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" :loading="saving.service" @click="saveService">保存配置</el-button>
-          <el-button @click="loadAll">重置</el-button>
-        </el-form-item>
-      </section>
-    </el-form>
-
+    <!-- DNS 服务合并页：上游 / 缓存 / 协议三页签共用同一份 reactive 状态；
+         保存与接口调用仍由本组件承载，子组件只负责展示与事件回传 -->
+    <div v-else-if="section === 'service'" class="settings-form dns-service-page">
+      <el-tabs v-model="dnsServiceTab" class="dns-service-tabs">
+        <el-tab-pane label="上游设置" name="upstream">
+          <UpstreamSettings
+            :service="service"
+            :protocols="UPSTREAM_PROTOCOLS"
+            :saving="saving.service"
+            :resetting="resettingUpstreams"
+            @add="addUpstream"
+            @remove="removeUpstream"
+            @reset-upstreams="resetUpstreams"
+            @save="saveService"
+            @reset="loadAll"
+          />
+        </el-tab-pane>
+        <el-tab-pane label="缓存设置" name="cache">
+          <CacheSettings
+            :service="service"
+            :saving="saving.service"
+            @save="saveService"
+            @reset="loadAll"
+          />
+        </el-tab-pane>
+        <el-tab-pane label="协议设置" name="protocol">
+          <ProtocolSettings
+            :protocol="protocol"
+            :saving="saving.protocol"
+            @save="saveProtocol"
+            @reset="loadAll"
+            @generate-psk="generateYianLinkPsk"
+          />
+        </el-tab-pane>
+      </el-tabs>
+    </div>
     <el-form v-else-if="section === 'rules'" label-width="0" class="settings-form rules-form" @submit.prevent>
       <el-tabs v-model="rules.active" class="rule-tabs" @tab-change="onRuleTabChange">
         <el-tab-pane v-for="def in RULE_LIST_DEFS" :key="def.key"
@@ -478,199 +416,25 @@
       </div>
     </el-form>
 
-    <el-form v-else-if="section === 'protocol'" label-width="150px" class="settings-form" @submit.prevent>
-      <el-form-item label="递归解析">
-        <el-switch v-model="protocol.recursionEnabled" />
-        <span class="time-hint">关闭后仅响应本地 Zone 权威解析，外部域名查询返回 REFUSED（RA=0）</span>
-      </el-form-item>
-      <el-form-item label="UDP-DNS">
-        <el-switch v-model="protocol.udpEnabled" />
-        <span class="protocol-port">端口</span>
-        <el-input-number v-model="protocol.udpPort" :min="1" :max="65535"
-                         controls-position="right" :disabled="!protocol.udpEnabled" class="port-input" />
-      </el-form-item>
-      <el-form-item label="TCP-DNS">
-        <el-switch v-model="protocol.tcpEnabled" />
-        <span class="protocol-port">端口</span>
-        <el-input-number v-model="protocol.tcpPort" :min="1" :max="65535"
-                         controls-position="right" :disabled="!protocol.tcpEnabled" class="port-input" />
-      </el-form-item>
-      <el-form-item label="YiANLink">
-        <el-switch v-model="protocol.yianLinkEnabled" />
-        <span class="time-hint">YiAN-Link 私有传输（AES-256-GCM + PSK，无需证书）</span>
-      </el-form-item>
-      <template v-if="protocol.yianLinkEnabled">
-        <el-form-item label="YiANLink 端口">
-          <el-input-number v-model="protocol.yianLinkPort" :min="1" :max="65535"
-                           controls-position="right" class="port-input" />
-        </el-form-item>
-        <el-form-item label="预共享密钥">
-          <div class="psk-row">
-            <el-input v-model="protocol.yianLinkPsk" type="password" show-password
-                      placeholder="256 位 Base64（32 字节）" class="system-input" />
-            <el-button size="small" @click="generateYianLinkPsk">随机生成</el-button>
-          </div>
-          <div class="time-hint psk-hint">客户端需配置同一密钥；保存后需重启服务才会建立监听</div>
-        </el-form-item>
-      </template>
-      <el-form-item label="加密DNS">
-        <el-switch v-model="protocol.secureEnabled" />
-        <span class="time-hint">DoT / DoH / DoQ（需提供证书与私钥）</span>
-      </el-form-item>
-      <template v-if="protocol.secureEnabled">
-        <el-form-item label="服务域名">
-          <el-input v-model="protocol.hostname" placeholder="dns.example.com（可选，用于证书匹配）" />
-        </el-form-item>
-        <el-form-item label="DoT 端口">
-          <el-input-number v-model="protocol.dotPort" :min="1" :max="65535" controls-position="right" class="port-input" />
-        </el-form-item>
-        <el-form-item label="DoH 端口">
-          <el-input-number v-model="protocol.dohPort" :min="1" :max="65535" controls-position="right" class="port-input" />
-        </el-form-item>
-        <el-form-item label="DoQ 端口">
-          <el-input-number v-model="protocol.doqPort" :min="1" :max="65535" controls-position="right" class="port-input" />
-        </el-form-item>
-        <el-form-item label="最低 TLS 版本">
-          <el-select v-model="protocol.minTlsVersion" class="time-select">
-            <el-option label="TLS 1.3（默认，最高安全）" value="TLSv1.3" />
-            <el-option label="TLS 1.2（老客户端过渡）" value="TLSv1.2" />
-          </el-select>
-          <span class="time-hint">作用于 DoT/DoH（默认 TLS 1.3，1.2 仅老客户端过渡）；DoT 不协商 ALPN；DoQ 固定 TLS 1.3</span>
-        </el-form-item>
-        <el-form-item label="证书位置">
-          <el-input v-model="protocol.certFile" placeholder="TLS/fullchain.pem" />
-        </el-form-item>
-        <el-form-item label="私钥位置">
-          <el-input v-model="protocol.keyFile" placeholder="TLS/privkey.pem" />
-        </el-form-item>
-      </template>
-      <el-form-item>
-        <el-button type="primary" :loading="saving.protocol" @click="saveProtocol">保存配置</el-button>
-        <el-button @click="loadAll">重置</el-button>
-      </el-form-item>
-      <div class="form-tip notes">
-        协议开关与端口保存后立即重建监听；切换瞬间可能有短暂中断，失败时自动回滚到上一套配置。
-        所有设置会写入配置文件，重启后自动沿用。若 UDP 与 TCP 均关闭将无法保存（至少启用一种）。
-        YiANLink 监听仅在服务启动时装配，修改开关、端口或密钥后需重启服务生效。
 
-      </div>
-    </el-form>
-
-    <!-- ===== AI Engine 分区 ===== -->
-    <el-form v-else-if="section === 'ai'" label-width="150px" class="settings-form" @submit.prevent>
-      <el-alert v-if="aiEngineLocked" type="warning" :closable="false" show-icon
-                class="ai-lock-alert"
-                title="当前授权版本不支持 AI Engine"
-                description="AI Engine 仅高级版可用；专业版与企业免费版均不可开启，如需使用请升级授权。" />
-
-      <section class="settings-section">
-        <div class="section-title">AI Engine</div>
-        <el-form-item label="AI Engine 开关">
-          <el-switch v-model="ai.engineEnabled" :disabled="aiEngineLocked" />
-          <span class="time-hint">
-            开启后对 DNS 查询做 DGA 疑似检测（观察模式：仅记录日志、绝不拦截、不修改响应）
-          </span>
-        </el-form-item>
-        <el-form-item label="AI 运行模式">
-          <el-select
-            v-model="ai.mode"
-            :disabled="aiEngineLocked"
-            style="width: 260px"
-            @change="onAiModeChange"
-          >
-            <el-option label="观察模式 (仅告警不拦截)" value="OBSERVE" />
-            <el-option label="拦截模式 (直接阻断恶意域名)" value="BLOCK" />
-          </el-select>
-          <span class="time-hint">
-            {{ ai.mode === 'BLOCK'
-              ? 'AI 判定恶意（概率 > 阈值）的域名将被 NXDOMAIN 阻断；云端 AI 拦截白名单降噪豁免的域名仍正常解析'
-              : '仅记录日志与告警，绝不拦截任何 DNS 请求（建议先以本模式观察并做白名单降噪）' }}
-          </span>
-        </el-form-item>
-        <el-form-item label="AI 异常域名上报">
-          <el-switch v-model="ai.reportEnabled" :disabled="aiEngineLocked" />
-          <span class="time-hint">
-            将高置信疑似异常域名上报至云端威胁情报
-          </span>
-        </el-form-item>
-        <!-- 开启后联动：特征库版本下拉（语义化数值倒序，首项标注最新） -->
-        <el-form-item v-if="ai.engineEnabled && !aiEngineLocked" label="特征库版本">
-          <el-select
-            v-model="ai.pinnedVersion"
-            :loading="aiVersionBusy"
-            :disabled="aiVersionBusy || !ai.available"
-            style="width: 360px"
-            @change="applyAiModelVersion"
-          >
-            <el-option
-              value="auto"
-              :label="'自动 · 跟随云端最新' + (aiLatestVersion ? '（' + aiLatestVersion + '｜最新）' : '')"
-            />
-            <el-option
-              v-for="(item, idx) in sortedAiVersions"
-              :key="item.version"
-              :value="item.version"
-              :label="aiVersionLabel(item, idx)"
-            />
-          </el-select>
-          <span class="time-hint">
-            {{ ai.available
-              ? '本地当前生效：' + (ai.localModelVersion || '默认模型') + '；切换即刻热替换'
-              : '未绑定 API Key 或授权不足，无法拉取云端版本列表' }}
-          </span>
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" :loading="saving.ai" :disabled="aiEngineLocked"
-                     @click="saveAiEngine">保存配置</el-button>
-          <el-button @click="loadAll">重置</el-button>
-        </el-form-item>
-      </section>
-
-      <section class="settings-section">
-        <div class="section-title">特征库版本信息</div>
-        <el-descriptions :column="2" border size="small" class="ai-version-desc">
-          <el-descriptions-item label="特征库版本">
-            {{ featureDisplay.version }}
-            <el-tag
-              v-if="featureDisplay.latestTag"
-              size="small" type="success" class="latest-tag"
-            >最新</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="版本策略">{{ featureDisplay.strategy }}</el-descriptions-item>
-          <el-descriptions-item label="白名单条目数">
-            {{ featureDisplay.allowlist }}
-            <span v-if="featureDisplay.allowlistSync" class="time-hint">
-              同步于 {{ featureDisplay.allowlistSync }}
-            </span>
-          </el-descriptions-item>
-          <el-descriptions-item label="更新日期">{{ featureDisplay.updatedAt }}</el-descriptions-item>
-          <el-descriptions-item label="模型架构">{{ featureDisplay.model }}</el-descriptions-item>
-          <el-descriptions-item label="词表 / 嵌入">{{ featureDisplay.vocab }}</el-descriptions-item>
-          <el-descriptions-item label="卷积层">{{ featureDisplay.conv }}</el-descriptions-item>
-          <el-descriptions-item label="训练样本">{{ featureDisplay.trainSamples }}</el-descriptions-item>
-          <el-descriptions-item label="验证准确率">{{ featureDisplay.accuracy }}</el-descriptions-item>
-        </el-descriptions>
-        <div class="form-tip notes">{{ featureDisplay.tip }}</div>
-      </section>
-    </el-form>
   </div>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import UpstreamSettings from './UpstreamSettings.vue'
+import CacheSettings from './CacheSettings.vue'
+import ProtocolSettings from './ProtocolSettings.vue'
 import {
   clearQueryLog as apiClearQueryLog,
   clearStats as apiClearStats,
-  fetchAiEngineStatus,
-  fetchAiModelVersions,
   fetchConfig,
   fetchSystemInfo,
   resetUpstreamState as apiResetUpstreamState,
   restartService,
   saveConfig,
   shutdownService,
-  triggerAiEngineCheck
 } from '../api/settings.js'
 import {
   fetchRuleList,
@@ -678,7 +442,6 @@ import {
   saveRuleContent,
   saveRuleSources
 } from '../api/rules.js'
-import { fetchLicenseStatus } from '../api/license.js'
 
 
 const UPSTREAM_PROTOCOLS = ['UDP', 'TCP', 'DOT', 'DOH', 'YIANLINK']
@@ -745,23 +508,23 @@ const section = defineModel('section', { default: 'basic' })
 
 const SECTION_TITLES = {
   basic: '基本设置',
-  service: 'DNS服务',
+  service: 'DNS 服务',
   rules: '管控规则',
-  ai: 'AI Engine',
   protocol: 'DNS协议'
 }
 const SECTION_DESCS = {
   basic: '系统运行状态、数据存储位置与服务控制',
   service: '上游 DNS 服务器、查询策略与缓存参数',
   rules: '黑白名单、域名分流与重写规则',
-  ai: 'AI 引擎开关、异常域名上报与特征库版本信息',
   protocol: '监听协议、端口与加密传输配置'
 }
 const sectionTitle = computed(() => SECTION_TITLES[section.value] || '设置')
 const sectionDesc = computed(() => SECTION_DESCS[section.value] || '')
 
 const basicTab = ref('system')
-const saving = reactive({ system: false, log: false, service: false, protocol: false, ai: false })
+// DNS 服务合并页页签（纯 UI 状态，表单数据仍由 service/protocol 持有）
+const dnsServiceTab = ref('upstream')
+const saving = reactive({ system: false, log: false, service: false, protocol: false })
 const clearing = ref(false)
 const restarting = ref(false)
 const shuttingDown = ref(false)
@@ -910,11 +673,6 @@ function startSystemInfoPolling() {
     if (section.value === 'basic' && basicTab.value === 'system') {
       loadSystemInfo()
     }
-    // AI 分区：轮询引擎状态 + 授权等级（感知授权升级与模型异步热更新，开启后表格自动刷新）
-    if (section.value === 'ai') {
-      loadAiEngine()
-      loadLicenseStatus()
-    }
   }, SYSTEM_INFO_INTERVAL)
 }
 
@@ -957,297 +715,6 @@ const protocol = reactive({
   doqPort: 853,
   certFile: 'TLS/fullchain.pem',
   keyFile: 'TLS/privkey.pem'
-})
-
-// ===== AI Engine 分区：开关 / 异常上报 / 特征库版本 =====
-const ai = reactive({
-  engineEnabled: false,
-  reportEnabled: false,
-  mode: 'OBSERVE',
-  available: false,
-  pinnedVersion: 'auto',
-  localModelVersion: '',
-  allowlistCount: 0,
-  allowlistLastSyncAt: '',
-  // 后端 status 真实指标（仅模型加载成功时有值；未装配/未加载为 null/空串，绝不兜底假数据）
-  localAccuracy: null,
-  localTrainSamples: null,
-  localReleaseDate: ''
-})
-const aiVersions = ref([])
-const aiVersionBusy = ref(false)
-
-/** 解析 vX.Y.Z → 数值三元组；非法返回 null（不参与比较排序沉底）。 */
-function parseSemver(v) {
-  const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(String(v || '').trim())
-  if (!m) return null
-  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]) }
-}
-
-/**
- * 语义化数值比较（红线：严禁字符串序 —— v1.10.0 必须大于 v1.9.0，
- * 与后端 AiModelStore.compareVersions 同口径）。
- */
-function semverCompare(a, b) {
-  const pa = parseSemver(a)
-  const pb = parseSemver(b)
-  if (!pa && !pb) return 0
-  if (!pa) return -1
-  if (!pb) return 1
-  if (pa.major !== pb.major) return pa.major - pb.major
-  if (pa.minor !== pb.minor) return pa.minor - pb.minor
-  return pa.patch - pb.patch
-}
-
-/** 云端版本<b>数值降序</b>列表：idx===0 即“最新”（唯一判定依据）。 */
-const sortedAiVersions = computed(() =>
-  [...aiVersions.value].sort((a, b) => semverCompare(b.version, a.version))
-)
-
-/** 最新版号（列表首位；空表为空串）。 */
-const aiLatestVersion = computed(() =>
-  sortedAiVersions.value.length > 0 ? sortedAiVersions.value[0].version : ''
-)
-
-/** 表格信息口径版本：本地已生效 > pinned 指定目标 > 云端最新首条。 */
-const aiInfoVersion = computed(() => {
-  if (ai.localModelVersion) return ai.localModelVersion
-  const pinned = ai.pinnedVersion
-  if (pinned && pinned !== 'auto') return pinned
-  return aiLatestVersion.value || ''
-})
-
-/** 下拉选项文字：v1.0.2 (2026-12-02 | 准确率: 95.7%) + idx0 追加（最新）。 */
-function aiVersionLabel(item, idx) {
-  const date = String(item.releaseDate || '').slice(0, 10) || '—'
-  const acc = Number(item.accuracy) || 0
-  const accText = acc > 0
-    ? ` | 准确率: ${(acc > 1 ? acc : acc * 100).toFixed(1)}%`
-    : ''
-  const base = `${item.version} (${date}${accText})`
-  if (idx === 0) return base + '（最新）'
-  if (item.latest) return base + '（当前发布）'
-  return base + (item.version === ai.localModelVersion ? '（本地生效）' : '')
-}
-
-/** 拉取 AI Engine 运行态；可用时顺带取云端版本列表（失败静默空表）。 */
-async function loadAiEngine() {
-  try {
-    const st = await fetchAiEngineStatus()
-    if (st) {
-      ai.available = st.available === true
-      ai.pinnedVersion = st.pinnedVersion || 'auto'
-      ai.localModelVersion = st.localModelVersion || ''
-      ai.allowlistCount = Number(st.allowlistCount) || 0
-      ai.allowlistLastSyncAt = st.allowlistLastSyncAt || ''
-      // 真实模型指标：后端仅在加载成功时给数值，未加载为 null/空串（保持 null 语义，不转 0）
-      ai.localAccuracy = (st.accuracy === null || st.accuracy === undefined) ? null : Number(st.accuracy)
-      ai.localTrainSamples = (st.trainSamples === null || st.trainSamples === undefined) ? null : Number(st.trainSamples)
-      ai.localReleaseDate = st.releaseDate || ''
-    }
-    if (ai.available) {
-      const data = await fetchAiModelVersions()
-      aiVersions.value = (data && data.versions) || []
-    } else {
-      aiVersions.value = []
-    }
-  } catch (e) {
-    console.warn('[DNS控制台] AI Engine 状态加载失败（版本选择隐藏）:', e)
-    ai.available = false
-    aiVersions.value = []
-  }
-}
-
-/**
- * 应用所选特征库版本：写配置 filter.aiModelVersion（持久化热更新，后端
- * applyAiDga 同步 pinned 并异步对齐）→ 触发立即检查 → 刷新快照。
- * @param {string} version 'auto' 或语义化版本号
- */
-async function applyAiModelVersion(version) {
-  if (aiVersionBusy.value) return
-  aiVersionBusy.value = true
-  const previous = ai.pinnedVersion
-  try {
-    await saveConfig({ filter: { aiModelVersion: version } })
-    try {
-      await triggerAiEngineCheck()
-    } catch (ignore) {
-      /* 对齐触发失败不阻断：24h 周期兜底 */
-    }
-    ElMessage.success(version === 'auto'
-      ? '已恢复自动模式：跟随云端最新版本'
-      : `已指定特征库版本 ${version}，正在热替换…`)
-    await loadAiEngine()
-  } catch (e) {
-    console.error('[DNS控制台] 应用特征库版本失败:', e)
-    ElMessage.error('应用失败：' + e.message)
-    await loadAiEngine()
-  } finally {
-    aiVersionBusy.value = false
-    void previous
-  }
-}
-
-// 已加载 DGA 1D-CNN 模型的结构事实（仅 featureInfoActive 时展示；指标一律走真实数据源）
-const AI_FEATURE_LIBRARY = {
-  model: 'DGA-CNN（1D-CNN）',
-  vocab: '128 × 16',
-  conv: '32 通道 × 核 3'
-}
-
-const licenseStatus = reactive({
-  bound: false,
-  valid: false,
-  tier: '',
-  tierName: '社区版',
-  loaded: false
-})
-
-/** AI Engine 仅高级版（PREMIUM）可用：未绑定、未加载、专业版/企业免费版等其余等级一律锁定。 */
-const aiEngineLocked = computed(() => {
-  if (!licenseStatus.loaded) return true
-  if (!licenseStatus.bound) return true
-  const tier = String(licenseStatus.tier || '').toUpperCase()
-  return tier !== 'PREMIUM'
-})
-
-/** 读取授权状态（决定 AI Engine 是否锁定）。 */
-async function loadLicenseStatus() {
-  try {
-    const status = await fetchLicenseStatus()
-    if (status) {
-      licenseStatus.bound = status.bound === true
-      licenseStatus.valid = status.valid === true
-      licenseStatus.tier = String(status.tier || '')
-      licenseStatus.tierName = status.tierName || '社区版'
-    }
-  } catch (e) {
-    console.warn('[DNS控制台] 授权状态加载失败，AI Engine 按社区版处理:', e)
-  } finally {
-    licenseStatus.loaded = true
-    if (aiEngineLocked.value) {
-      ai.engineEnabled = false
-      ai.reportEnabled = false
-    }
-  }
-}
-
-/**
- * 运行模式切换防呆红线：选择「拦截模式」必须弹高危二次确认；
- * 用户取消（或关闭弹窗）立即弹回「观察模式」，不落任何后端写请求。
- */
-function onAiModeChange(value) {
-  if (value !== 'BLOCK') {
-    return
-  }
-  ElMessageBox.confirm(
-    '⚠️ 拦截模式将直接阻断被 AI 判定为恶意的域名解析。'
-      + '在开启前，请确保您已充分使用观察模式并对误报进行了白名单降噪。是否确认开启？',
-    '高危操作确认',
-    { type: 'warning', confirmButtonText: '确认开启拦截', cancelButtonText: '保持观察模式' }
-  ).catch(() => {
-    ai.mode = 'OBSERVE'
-  })
-}
-
-/** 保存 AI Engine 开关（深合并写入 filter.aiDgaEnabled / filter.aiReportEnabled / filter.aiDgaMode 与版本偏好，后端热更新立即生效）。 */
-async function saveAiEngine() {
-  if (aiEngineLocked.value) {
-    ElMessage.warning('AI Engine 仅高级版可用，当前授权版本无法开启')
-    return
-  }
-  saving.ai = true
-  try {
-    // 版本偏好、上报开关与运行模式随开关一并落盘（后端 applyAiDga 热同步，
-    // BLOCK↔OBSERVE 切换免重启即刻生效）
-    await saveConfig({
-      filter: {
-        aiDgaEnabled: ai.engineEnabled,
-        aiModelVersion: ai.pinnedVersion || 'auto',
-        aiReportEnabled: ai.reportEnabled,
-        aiDgaMode: ai.mode
-      }
-    })
-    try {
-      await triggerAiEngineCheck()
-    } catch (ignore) {
-      /* 对齐触发失败不阻断（24h 周期兜底） */
-    }
-    if (!ai.engineEnabled && ai.allowlistCount >= 0) {
-      // 开关关闭不影响白名单/版本展示刷新
-    }
-    await loadAiEngine()
-    ElMessage.success('AI Engine 配置已保存并立即生效')
-  } catch (e) {
-    console.error('[DNS控制台] AI Engine 保存失败:', e)
-    ElMessage.error('保存失败：' + e.message)
-  } finally {
-    saving.ai = false
-  }
-}
-
-/** 信息展示版本对应的云端条目（发布日期/训练样本/准确率；未命中 null 回退静态口径）。 */
-const aiLocalVersionMeta = computed(() => {
-  if (!aiInfoVersion.value) return null
-  const cur = sortedAiVersions.value.find((i) => i.version === aiInfoVersion.value)
-  return cur || null
-})
-
-/**
- * 特征库信息是否生效：AI 开启 + 后端可用 + 有真实版本口径
- * （本地已加载 / pinned 指定 / 云端列表有版本，三者任一）。
- * 不满足任一条件 → 表格全部展示 '-'，杜绝「未生效却展示高精数据」假象。
- */
-const featureInfoActive = computed(() =>
-  ai.engineEnabled === true && ai.available === true && Boolean(aiInfoVersion.value)
-)
-
-/**
- * 特征库版本信息统一展示（模板唯一数据源）。
- * 未生效：九项全 '-' + 未生效提示语；生效：真实数据（云端命中 > status 本地指标 > '-'），
- * 模型架构/词表/卷积层为已加载模型的结构事实，仅生效时展示。
- */
-const featureDisplay = computed(() => {
-  if (!featureInfoActive.value) {
-    return {
-      version: '-',
-      strategy: '-',
-      allowlist: '-',
-      allowlistSync: '',
-      updatedAt: '-',
-      model: '-',
-      vocab: '-',
-      conv: '-',
-      trainSamples: '-',
-      accuracy: '-',
-      latestTag: false,
-      tip: '开启 AI Engine 并绑定有效授权后，将展示云端下发的特征库信息。'
-    }
-  }
-  const meta = aiLocalVersionMeta.value
-  const cloudSamples = Number(meta && meta.trainSamples) || 0
-  const cloudAcc = Number(meta && meta.accuracy) || 0
-  const samples = cloudSamples > 0 ? cloudSamples : (Number(ai.localTrainSamples) || 0)
-  const acc = cloudAcc > 0 ? cloudAcc : (Number(ai.localAccuracy) || 0)
-  const date = meta && meta.releaseDate
-    ? String(meta.releaseDate).slice(0, 10)
-    : (ai.localReleaseDate ? String(ai.localReleaseDate).slice(0, 10) : '-')
-  return {
-    version: aiInfoVersion.value,
-    strategy: ai.pinnedVersion === 'auto' || !ai.pinnedVersion
-      ? '自动（跟随云端最新）' : '指定：' + ai.pinnedVersion,
-    allowlist: String(ai.allowlistCount || 0),
-    allowlistSync: ai.allowlistLastSyncAt ? String(ai.allowlistLastSyncAt).slice(0, 10) : '',
-    updatedAt: date,
-    model: AI_FEATURE_LIBRARY.model,
-    vocab: AI_FEATURE_LIBRARY.vocab,
-    conv: AI_FEATURE_LIBRARY.conv,
-    trainSamples: samples > 0 ? samples.toLocaleString('en-US') : '-',
-    accuracy: acc > 0 ? `${(acc > 1 ? acc : acc * 100).toFixed(2)}%` : '-',
-    latestTag: Boolean(ai.localModelVersion && ai.localModelVersion === aiLatestVersion.value),
-    tip: '特征库默认随发布版本内置；绑定 API Key 并开启 AI Engine 后可选择应用云端版本，'
-      + '白名单条目数来自云端「AI 拦截白名单」热更同步。'
-  }
 })
 
 const ruleTemplate = () => ({
@@ -1395,19 +862,6 @@ async function loadAll() {
     protocol.certFile = server.tls?.certFile || 'TLS/fullchain.pem'
     protocol.keyFile = server.tls?.keyFile || 'TLS/privkey.pem'
 
-    // AI Engine：filter.aiDgaEnabled / filter.aiReportEnabled 以落盘配置为唯一事实
-    // 来源（仅高级版可用，其余等级锁定为关；上报开关不再走 localStorage 本地记忆）
-    const filter = cfg.filter || {}
-    ai.engineEnabled = filter.aiDgaEnabled === true && !aiEngineLocked.value
-    ai.reportEnabled = filter.aiReportEnabled === true && !aiEngineLocked.value
-    // 运行模式回显：以落盘配置为唯一事实来源（非法/缺失一律回退观察模式，与后端净化同口径）
-    ai.mode = String(filter.aiDgaMode || 'OBSERVE').toUpperCase() === 'BLOCK'
-            && !aiEngineLocked.value ? 'BLOCK' : 'OBSERVE'
-    if (aiEngineLocked.value) {
-      ai.reportEnabled = false
-    }
-    // 运行态快照 + 云端版本列表 + 白名单条目数（AI 关闭也拉：条目数持续展示）
-    loadAiEngine()
   } catch (e) {
     console.warn('[DNS控制台] 加载配置失败:', e)
     ElMessage.error('配置加载失败：' + e.message)
@@ -2049,8 +1503,8 @@ watch([section, basicTab], ([sec, tab]) => {
 })
 
 onMounted(async () => {
-  // 先取授权等级（决定 AI Engine 是否锁定），再加载配置，避免开关回填绕过版本门槛
-  await loadLicenseStatus()
+  // v1.2.0-Beta.1 导航重构：AI Engine 提为一级页（AiEngine.vue），
+  // 本页不再加载授权门槛（原为 AI 分区锁定服务）
   await loadAll()
   loadSystemInfo()
   startSystemInfoPolling()
@@ -2070,25 +1524,26 @@ onBeforeUnmount(stopSystemInfoPolling)
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 18px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid #eef2f7;
+  /* 与 API 设置一致：标题下间距交给 .page-container 的 16px gap，不再额外叠加 */
+  margin-bottom: 0;
+  padding-bottom: 0;
+  border-bottom: none;
 }
 .settings-heading {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  align-items: center;
+  gap: 12px;
   min-width: 0;
 }
 .settings-caption {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   color: #94a3b8;
 }
 .settings-current {
-  font-size: 18px;
-  font-weight: 700;
-  color: #0f172a;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--yd-title-color, #333);
   white-space: nowrap;
 }
 .settings-desc {
@@ -2112,8 +1567,21 @@ onBeforeUnmount(stopSystemInfoPolling)
 .basic-tabs :deep(.el-tabs__header) {
   margin-bottom: 16px;
 }
+/* DNS 服务合并页：三页签沿用 AI Engine 的无界风，去底部灰线 + 统一页签间距 */
+.dns-service-tabs :deep(.el-tabs__header) {
+  margin-bottom: 16px;
+}
+.dns-service-tabs :deep(.el-tabs__nav-wrap::after) {
+  display: none;
+}
 .settings-section {
-  padding: 2px 0 4px;
+  /* 外层留白由 .page-wrapper 提供：内部分区保持透明，仅靠留白与细分隔成组 */
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
+  margin-bottom: 26px;
 }
 .section-title {
   display: flex;
@@ -2135,7 +1603,8 @@ onBeforeUnmount(stopSystemInfoPolling)
 .section-divider {
   height: 1px;
   margin: 26px 0 28px;
-  background: #e2e8f0;
+  /* 分区细线统一引用全局线色令牌（极浅灰，非硬边） */
+  background: var(--yd-line-row, #ebeef5);
 }
 .status-lines {
   display: flex;
@@ -2190,15 +1659,17 @@ onBeforeUnmount(stopSystemInfoPolling)
   gap: 18px;
 }
 .stat-card {
-  border: 1px solid #e2e8f0;
+  /* 内部状态子卡亦无界：浅底自成一区，去硬描边 */
+  border: none;
   border-radius: 8px;
   overflow: hidden;
-  background: #fff;
+  background: #f8fafc;
 }
 .stat-card-title {
   padding: 10px 14px;
   background: #f8fafc;
-  border-bottom: 1px solid #e2e8f0;
+  /* 行分隔线保留（极浅灰规范），统一引用全局线色令牌 */
+  border-bottom: 1px solid var(--yd-line-row, #ebeef5);
   color: #334155;
   font-size: 14px;
   font-weight: 600;
@@ -2210,7 +1681,8 @@ onBeforeUnmount(stopSystemInfoPolling)
 .stat-table th,
 .stat-table td {
   padding: 10px 14px;
-  border-bottom: 1px solid #eef2f7;
+  /* 保留行分隔线（行底极浅灰规范），统一引用全局线色令牌 */
+  border-bottom: 1px solid var(--yd-line-row, #ebeef5);
   font-size: 13px;
   text-align: left;
 }
@@ -2333,7 +1805,8 @@ onBeforeUnmount(stopSystemInfoPolling)
   margin-bottom: 12px;
   padding: 12px 14px;
   background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  /* 工具条去硬边框（无界极简） */
+  border: none;
   border-radius: 8px;
 }
 .rule-control {
@@ -2390,11 +1863,5 @@ onBeforeUnmount(stopSystemInfoPolling)
   border-color: #dc2626;
   color: #dc2626;
   background: #fef2f2;
-}
-.ai-lock-alert {
-  margin-bottom: 16px;
-}
-.ai-version-desc {
-  max-width: 760px;
 }
 </style>

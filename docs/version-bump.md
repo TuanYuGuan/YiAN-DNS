@@ -484,3 +484,196 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
 - **发布实证**：本轮为版本号变更，正式版 jar 以 `1.1.5` 重新打包生成
   `dns-proxy-1.1.5.jar`，SHA 与实跑横幅待打包轮记录（承 1.1.5-RC1 末次有效包
   `3509aad8…d8b7`）。
+### v1.2.0-Beta.1（2026-12-12，C2 与 DNS 隧道硬规则检测轮；API-Server 本轮无涉及）
+
+- **功能固化范围**（1D-CNN 模型零改动，纯 Java 硬规则短路；2026-12-12
+  同日防 OOM/防误杀强化轮并入）：
+  ① 新增 `HardRuleDetector`（dns-proxy/dga）——规则一：TXT/NULL 且归一化 QNAME
+  超 50 字符判「疑似 DNS 隧道」，NXDOMAIN 短路（`TUNNEL_BLOCK`）；规则二：10s
+  滑动窗口内对「非 A/AAAA/CNAME 类型查询」或「高熵域名」**按不同域名去重**
+  计数，同 IP >20 个即判「疑似 C2 扫描」，熔断 10s 内该 IP 一切查询
+  REFUSED（`C2_SCAN_BLOCK`）。强化轮：IP→窗口骨架改用项目既有 Caffeine 制品
+  （cache 模块同源、根 pom 统一版本，对 dns-proxy 由传递依赖提升为显式声明）
+  `expireAfterWrite(60s)`——每次可疑入窗显式 `put` 刷新写时钟（lastAccess
+  语义：只读流量不续命、60s 无入窗即回收）+ `maximumSize(100k)` W-TinyLFU
+  淘汰作伪造源洪水 OOM 硬上界；窗内域名滑窗淘汰仍为手写有序 `LinkedHashMap`
+  （Caffeine 只管条目生命周期）；高熵判定升级为**主体（剥离 TLD）原始香农熵**
+  `H = -Σp·log2(p) > 3.5` **且** 全 QNAME 长度 `> 20` 双条件（实测
+  www.baidu.com=2.64、词干 CDN 域=3.48 判低，随机哈希子域 ≥4.17 判高；
+  取代初版归一化 ≥0.90 口径），`lazySweep` 手写扫表随之删除；
+  `AiAllowlistUpdater` 白名单升为**第一道防线**（前置于熔断/隧道/C2 全部
+  判定——命中 `*.aliyuncs.com` 类降噪域整体豁免）；判定链外层
+  `try/catch(RuntimeException)` 静默放行自愈。热路径正常流量开销 =
+  一次 `getIfPresent` + ≤20 字符长度门短路，微秒级。
+  ② `AiDgaFilterHandler` 新增 `inspectVerdict`（原因口径随拦截原子返回，
+  旧 `inspect` 保留委派）；`setAllowlist` 桥接进检测器使白名单成为硬规则的
+  第一道防线（概率链路内原有豁免检查同步保留，双层同口径）；硬规则先于
+  CNN 推理执行，与 OBSERVE/BLOCK 模式无关——仅阻断规则明确命中流量，
+  概率链路「疑似」观察语义零回归。③ `RecordType` 新增 `NULL(10)`（dnsjava
+  `Type.value("NULL")` 原生可编码；`DnsjavaCodec.fromCode` 此前对 TYPE=10 查询
+  直接拒包，NULL 隧道样本无法进入判定链，属必要前置）。④ `DnsHandlerPipeline`
+  拦截属性/指标按 causeType 分流（`dns.query.tunnel.blocked` /
+  `dns.query.c2.blocked`，总口径 `dns.query.blocked` 不变），
+  `MetricsController.KNOWN_COUNTERS` 同步并补露 `dns.query.ai.blocked`；
+  前端 `DashboardLogs.vue` 原因列「AI 拦截（疑似隧道）/（疑似 C2）」紫色标签
+  （沿用 #f3e8ff/#a855f7 视觉规范，零新依赖）。
+  ⑤ **黑洞二部图失陷主机检测**（同轮扩展，`BipartiteGraphAnalyzer`）：
+  内网 ClientIP ↔ 恶意域名二部图——边生成于恶意命中（CNN 概率超阈值
+  **双模式**均产边：OBSERVE 不改响应但感染证据照常入图，与 `ai_dga_logs`
+  落盘同口径；隧道拦截产边先于返回 NXDOMAIN；C2 限流**不产边**，高熵≠恶意）；
+  5 分钟滑动窗内去重度数 ≥50 → 黑洞节点：独立 `blackholes` 表熔断 10 分钟
+  （期内该 IP **一切查询** REFUSED，causeType=`BLACKHOLE_BLOCK`、原因列
+  「AI 拦截（黑洞主机）」、`[CRITICAL]` 最高级告警每 IP 10s 节流），
+  熔断开图解耦（边滑出仍保持块期）到期自动解禁、再蓄满重断闭环。
+  内存防爆双闸：单 IP 集合 >1000 清空历史 + 全局 30s 节流 CRITICAL（伪造
+  域名洪水打不爆）；节点骨架 Caffeine `expireAfterWrite(5min)`（入边 put
+  续钟=lastActivity 语义）+ `maximumSize(50k)`。热路径=查询链一次
+  `getIfPresent` 熔断检查（无锁无分配），全链 `try/catch` 静默自愈。
+  研判出口：`GET /api/v1/admin/threats/blackholes`（鉴权路由 Top10：
+  clientIp/degree/lastSeenEpochMs/blackholed，Supplier 门面桥接——web-admin
+  零 dga 类型依赖，同 AiEngineFacade 契约；未装配 503、快照异常降级空表）；
+  首页运行看板新增「内网失陷主机（黑洞节点）TOP 10」紫色系列表卡
+  （`DashboardMetrics.vue`，零新依赖）。装配：`DnsGatewayApplication`
+  图单例随 handler 挂载/热更新复用（重建 handler 不丢历史图）。
+  ⑥ **硬规则威胁数据链**（AI Engine「C2/DNS 隧道威胁」页签后端）：
+  `storage-sqlite` 新增 `HardRuleLogStore`（`query_logs` 的
+  `cause_type IN ('TUNNEL_BLOCK','C2_SCAN_BLOCK','BLACKHOLE_BLOCK')` 稀疏
+  子集：窗口物理分页 + 独立 COUNT + Top5 双榜；域名侧
+  `LOWER(RTRIM(domain,'.'))` 归一聚合——12-05 尾点/大小写分裂陷阱的 SQL 级
+  修复延续）；新索引 `idx_query_logs_cause_ts (cause_type, timestamp)`——
+  索引条目数=拦截行数（攻击专属稀疏集），聚合代价与明细总量无关，无需物化；
+  门面 `SqlitePersistenceService.hardRule()`。
+  `LogQueryController`：`type=hard_rule` 纳入 `{type}` 模板与 dashboard
+  白名单（两处 400 文案同步）、`GET /api/v1/logs/hard_rule/top_stats`
+  （from/to 强制必传，校验与 ai_dga 端点同构）。
+  ⑦ **前端导航重构**（AI Engine 提一级）：左侧菜单「设置→AI Engine」子项
+  移除，一级菜单 `AI Engine` 置于「API 设置」与「综合日志」之间
+  （icon MagicStick）；新组件 `AiEngine.vue`（el-tabs 三页签，**lazy 首挂载
+  + v-show 保活**——切签不销毁、不重复初始化，子组件经 active prop 复显静默
+  刷新）：`AI 设置`=`AiEngineSettings.vue`（自 SettingsPanel 完整迁出——开关
+  /运行模式 BLOCK 高危二次确认防呆/上报开关/特征库 semver 数值降序下拉/
+  版本信息九项表/授权锁定/30s 静默轮询，契约与红线全保留，组件自治轮询仅
+  active+可见时运行）、`C2/DNS 隧道威胁`=`ThreatLogTable logType="hard"`、
+  `DGA 威胁`=`ThreatLogTable logType="dga"`（原「综合日志→AI 疑似威胁」页签
+  迁移件，置信概率三守卫保留）。`ThreatLogTable.vue` 公共威胁表：Top5 双卡
+  （dga 紫红/橙黄渐变，hard 紫粉/蓝紫渐变）、时间范围/关键字/后端物理分页
+  （limit=50）、详情抽屉（dga 观察说明/hard 拦截画像）；图表容器挂
+  ResizeObserver 解决 v-show 隐藏 0 宽高首渲。`SettingsPanel.vue` AI 分区
+  整体移除（模板+脚本+样式 −424 行，license/imports 去冗）；
+  `LogSettings.vue`「AI 疑似威胁」页签与详情抽屉/ECharts 引用全部移除
+  （745→458 行），仅存操作/错误/运行/慢日志四页签。零新依赖（Element Plus
+  + echarts/core 按需）。
+- **升版口径**：主干预备版 `1.2.0-SNAPSHOT` → `1.2.0-Beta.1`（14 个 `pom.xml` +
+  `package.json`/`package-lock.json` 根 2 处经 `npm install --package-lock-only`
+  更新，实证依赖树零污染：`"1.2.0-Beta.1"` 命中恰 2 处）+
+  `README.md`/`README_en.md` 各 8 处（版本行/jar 名/Docker tag/manifest 示例）；
+  代号区间 1.0.0→1.2.20 自动覆盖 **Marhaba**（`1.2.0-Beta.1` core 在区间内，
+  主代码零改动）；`PredictiveVirtualThreadGuardCalibrationTest` 新增
+  `1.2.0-Beta.1` 断言两行 + `SystemInfoSamplerTest` 一行；`1.2.0-SNAPSHOT`
+  保留于代号区间逻辑断言（测试输入非当前版本声明）与历史章节。
+- **测试基线**（黑洞图轮终数）：`HardRuleDetectorTest` **15/0**（隧道边界 50/51、
+  C2 去重计数/块期/隔离、Caffeine 60s 回收与 10k-IP 归零、maximumSize 洪泛封顶、
+  主体熵三例校准（www.baidu.com<3.5、tunnel 域>3.5、CDN 短域双重豁免）、
+  白名单第一道防线、黑洞熔断/隧道产边/白名单优先 3 例、热路径 <1ms 冒烟）+
+  `BipartiteGraphAnalyzerTest` **9/0**（用户用例①第 50 度熔断/②同域 100 次
+  度数恒 1、5min 滑窗与 10min 块期时序、熔断与图解耦、集合防爆清空、
+  maximumSize 上界、TopViews 降序+null 行字段、畸形入边忽略、解禁后再感染重断）+
+  `AiDgaGraphPipelineTest` **2/0**（黑洞全链口径：REFUSED/日志/指标/不回源/
+  无辜 IP 放行；真实 CNN 模型 OBSERVE 产边红线）+ `AiDgaHardRulePipelineTest`
+  3/0 + web-admin `ThreatControllerTest` **4/0**（鉴权 401/降参 503/快照透传/
+  异常降级空表）+ `LogQueryControllerHardRuleTest` **4/0**（导航重构轮后端配套：
+  IN 三值精确/混入 DGA·黑名单·空值不可见、分页 total 独立、keyword `%` 字面转义、
+  Top5 尾点大小写归并、缺参/倒挂/非数 400、未启用 503）；前端
+  `AiEngine.vue`/`AiEngineSettings.vue`/`ThreatLogTable.vue` SFC 编译验证
+  （含 semver 数值降序行为抽查）+ 全量 `npm run build` 绿；合入前**单进程串行**全量：web-admin **363/0**、dns-proxy
+  **289/0**、双 BUILD SUCCESS（教训：前后台并发 mvn 会互踩 target 造成
+  NoClassDefFound 假红，全量回归必须串行）；既有回归 Mode 7/0、
+  BlockPipeline 2/0、Zone/Recursion 8/0 零回归。
+- **发布实证（2026-12-12 打包轮完成）**：`npm run build` 先行（bundle
+  `index-DqKrmMsu.js`/`index-bAKCEtKb.css`）；**robots.txt 根治**——上轮
+  `vite build` 的 `emptyOutDir` 再次擦除 `static/robots.txt`，按 12-07
+  API-Server 同款方案落 `web-admin/frontend/public/robots.txt`（LF），此后
+  rebuild 自动重落；`build.ps1 clean package` 14 模块 BUILD SUCCESS
+  （web-admin 367/0、dns-proxy 289/0、storage 41/0，其余模块全绿）；
+  `original-*.jar` 已删（target 唯一制品）。manifest 双项：
+  `Main-Class: com.example.dns.proxy.DnsGatewayApplication` +
+  `Implementation-Version: 1.2.0-Beta.1`（无 1.1.5/SNAPSHOT 残留）。
+  入包取证 25 项断言全过（24 直接 PASS；1 项口径修正——`DnsjavaCodec.class`
+  不内嵌 'NULL' 字面量属预期，NULL 解码链改以**运行时端到端实证**：
+  手造 TYPE=10 报文 NXDOMAIN 命中）：KEEP 新类/字符串常量
+  （HardRuleDetector·BipartiteGraphAnalyzer·ThreatController 路由·
+  `RTRIM(domain`·`idx_query_logs_cause_ts`·新 bundle）、GONE 旧 bundle
+  （Ddn-ayLU/6uWfMf6T）0 条目、robots 逐字节 LF、bundle 含
+  「C2/DNS 隧道威胁」「内网失陷主机（黑洞节点）TOP 10」新文案。
+  实跑冒烟 **17/17 ALL PASS**（`TestServer/diag/pack-dns-20261212-beta1/`
+  隔离 dataDir + 25453/28180，`filter.aiDgaEnabled=true OBSERVE`）：横幅
+  `当前版本：v1.2.0-Beta.1 Marhaba` + 黑洞图挂载日志 + 空引擎云端 WARN、
+  UDP 正常应答、TXT/NULL 超长域双双 NXDOMAIN（端到端 TUNNEL_BLOCK）、
+  合法长 AAAA 不误伤、hard_rule 登录端点回写隧道行（total 递增）、
+  top_stats 归一键命中、blackholes 200 度=1 不误标、metrics
+  `dns.query.tunnel.blocked=6` 对账、`idx_query_logs_cause_ts` 建成、
+  13 表齐；首跑 7 FAIL 全部断点判定为**冒烟脚本口径**（66 字符单标签违规
+  3 处、`/api/v1/metrics` 实际路由 `/api/metrics`、blackholes“空表”误读
+  规格），产品零缺陷；进程与端口已回收核验。根发布位
+  `dns-proxy-1.2.0-Beta.1.jar`（33,896,205 B，SHA256
+  **9565c5be84c0b0387576537fef242c5e125c13a682f9d34fc44ec2537aeca9e4**，
+  与 target 逐字节一致）；`dns-proxy-1.1.5.jar` 保留为历史正式包，
+  无作废关系（跨版本共存）。上线无 schema 手工变更（索引建表幂等自动化）。
+### v1.2.0-Beta.2（2026-12-13，C2/隧道/黑洞硬规则移除轮·回归纯 AI-DGA；API-Server 本轮无涉及）
+
+- **升版口径**：`1.2.0-Beta.1` → `1.2.0-Beta.2`（14 个 `pom.xml` + `package.json` 版本字段，
+  `package-lock.json` 根字段经 `npm install --package-lock-only` 合规更新——遵守本文档第一节
+  「lock 禁止字符串替换」红线，第三方依赖零误伤 + `README.md`/`README_en.md` 版本行与 jar 名
+  引用 + `PredictiveVirtualThreadGuardCalibrationTest` 两行断言与 `SystemInfoSamplerTest`
+  一行断言更新为 `1.2.0-Beta.2`）。代号区间 1.0.0→1.2.20 自动覆盖 **Marhaba**
+  （`releaseCodename("1.2.0-Beta.2")` core=`1.2.0` 在区间内），主代码与启动横幅逻辑零改动。
+  残留终检：`1.2.0-Beta.1` 仅存于本文档历史章节与 4 处历史轮次注释
+  （`borderless.css`/`AiEngineSettings.vue`/`SettingsPanel.vue`/`Dashboard.vue`
+  记录 Beta.1 当轮事件，版本引入语义不改动）。
+- **固化范围**（C2/隧道/黑洞频次类硬规则整体废弃，NAT 误杀根因清除；1D-CNN 零改动）：
+  ① **物理删除 10 文件**：`HardRuleDetector`、`BipartiteGraphAnalyzer`、
+  `ThreatController`（黑洞端点）、`HardRuleLogStore` 及 4 个测试类
+  （`HardRuleDetectorTest`/`AiDgaHardRulePipelineTest`/`AiDgaGraphPipelineTest`/
+  `BipartiteGraphAnalyzerTest`）与 2 个 web-admin 测试；
+  ② **`AiDgaFilterHandler` 纯 DGA 回归**：内嵌 `Verdict` record + `CAUSE_AI_DGA_BLOCK`
+  唯一拦截口径，仅「白名单豁免 → `predict()` → BLOCK 超阈值 NXDOMAIN / OBSERVE 放行」，
+  硬规则/黑洞图/双路模式同步全部移除；
+  ③ **流水线顺序短路**：本地白名单 → 本地黑名单/重写 → 云端白名单
+  （`CLOUD_ALLOWLIST` 组 ∪ `AiAllowlistUpdater`，本轮修复 dynamic-allowlist 段漏评估）
+  → 云端黑名单 → 阶段二受信路由（本地 Zone / Split DNS `DomainMatcher` 供给器）
+  → AI-DGA 推理 → 缓存/上游，命中即 `return`；
+  ④ **指标与 API 收敛**：删除 `dns.query.{c2,tunnel,blackhole}.blocked` 与 4 个
+  `*.observe`、`/logs/hard_rule/*` 与 `/threats/blackholes` 路由、`TYPE_HARD_RULE`
+  日志类型（模板路由下 `type=hard_rule` 归 400 UNKNOWN_LOG_TYPE）；
+  `MetricsController.KNOWN_COUNTERS` 仅余 `dns.query.ai.blocked` + `dns.query.routing.hit`；
+  ⑤ **前端清理**：首页「内网失陷主机（黑洞节点）TOP 10」卡片、AiEngine「C2/DNS 隧道威胁」
+  Tab 删除、「DGA 威胁」更名「AI 威胁告警」、`ThreatLogTable` 重写为纯 AI 视图、
+  `DashboardLogs` 紫标签仅 `AI_DGA_BLOCK`、`fetchBlackholeNodes`/`fetchHardRuleTopStats`/
+  `LOG_TYPES` 的 `hard_rule` 全删；⑥ dns-proxy 移除为硬规则引入的 Caffeine 直接依赖
+  （cache 模块传递依赖保留）。
+- **测试基线**：`build.ps1 clean package` 14 模块 **BUILD SUCCESS**
+  （`Parent 1.2.0-Beta.2`）：dns-proxy **265/0**（原 295 − 删除的 4 个硬规则测试类 30 例）、
+  web-admin **359/0**（原 367 − `LogQueryControllerHardRuleTest`/`ThreatControllerTest`）、
+  storage-sqlite **41/0**、filter-engine **60/0**，其余模块全绿；版本断言 6/0 绿。
+- **发布实证**：manifest `Implementation-Version: 1.2.0-Beta.2`。入包取证全过——
+  KEEP：manifest 1.2.0-Beta.2、`AiDgaFilterHandler`（`CAUSE_AI_DGA_BLOCK`/`inspectVerdict`/
+  `predict`）、`DnsHandlerPipeline`（`domainMatcherSupplier`/`resolveTrusted`/
+  `dns.query.routing.hit`）、`FilterStage` 四段；GONE：`HardRuleDetector`/
+  `BipartiteGraphAnalyzer`/`ThreatController`/`HardRuleLogStore` 四类不存在、
+  `MetricsController` 无 c2/tunnel/blackhole 计数、`LogQueryController` 无 `hard_rule`、
+  bundle `index-B6KwqfPF.js` 含「AI 威胁告警」且「黑洞节点」「C2/DNS 隧道威胁」
+  「内网失陷主机」零残留。实跑冒烟 **20/0 ALL PASS**（`TestServer/diag/pack-dns-20261213-beta2/`
+  隔离 dataDir + 25453/28180，`filter.aiDgaEnabled=true OBSERVE`）：横幅
+  `当前版本：v1.2.0-Beta.2 Marhaba`、黑洞图挂载日志消失、空引擎云端 WARN、AI 观察链路启用日志、
+  UDP rcode=0、超长 TXT 走回源不再本地拦截、robots 逐字节 LF、`blackholes` 与
+  `hard_rule/top_stats` 显式路由 404、`type=hard_rule` 登录后 400、metrics 暴露
+  `dns.query.ai.blocked` 且无 c2/tunnel/blackhole、**db 直查 `query_logs` 零
+  `TUNNEL_BLOCK/C2_SCAN_BLOCK/C2_BLACKHOLED/BLACKHOLE_BLOCK` causeType**（rows=9）、
+  `idx_query_logs_cause_ts` 保留、13 表齐；首跑 2 FAIL 断点判定全为**冒烟脚本口径**
+  （模板路由 `/logs/{type}` 鉴权 401 在前、异步批量落盘致接口 rows=0 而 db 已有行），
+  产品零缺陷；进程与端口已回收。根发布位 `dns-proxy-1.2.0-Beta.2.jar`
+  （33,878,023 B，SHA256
+  **f123ebd917932d4534ab15e78208ba4b64c5f1fcfee3aded860ec0400538fa93**，
+  与 target 逐字节一致）；`dns-proxy-1.2.0-Beta.1.jar`（`40486431…b487b`）
+  与 `dns-proxy-1.1.5.jar` 保留为历史包，跨版本共存无作废关系。
+  上线无 schema 手工变更（`cause_type` 列与复合索引保留，服务 `AI_DGA_BLOCK` 筛选）。

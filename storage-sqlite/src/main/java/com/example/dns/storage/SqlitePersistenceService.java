@@ -92,6 +92,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final UnifiedLogService unifiedLog;
     private final LogRuntimeSettings logSettings;
     private final SqliteQueryLogStore queryLogStore;
+
     private final long statisticsRetentionMillis;
     private final long queryLogRetentionMillis;
     private final long auditLogRetentionMillis;
@@ -139,6 +140,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.logSettings = new LogRuntimeSettings(resolveLogSettingsFile(builder));
         this.queryLogStore = new SqliteQueryLogStore(storage, queryLogDao, queryHour,
                 queryLogRetentionMillis);
+
         // 审计 VIP 通道：丢弃回调由装配方注入（dns-proxy 桥接到 metrics 指标
         // dns.audit.dropped_total），保证审计丢弃可感知、可告警（等保合规红线）；
         // 队列满时的降级落盘文件默认为数据库同目录 audit_fallback.log（绝不丢审计）
@@ -323,6 +325,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
     public SqliteQueryLogStore queryLogStore() {
         return queryLogStore;
     }
+
 
     // ================= 流量看板只读聚合（GET /api/v1/stats 与预测历史） =================
 

@@ -21,6 +21,7 @@ import com.example.dns.filter.client.ClientProfileRegistry;
 import com.example.dns.filter.rule.FilterMatch;
 import com.example.dns.filter.rule.FilterRuleGroup;
 import com.example.dns.filter.rule.RuleGroupType;
+import com.example.dns.filter.rule.RuleOrigin;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -56,6 +57,64 @@ public final class UserAwareFilterEngine implements FilterEngine {
         return evaluateFor(request.normalizedQname(), request.qtype(), request.clientAddress());
     }
 
+    /**
+     * 分段评估（七层判定流水线的第 1/2/4 层）：只在本段归属的规则组内匹配。
+     *
+     * <p>本地段只看 {@link RuleOrigin#LOCAL} 组、云端段只看 {@link RuleOrigin#CLOUD} 组，
+     * 组内顺序沿用既有语义（重要黑名单 → 重写 → 普通黑名单 / 白名单例外）。
+     * 与整体 {@link #evaluate(DnsRequest)} 的差异仅在「跨来源次序」交由流水线编排：
+     * 白名单段永远先于任何黑名单段被评估。</p>
+     */
+    @Override
+    public FilterResult evaluateStage(DnsRequest request, FilterStage stage) {
+        return evaluateStage(request.normalizedQname(), request.qtype(),
+                request.clientAddress(), stage);
+    }
+
+    /** 分段评估入口（qname 形态，供测试与旧调用方使用）。 */
+    public FilterResult evaluateStage(String qname, RecordType qtype,
+                                      String clientAddress, FilterStage stage) {
+        String q = DomainName.normalize(qname);
+        stats.recordEvaluation();
+        if (q.isEmpty()) {
+            stats.recordAllowed();
+            return FilterResult.allowed();
+        }
+        String client = clientAddress == null || clientAddress.isEmpty() ? "*" : clientAddress;
+        List<FilterRuleGroup> groups = registry.resolve(client);
+        RuleOrigin origin = stage.origin();
+        FilterMatch m;
+        switch (stage) {
+            case LOCAL_ALLOWLIST, CLOUD_ALLOWLIST -> {
+                m = find(groups, RuleGroupType.ALLOWLIST, q, qtype, client, null, false, origin);
+                if (m != null) {
+                    stats.recordAllowed(m.group().id());
+                    return FilterResult.allowedBy(m.rule().pattern(), m.group().id());
+                }
+                stats.recordAllowed();
+                return FilterResult.allowed();
+            }
+            default -> {
+                m = find(groups, RuleGroupType.BLOCKLIST, q, qtype, client, true, true, origin);
+                if (m != null) {
+                    return onBlocked(m);
+                }
+                m = find(groups, RuleGroupType.REWRITE, q, qtype, client, null, false, origin);
+                if (m != null) {
+                    stats.recordRewritten(m.group().id());
+                    return FilterResult.blockedBy(m.action(), m.rule().pattern(),
+                            m.group().id(), m.rule().raw());
+                }
+                m = find(groups, RuleGroupType.BLOCKLIST, q, qtype, client, false, true, origin);
+                if (m != null) {
+                    return onBlocked(m);
+                }
+                stats.recordAllowed();
+                return FilterResult.allowed();
+            }
+        }
+    }
+
     public FilterResult evaluateFor(String qname, RecordType qtype, String clientAddress) {
         String q = DomainName.normalize(qname);
         stats.recordEvaluation();
@@ -66,22 +125,22 @@ public final class UserAwareFilterEngine implements FilterEngine {
         String client = clientAddress == null || clientAddress.isEmpty() ? "*" : clientAddress;
         List<FilterRuleGroup> groups = registry.resolve(client);
 
-        FilterMatch m = find(groups, RuleGroupType.BLOCKLIST, q, qtype, client, true, true);
+        FilterMatch m = find(groups, RuleGroupType.BLOCKLIST, q, qtype, client, true, true, null);
         if (m != null) {
             return onBlocked(m);
         }
-        m = find(groups, RuleGroupType.ALLOWLIST, q, qtype, client, null, false);
+        m = find(groups, RuleGroupType.ALLOWLIST, q, qtype, client, null, false, null);
         if (m != null) {
             stats.recordAllowed(m.group().id());
             return FilterResult.allowedBy(m.rule().pattern(), m.group().id());
         }
-        m = find(groups, RuleGroupType.REWRITE, q, qtype, client, null, false);
+        m = find(groups, RuleGroupType.REWRITE, q, qtype, client, null, false, null);
         if (m != null) {
             stats.recordRewritten(m.group().id());
             return FilterResult.blockedBy(m.action(), m.rule().pattern(),
                     m.group().id(), m.rule().raw());
         }
-        m = find(groups, RuleGroupType.BLOCKLIST, q, qtype, client, false, true);
+        m = find(groups, RuleGroupType.BLOCKLIST, q, qtype, client, false, true, null);
         if (m != null) {
             return onBlocked(m);
         }
@@ -97,10 +156,15 @@ public final class UserAwareFilterEngine implements FilterEngine {
 
     private FilterMatch find(List<FilterRuleGroup> groups, RuleGroupType type,
                              String qname, RecordType qtype, String clientAddress,
-                             Boolean importantOnly, boolean skipException) {
+                             Boolean importantOnly, boolean skipException,
+                             RuleOrigin origin) {
         FilterMatch best = null;
         for (FilterRuleGroup group : groups) {
             if (group.type() != type) {
+                continue;
+            }
+            // 分段评估按规则组来源过滤：本地段只看本地组，云端段只看下发组
+            if (origin != null && group.origin() != origin) {
                 continue;
             }
             for (boolean important : importantCandidates(importantOnly)) {

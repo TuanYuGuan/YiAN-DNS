@@ -1,0 +1,286 @@
+/* ============================================================================
+ * YiANDNS 管理后台全局设计系统 —— 「无界极简风」(Borderless Minimal)
+ * v1.2.0-Beta.1 视觉重构轮；后续「拆框行动」全局去框轮。
+ *
+ * 角色分工（新增页面请遵守的类名约定）：
+ *   .page-title    —— 页面级标题（蓝色竖线 + 20px/600 深灰），标题右侧的版本号
+ *                     Tag 一律使用 <el-tag size="small" type="info" round
+ *                     class="version-tag">；页签/卡片内部的小标题继续用
+ *                     各组件原 .section-title/.panel-title，不套蓝竖线。
+ *   .page-wrapper  —— 功能页唯一外层容器（除首页仪表盘外）：透明、无边框、
+ *                     无阴影、24px 留白。标题直接作为其首个子节点，下方
+ *                      Tabs/表格/表单不再套任何带边框或白底的壳。
+ *   .unified-card  —— 历史遗留类，现降级为「透明区块」：不再提供白底/边框/
+ *                     阴影/内距，保留仅为兼容旧模板，新页面请改用 .page-wrapper。
+ *   .el-card       —— 全局去边框、去白底、去阴影；首页仪表盘不使用 el-card，
+ *                     其自定义 .stat-card/.panel 卡片阴影不受影响。
+ *
+ * 本文件只承载「皮」：全部为选择器/视觉覆盖，零行为、零逻辑耦合；所有
+ * Element Plus 组件默认骨（DOM、事件、指令）不受影响。
+ * ============================================================================ */
+
+:root {
+  /* 设计令牌：组件 scoped 对齐引用 var(--yd-*)，勿再散落魔法数 */
+  --yd-page-bg: #f5f7fb;
+  --yd-card-bg: #ffffff;
+  --yd-card-radius: 8px;
+  --yd-card-padding: 24px;
+  --yd-card-shadow: 0 2px 12px 0 rgba(0, 0, 0, 0.05);
+  --yd-radius-ctrl: 6px;
+  --yd-border-ctrl: #dcdfe6;
+  --yd-line-row: #ebeef5;
+  --yd-head-bg: #fafbfd;
+  --yd-title-color: #333333;
+  --yd-brand: #409eff;
+  --yd-brand-soft: #ecf5ff;
+  --yd-tag-soft-bg: #f4f6f9;
+  --yd-tag-soft-fg: #7b8794;
+}
+
+/* ---------------------------------------------------------------- 统一卡片 */
+
+/* 「拆框行动」：全局 el-card 彻底透明——无实线边框、无白底、无阴影。
+ * 首页仪表盘的卡片是自定义 .stat-card / .panel，不经过 el-card，故不受影响。 */
+.el-card {
+  border: none !important;
+  border-radius: var(--yd-card-radius);
+  background-color: transparent !important;
+  box-shadow: none !important;
+  overflow: visible;
+}
+.el-card__header {
+  padding: 0 0 12px;
+  border-bottom: none;
+  background: transparent;
+}
+.el-card__body {
+  padding: 0;
+  background: transparent;
+}
+
+/* 功能页唯一外层容器：留白即分区，内容直接铺在系统主背景上 */
+.page-wrapper {
+  padding: 24px;
+  background-color: transparent;
+  width: 100%;
+  box-sizing: border-box;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  min-width: 0;
+}
+
+/* 历史遗留类降级为透明区块（不再有卡片视觉，新模板请直接用 .page-wrapper） */
+.unified-card {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
+  /* 响应式红线：小窗不溢出；内部表格自带横向滚动 */
+  min-width: 0;
+  overflow: visible;
+}
+
+/* -------------------------------------------------- 页面级标题 + 版本号 Tag */
+
+.page-title {
+  display: flex;
+  align-items: center;          /* 根治标题与 Tag 的 1~2px 基线错位 */
+  gap: 12px;
+  flex-wrap: wrap;              /* 窄屏换行不溢出 */
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--yd-title-color);
+  line-height: 1.35;
+  border-left: 4px solid var(--yd-brand);
+  padding-left: 12px;
+  margin: 0 0 24px;
+}
+
+/* 页面骨架：标题 + 透明区块的纵向容器（Task 2 标准骨架） */
+.page-container {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+/* 标题与首块内容之间只保留 flex gap，避免 margin + gap 叠加成 40px */
+.page-container > .page-title {
+  margin-bottom: 0;
+}
+
+/* 标题嵌于各页页头（head）内时由 head 承担间距，标题下边距归零 */
+.log-head .page-title,
+.board-head .page-title,
+.zone-head .page-title,
+.ai-engine-head .page-title,
+.settings-heading.page-title,
+.rule-page-head .page-title {
+  margin-bottom: 0;
+}
+.page-title .version-tag {
+  background: var(--yd-tag-soft-bg);
+  color: var(--yd-tag-soft-fg);
+  border: none;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+}
+/* 标题右侧的操作区（刷新按钮/阈值标签）保持右靠，不参与竖线语义 */
+.page-title > .head-actions,
+.page-title > .zone-head-actions,
+.page-title > .page-actions {
+  margin-left: auto;
+}
+.page-title .el-tag {
+  align-self: center;           /* tag 与文字光学居中双保险 */
+}
+
+/* ------------------------------------------------------------------ Tabs */
+
+/* 干掉贯穿页头的灰粗线：三重保险（display/content/height 全断，+!important
+   防任何组件 scoped 覆盖翻转），仅保留选中项下方蓝色短线与滑条动画 */
+.el-tabs__nav-wrap::after {
+  display: none !important;
+  content: none !important;
+  height: 0 !important;
+}
+.el-tabs__header {
+  margin-bottom: 16px;
+  border-bottom: 0 !important;   /* 兜底：个别 EP 版本 header 自带底色线 */
+}
+.el-tabs__active-bar {
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background-color: var(--yd-brand);
+}
+.el-tabs__item.is-active {
+  font-weight: 600;
+}
+
+/* ----------------------------------------------------------------- Table */
+
+.el-table {
+  border-radius: 0;
+  --el-table-border-color: var(--yd-line-row);
+  --el-table-header-bg-color: var(--yd-head-bg);
+  --el-table-row-hover-bg-color: #f6f9fe;
+}
+/* 去掉外框与底部 2px 线（EP 用 ::before / .el-table__inner-wrapper 绘制） */
+.el-table--border,
+.el-table--border .el-table__inner-wrapper {
+  border: none;
+}
+.el-table__inner-wrapper::before,
+.el-table__border-left-patch,
+.el-table--border::after {
+  display: none !important;
+}
+/* 干掉竖线：单元格右/左分隔全部抹除，仅留行底极浅灰线 */
+.el-table--border .el-table__cell,
+.el-table .cell,
+.el-table td.el-table__cell,
+.el-table th.el-table__cell {
+  border-right: none !important;
+}
+.el-table td.el-table__cell,
+.el-table th.el-table__cell.is-leaf {
+  border-bottom: 1px solid var(--yd-line-row);
+}
+.el-table th.el-table__cell {
+  color: #5b6b7f;
+  font-weight: 600;
+}
+/* 表格直接贴底（数据流质感）：最后一行不留尾线，末列无右 padding 缺口 */
+.el-table__body tr:last-child td.el-table__cell {
+  border-bottom: none;
+}
+.el-table,
+.el-table__expanded-cell {
+  background-color: transparent;
+}
+/* 表格直接铺底：根节点与各类 wrapper/行全部透明（表头浅灰仍用于列区分） */
+.el-table,
+.el-table__inner-wrapper,
+.el-table__body,
+.el-table__body-wrapper,
+.el-table__header-wrapper,
+.el-table__empty-block,
+.el-table tr,
+.el-table td.el-table__cell {
+  background-color: transparent;
+}
+/* 外层卡片的表格区左右出血到 24px 内距之外由卡片负责；响应式横向滚动保留 */
+.el-table__body-wrapper,
+.el-table__header-wrapper {
+  scrollbar-color: #cbd5e1 transparent;
+}
+/* 表单本身不承载任何底色，输入控件保留描边以区分可编辑区域 */
+.el-form {
+  background: transparent;
+}
+
+/* ------------------------------------------------------------------ Form */
+
+.el-form-item__label {
+  color: #475569;
+}
+.el-input__wrapper,
+.el-textarea__inner,
+.el-select__wrapper {
+  border-radius: var(--yd-radius-ctrl);
+  box-shadow: 0 0 0 1px var(--yd-border-ctrl) inset;  /* EP 的描边实现即 shadow */
+}
+.el-input.is-focus .el-input__wrapper,
+.el-select__wrapper.is-focused {
+  box-shadow: 0 0 0 1px var(--yd-brand) inset;
+}
+.el-button {
+  border-radius: var(--yd-radius-ctrl);
+}
+/* 表单项之间不再依赖生硬分割线：全局把带下划线的 form-item 尾线抹掉
+ * （SettingsPanel scoped 旧规则如含 border-bottom 已由组件层对齐，此处兜底） */
+.settings-form .el-form-item,
+.el-form .el-form-item {
+  border-bottom: none;
+}
+.el-form-item {
+  margin-bottom: 20px;
+}
+
+/* ----------------------------------------------------------------- Alert */
+
+/* 顶部提示柔化：is-light 系去边框、大圆角、淡底 */
+.el-alert {
+  border: none;
+  border-radius: var(--yd-card-radius);
+  padding: 14px 18px;
+}
+.el-alert--warning.is-light {
+  background: #fdf6ec;
+}
+.el-alert--info.is-light {
+  background: var(--yd-tag-soft-bg);
+}
+.el-alert--error.is-light {
+  background: #fef0f0;
+}
+.el-alert--success.is-light {
+  background: #f0f9eb;
+}
+
+/* ---------------------------------------------------- Drawer/Dialog 轻统一 */
+
+.el-drawer,
+.el-dialog {
+  border-radius: var(--yd-card-radius);
+}
+
+/* -------------------------------------------------------- 侧边栏选中态兜底 */
+/* 主定义在 Dashboard.vue scoped（特异性更高），此处兜底其它 el-menu 场景 */
+.el-menu-item.is-active {
+  color: var(--yd-brand);
+  background: var(--yd-brand-soft);
+  font-weight: 600;
+  border-right: none;
+}

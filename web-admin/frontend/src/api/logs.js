@@ -53,6 +53,7 @@ export function fetchAiDgaTopStats(params = {}) {
 }
 
 /**
+
  * 查询日志（原「日志看板」）物理分页查询（GET /api/v1/logs，服务端 LIMIT/OFFSET，绝不全量返回）。
  *
  * <p>看板正文口径为解析日志流：{@code params.type='query'}（早期「查询日志」页面的

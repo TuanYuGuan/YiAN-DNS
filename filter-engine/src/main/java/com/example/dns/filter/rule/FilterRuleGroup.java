@@ -33,17 +33,19 @@ public final class FilterRuleGroup {
     private final String id;
     private final String name;
     private final RuleGroupType type;
+    private final RuleOrigin origin;
     private final int priority;
     private final int rewriteTtl;
     private final CompiledRules compiled;
     private final List<String> warnings;
 
-    private FilterRuleGroup(String id, String name, RuleGroupType type,
+    private FilterRuleGroup(String id, String name, RuleGroupType type, RuleOrigin origin,
                             int priority, int rewriteTtl, CompiledRules compiled,
                             List<String> warnings) {
         this.id = id;
         this.name = name;
         this.type = type;
+        this.origin = origin;
         this.priority = priority;
         this.rewriteTtl = rewriteTtl;
         this.compiled = compiled;
@@ -103,6 +105,11 @@ public final class FilterRuleGroup {
         return type;
     }
 
+    /** 规则组来源：本地配置（默认）或云端下发，供 {@code FilterStage} 分段评估过滤。 */
+    public RuleOrigin origin() {
+        return origin;
+    }
+
     public int priority() {
         return priority;
     }
@@ -121,6 +128,7 @@ public final class FilterRuleGroup {
         private final String id;
         private String name;
         private RuleGroupType type = RuleGroupType.BLOCKLIST;
+        private RuleOrigin origin = RuleOrigin.LOCAL;
         private int priority;
         private int rewriteTtl = DEFAULT_REWRITE_TTL;
         private final List<FilterRule> rules = new ArrayList<>();
@@ -137,6 +145,12 @@ public final class FilterRuleGroup {
 
         public Builder type(RuleGroupType type) {
             this.type = Objects.requireNonNull(type, "type");
+            return this;
+        }
+
+        /** 标记规则组来源（云端下发组必须标 {@link RuleOrigin#CLOUD}），缺省为本地配置。 */
+        public Builder origin(RuleOrigin origin) {
+            this.origin = Objects.requireNonNull(origin, "origin");
             return this;
         }
 
@@ -171,7 +185,7 @@ public final class FilterRuleGroup {
                 effective = result.rules();
                 warnings = result.warnings();
             }
-            return new FilterRuleGroup(id, name, type, priority, rewriteTtl,
+            return new FilterRuleGroup(id, name, type, origin, priority, rewriteTtl,
                     CompiledRules.compile(effective), warnings);
         }
     }

@@ -176,11 +176,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .stat-card {
-  background: #fff;
-  border: 1px solid #eef2f7;
-  border-radius: 12px;
+  background: var(--yd-card-bg, #fff);
+  border: none;
+  border-radius: var(--yd-card-radius, 8px);
   padding: 18px 20px 8px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--yd-card-shadow, 0 2px 12px 0 rgba(0, 0, 0, 0.05));
   height: 148px;
   display: flex;
   flex-direction: column;

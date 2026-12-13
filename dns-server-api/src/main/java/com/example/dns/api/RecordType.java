@@ -19,6 +19,7 @@ public enum RecordType {
     SOA(6),
     PTR(12),
     MX(15),
+    NULL(10),
     TXT(16),
     AAAA(28),
     SRV(33),
