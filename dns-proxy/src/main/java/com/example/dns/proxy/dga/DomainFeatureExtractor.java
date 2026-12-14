@@ -18,10 +18,10 @@ package com.example.dns.proxy.dga;
  * <p><b>严格对齐训练端 {@code train_export.py:encode_domain}</b>，这是 Java/Python
  * 概率能对齐到 1e-4 的前提：</p>
  * <ul>
- *   <li>序列：域名转小写后左对齐取前 {@code L=64} 个字符，其余补 {@code id=0}（pad）；
+ *   <li>序列：域名转小写后左对齐取前 {@code L=128} 个字符，其余补 {@code id=0}（pad）；
  *       未知字符同样按 {@code id=0}；id 表预展开为 {@code int[128]} ASCII 查表，
  *       热路径不做 {@code Map<Character,Integer>} 装箱；</li>
- *   <li>长度特征：{@code n / 64.0}，其中 {@code n = domain.length()} 为<b>原始长度</b>
+ *   <li>长度特征：{@code n / 128.0}，其中 {@code n = domain.length()} 为<b>原始长度</b>
  *       （未截断；训练数据清洗后长度 4~100，故该值可能略大于 1，训练端亦如此，不做钳制）；</li>
  *   <li>数字占比：{@code digits / n}；特殊字符占比：{@code ('.' '_' '-') 计数 / n}；</li>
  *   <li>归一化香农熵：{@code H / log2(n)}，Java 无 {@code Math.log2}，一律用

@@ -18,7 +18,7 @@ package com.example.dns.proxy.dga;
  * <p>由 {@link CnnModelLoader} 从 {@code dga_cnn_model.json} 一次性构造并校验维度，
  * 之后在推理线程间共享只读引用，永不修改。网络结构固定为：</p>
  * <pre>
- *   input id[64] -> Embedding[128,16] -> transpose[16,64]
+ *   input id[128] -> Embedding[128,16] -> transpose[16,128]
  *     -> Conv1d(16->32, k=3) -> ReLU -> GlobalMaxPool[32]
  *     -> concat(global[4]) -> Linear(36->1) -> Sigmoid
  * </pre>
@@ -35,7 +35,7 @@ package com.example.dns.proxy.dga;
 public final class CnnModel {
 
     /** 序列固定长度（域名左对齐，右侧补 id=0；超出截断）。 */
-    public static final int MAX_LEN = 64;
+    public static final int MAX_LEN = 128;
     /** Embedding 词表大小。 */
     public static final int EMB_VOCAB = 128;
     /** 字符嵌入维度。 */
@@ -48,7 +48,7 @@ public final class CnnModel {
     public static final int GLOBAL_DIM = 4;
     /** 全连接输入维度 = 池化 32 + 全局 4。 */
     public static final int FC_IN = CONV_OUT + GLOBAL_DIM;
-    /** 卷积输出时间步长度 = 64 - 3 + 1 = 62。 */
+    /** 卷积输出时间步长度 = 128 - 3 + 1 = 126。 */
     public static final int CONV_OUT_LEN = MAX_LEN - CONV_KERNEL + 1;
 
     /** 字符 id 查表上限：仅 ASCII 有效字符参与查表，超出者按 0（未知）处理。 */

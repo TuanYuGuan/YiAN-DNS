@@ -64,13 +64,13 @@ public class CnnModelTest {
     @Test
     void nullWeightsAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(null, validConv(),
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), null,
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), validConv(),
-                null, new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                null, new float[CnnModel.FC_IN], 0f, validTable(), 128));
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), validConv(),
-                new float[CnnModel.CONV_OUT], null, 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], null, 0f, validTable(), 128));
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), validConv(),
                 new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, null, 64));
     }
@@ -80,19 +80,19 @@ public class CnnModelTest {
     void embeddingShapeViolationsAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(
                 new float[CnnModel.EMB_VOCAB - 1][CnnModel.EMB_DIM], validConv(),
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
 
         float[][] wrongCols = validEmbedding();
         wrongCols[0] = new float[CnnModel.EMB_DIM - 1];
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(
                 wrongCols, validConv(), new float[CnnModel.CONV_OUT],
-                new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.FC_IN], 0f, validTable(), 128));
 
         float[][] nullRow = validEmbedding();
         nullRow[0] = null;
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(
                 nullRow, validConv(), new float[CnnModel.CONV_OUT],
-                new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.FC_IN], 0f, validTable(), 128));
     }
 
     // 测试场景：Conv1d 权重必须为 [32][16][3]，任一维度错位或空数组都会被拒绝
@@ -100,51 +100,51 @@ public class CnnModelTest {
     void convShapeViolationsAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(),
                 new float[CnnModel.CONV_OUT - 1][CnnModel.EMB_DIM][CnnModel.CONV_KERNEL],
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
 
         float[][][] wrongIn = validConv();
         wrongIn[0] = new float[CnnModel.EMB_DIM - 1][CnnModel.CONV_KERNEL];
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), wrongIn,
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
 
         float[][][] wrongKernel = validConv();
         wrongKernel[0][0] = new float[CnnModel.CONV_KERNEL - 1];
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), wrongKernel,
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
 
         float[][][] nullOut = validConv();
         nullOut[0] = null;
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), nullOut,
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
 
         float[][][] nullIn = validConv();
         nullIn[0][0] = null;
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), nullIn,
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 128));
     }
 
     // 测试场景：convBias 必须为 32 维、fcWeights 必须为 36 维，长度不符即拒绝
     @Test
     void vectorLengthViolationsAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), validConv(),
-                new float[CnnModel.CONV_OUT - 1], new float[CnnModel.FC_IN], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT - 1], new float[CnnModel.FC_IN], 0f, validTable(), 128));
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), validConv(),
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN - 1], 0f, validTable(), 64));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN - 1], 0f, validTable(), 128));
     }
 
-    // 测试场景：maxLen 必须严格等于 64；charIdTable 长度不得小于 128
+    // 测试场景：maxLen 必须严格等于 128；charIdTable 长度不得小于 128
     @Test
     void maxLenAndCharTableViolationsAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), validConv(),
-                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 63));
+                new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f, validTable(), 127));
         assertThrows(IllegalArgumentException.class, () -> new CnnModel(validEmbedding(), validConv(),
                 new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f,
-                new int[CnnModel.CHAR_TABLE_SIZE - 1], 64));
+                new int[CnnModel.CHAR_TABLE_SIZE - 1], 128));
 
         // 边界：查表长度 >= 128 均合法
         CnnModel longerTable = new CnnModel(validEmbedding(), validConv(),
                 new float[CnnModel.CONV_OUT], new float[CnnModel.FC_IN], 0f,
-                new int[CnnModel.CHAR_TABLE_SIZE + 8], 64);
+                new int[CnnModel.CHAR_TABLE_SIZE + 8], 128);
         assertEquals(CnnModel.MAX_LEN, longerTable.maxLen());
         assertEquals(CnnModel.CHAR_TABLE_SIZE + 8, longerTable.charIdTable().length);
     }

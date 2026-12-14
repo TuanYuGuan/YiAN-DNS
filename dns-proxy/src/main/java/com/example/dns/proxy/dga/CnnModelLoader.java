@@ -172,7 +172,7 @@ public final class CnnModelLoader {
                     }
                 }
             }
-            // 形如: 固定长度 L = 64（含全角/半角混排，用 'L' 定位）
+            // 形如: 固定长度 L = 128（含全角/半角混排，用 'L' 定位）
             int lPos = line.indexOf("L =");
             if (lPos >= 0) {
                 String tail = line.substring(lPos + 3).strip();

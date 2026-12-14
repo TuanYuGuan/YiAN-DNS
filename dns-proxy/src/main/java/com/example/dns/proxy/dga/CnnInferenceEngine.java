@@ -17,12 +17,12 @@ package com.example.dns.proxy.dga;
  *
  * <p><b>前向数据流</b>（严格对应 {@code model_meta.txt} 的 Java 计算步骤）：</p>
  * <ol>
- *   <li>字符 id[64]（{@link DomainFeatureExtractor} 填充）；</li>
- *   <li>Embedding：{@code emb[i][d] = embeddingWeights[id[i]][d]}，得 64×16；</li>
+ *   <li>字符 id[128]（{@link DomainFeatureExtractor} 填充）；</li>
+ *   <li>Embedding：{@code emb[i][d] = embeddingWeights[id[i]][d]}，得 128×16；</li>
  *   <li>Conv1d：{@code conv[o][t] = convBias[o] + Σ_ic Σ_k emb[t+k][ic]·convWeights[o][ic][k]}，
- *       输出 32×62，随后 ReLU；<b>权重布局为 PyTorch {@code [out,in,kernel]}，循环顺序必须
+ *       输出 32×126，随后 ReLU；<b>权重布局为 PyTorch {@code [out,in,kernel]}，循环顺序必须
  *       {@code for(oc)->for(ic)->for(k)}，写反则全错</b>；</li>
- *   <li>Global Max Pooling：对每个输出通道在 62 个时间步取最大 → 32 维；</li>
+ *   <li>Global Max Pooling：对每个输出通道在 126 个时间步取最大 → 32 维；</li>
  *   <li>拼接：32 维池化 + 4 维全局 = 36 维；</li>
  *   <li>全连接：{@code logit = fcBias + Σ fcWeights[j]·x[j]}；</li>
  *   <li>Sigmoid：{@code 1/(1+e^{-logit})}，对 logit 做 [-30,30] 钳制防 Math.exp 溢出。</li>
@@ -157,13 +157,13 @@ public final class CnnInferenceEngine {
      * 每线程预分配的推理缓冲，一次分配终身复用。字段均为 {@code final} 引用、内容原地覆盖。
      */
     private static final class Scratch {
-        /** 字符 id 序列，长度 64。 */
+        /** 字符 id 序列，长度 128。 */
         final float[] seqBuf = new float[CnnModel.MAX_LEN];
         /** 4 维全局特征。 */
         final float[] globalBuf = new float[CnnModel.GLOBAL_DIM];
-        /** 展平嵌入 [64][16] = 1024。 */
+        /** 展平嵌入 [128][16] = 2048。 */
         final float[] embBuf = new float[CnnModel.MAX_LEN * CnnModel.EMB_DIM];
-        /** 卷积输出 [32][62]。 */
+        /** 卷积输出 [32][126]。 */
         final float[][] convOutput = new float[CnnModel.CONV_OUT][CnnModel.CONV_OUT_LEN];
         /** 全局最大池化结果 [32]。 */
         final float[] pooledOutput = new float[CnnModel.CONV_OUT];

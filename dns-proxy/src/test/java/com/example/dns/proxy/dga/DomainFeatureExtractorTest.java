@@ -52,11 +52,11 @@ public class DomainFeatureExtractorTest {
         return global;
     }
 
-    // 测试场景：字符 id 左对齐写入，不足右侧补 0，超长按 64 截断，未知字符按 0
+    // 测试场景：字符 id 左对齐写入，不足右侧补 0，超长按 128 截断，未知字符按 0
     @Test
     void sequenceIsLeftAlignedPaddedAndTruncated() {
         float[] seq = sequenceOf("az09.-_");
-        assertEquals(64, seq.length, "序列长度必须固定为 64");
+        assertEquals(128, seq.length, "序列长度必须固定为 128");
         assertEquals(1.0f, seq[0], 0.0f, "'a' -> 1");
         assertEquals(26.0f, seq[1], 0.0f, "'z' -> 26");
         assertEquals(27.0f, seq[2], 0.0f, "'0' -> 27");
@@ -64,17 +64,17 @@ public class DomainFeatureExtractorTest {
         assertEquals(39.0f, seq[4], 0.0f, "'.' -> 39");
         assertEquals(37.0f, seq[5], 0.0f, "'-' -> 37");
         assertEquals(38.0f, seq[6], 0.0f, "'_' -> 38");
-        for (int i = 7; i < 64; i++) {
+        for (int i = 7; i < 128; i++) {
             assertEquals(0.0f, seq[i], 0.0f, "超出实际长度的第 " + i + " 位必须补 0");
         }
 
-        // 100 字符超长输入：前 64 位全部为 'a' 的 id，不允许越界或残留
+        // 150 字符超长输入（>128 才触发截断）：前 128 位全部为 'a' 的 id，不允许越界或残留
         StringBuilder longDomain = new StringBuilder();
-        for (int i = 0; i < 100; i++) {
+        for (int i = 0; i < 150; i++) {
             longDomain.append('a');
         }
         float[] truncated = sequenceOf(longDomain.toString());
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < 128; i++) {
             assertEquals(1.0f, truncated[i], 0.0f, "截断序列第 " + i + " 位应为 'a' 的 id");
         }
     }
@@ -100,7 +100,7 @@ public class DomainFeatureExtractorTest {
     @Test
     void globalFeaturesForWwwBaiduComMatchHandComputedValues() {
         float[] global = globalOf("www.baidu.com");
-        assertEquals(13.0f / 64.0f, global[0], 1e-6f, "长度特征应为原始长度 13 / 64");
+        assertEquals(13.0f / 128.0f, global[0], 1e-6f, "长度特征应为原始长度 13 / 128");
         assertEquals(0.0f, global[1], 1e-6f, "域名不含数字，数字占比应为 0");
         assertEquals(2.0f / 13.0f, global[2], 1e-6f, "两个 '.' -> 特殊字符占比 2/13");
         assertTrue(global[3] >= 0.0f && global[3] <= 1.0f, "归一化熵必须落在 [0,1]: " + global[3]);
@@ -108,7 +108,7 @@ public class DomainFeatureExtractorTest {
                 "熵应与 log2(n) 归一化参考实现一致");
     }
 
-    // 测试场景：空串全局特征全 0；单字符长度特征为 1/64 且熵为 0（n<=1 无分布可算）
+    // 测试场景：空串全局特征全 0；单字符长度特征为 1/128 且熵为 0（n<=1 无分布可算）
     @Test
     void emptyAndSingleCharacterDomainHaveZeroEntropy() {
         float[] emptyGlobal = globalOf("");
@@ -116,12 +116,12 @@ public class DomainFeatureExtractorTest {
             assertEquals(0.0f, emptyGlobal[i], 0.0f, "空串全局特征第 " + i + " 位必须为 0");
         }
         float[] emptySeq = sequenceOf("");
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < 128; i++) {
             assertEquals(0.0f, emptySeq[i], 0.0f, "空串序列必须全 0");
         }
 
         float[] singleGlobal = globalOf("a");
-        assertEquals(1.0f / 64.0f, singleGlobal[0], 1e-6f);
+        assertEquals(1.0f / 128.0f, singleGlobal[0], 1e-6f);
         assertEquals(0.0f, singleGlobal[3], 0.0f, "n<=1 时熵必须为 0");
     }
 
@@ -173,7 +173,7 @@ public class DomainFeatureExtractorTest {
         assertArrayEquals(expectedSeq, seq, 0.0f, "便捷重载序列必须与全参一致");
         assertArrayEquals(expectedGlobal, global, 0.0f, "便捷重载全局特征必须与全参一致");
 
-        assertThrows(IllegalArgumentException.class, () -> DomainFeatureExtractor.install(null, 64));
+        assertThrows(IllegalArgumentException.class, () -> DomainFeatureExtractor.install(null, 128));
         assertThrows(IllegalArgumentException.class,
                 () -> DomainFeatureExtractor.install(model.charIdTable(), 0));
     }

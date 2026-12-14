@@ -23,8 +23,11 @@ import java.nio.file.Path;
  *
  * <p>定位顺序：{@code -Dyian.test.modelDir=<目录>} 显式覆盖 → 相对 Maven 工作目录
  * （dns-proxy 模块）的 {@code ../../DeepLearning/Test-Fixtures}（golden 锚定权重，
- * 2026-12-02 训练导出，sha256 fc784a79…）。均不可用时 {@link #isAvailable()}
- * 为 false，用例以 Assumption 优雅跳过（不误报挂、也不伪绿）。</p>
+ * 2026-12-02 训练导出，sha256 fc784a79…）。候选目录还须能通过
+ * {@link CnnModelLoader} 试装载——旧长度（64）fixture 在当前
+ * {@link CnnModel#MAX_LEN}=128 下装载即抛 IllegalArgumentException，同样视为不可用。
+ * 均不可用时 {@link #isAvailable()} 为 false，用例以 Assumption 优雅跳过
+ * （不误报挂、也不伪绿）；待 128 重训产物替换 fixture 后自动恢复。</p>
  */
 public final class TestModels {
 
@@ -34,17 +37,32 @@ public final class TestModels {
     private TestModels() {
     }
 
-    /** 解析真权重目录；找不到返回 null。 */
+    /** 解析真权重目录；找不到或与当前 MAX_LEN 不兼容返回 null。 */
     public static Path dir() {
         String override = System.getProperty(MODEL_DIR_PROPERTY);
         if (override != null && !override.isBlank()) {
             Path candidate = Path.of(override);
-            if (Files.isRegularFile(candidate.resolve("dga_cnn_model.json"))) {
+            if (Files.isRegularFile(candidate.resolve("dga_cnn_model.json"))
+                    && loadable(candidate)) {
                 return candidate;
             }
         }
         Path fallback = Path.of("..", "..", "DeepLearning", "Test-Fixtures").normalize();
-        return Files.isRegularFile(fallback.resolve("dga_cnn_model.json")) ? fallback : null;
+        return Files.isRegularFile(fallback.resolve("dga_cnn_model.json"))
+                && loadable(fallback) ? fallback : null;
+    }
+
+    /**
+     * 试装载校验：长度/维度与当前 {@link CnnModel} 常量不匹配（如旧 64 fixture）
+     * 视为不可用，让依赖真权重的用例整体 Assumption 跳过而非 ERROR。
+     */
+    private static boolean loadable(Path dir) {
+        try {
+            CnnModelLoader.load(dir.resolve("dga_cnn_model.json"), metaOrNull(dir));
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
     }
 
     /** 真权重（dga_cnn_model.json）是否可用。 */

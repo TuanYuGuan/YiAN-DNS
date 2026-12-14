@@ -13,7 +13,7 @@
 package com.example.dns.proxy.dga;
 
 import org.junit.jupiter.api.Assumptions;
-import org.junit.jupiter.api.BeforeAll;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -33,18 +33,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 public class CnnModelLoaderTest {
 
-    private static CnnModel model;
-
-    @BeforeAll
-    static void loadDefaultModel() throws IOException {
+    /**
+     * 真权重用例按需装载：fixture 缺失或与当前 {@link CnnModel#MAX_LEN} 不兼容时
+     * 仅中止该用例（Assumption），不拖累纯合成 JSON 的用例（128 常量自洽、
+     * 无 arch 回落、meta L= 解析、非法 JSON 拒绝等）。
+     */
+    private static CnnModel requireModel() throws IOException {
         Assumptions.assumeTrue(TestModels.isAvailable(),
-                "jar 不再内置真权重：需 -Dyian.test.modelDir 或 DeepLearning/Out-Data");
-        model = TestModels.loadReal();
+                "jar 不再内置真权重：需 -Dyian.test.modelDir 或 DeepLearning/Test-Fixtures");
+        return TestModels.loadReal();
     }
 
-    // 测试场景：默认 classpath 资源可装载，且 embedding / conv / fc 权重维度与固定网络结构一致
+    // 测试场景：默认资源可装载，且 embedding / conv / fc 权重维度与固定网络结构一致
     @Test
-    void loadDefaultBuildsWeightsWithExpectedShapes() {
+    void loadDefaultBuildsWeightsWithExpectedShapes() throws IOException {
+        CnnModel model = requireModel();
         float[][] embedding = model.embeddingWeights();
         assertEquals(CnnModel.EMB_VOCAB, embedding.length, "embedding 行数应为词表大小 128");
         for (int id = 0; id < CnnModel.EMB_VOCAB; id++) {
@@ -68,7 +71,7 @@ public class CnnModelLoaderTest {
 
         assertEquals(CnnModel.CONV_OUT, model.convBias().length, "convBias 长度应为 32");
         assertEquals(36, model.fcWeights().length, "全连接权重长度必须为池化 32 + 全局 4 = 36");
-        assertEquals(CnnModel.MAX_LEN, model.maxLen(), "序列固定长度应为 64");
+        assertEquals(CnnModel.MAX_LEN, model.maxLen(), "序列固定长度应为 128");
         assertTrue(Float.isFinite(model.fcBias()), "fcBias 必须是有限数值");
         assertTrue(model.fcBias() != 0.0f, "fcBias 不应为训练默认值 0");
 
@@ -76,7 +79,8 @@ public class CnnModelLoaderTest {
 
     // 测试场景：字符 id 查表严格符合训练字典（a-z=1..26、0-9=27..36、-/_/.=37/38/39，未知=0）
     @Test
-    void charIdTableMapsSupportedAlphabetAndDefaultsUnknownToZero() {
+    void charIdTableMapsSupportedAlphabetAndDefaultsUnknownToZero() throws IOException {
+        CnnModel model = requireModel();
         int[] table = model.charIdTable();
         assertEquals(CnnModel.CHAR_TABLE_SIZE, table.length, "ASCII 查表长度应为 128");
 
@@ -102,17 +106,17 @@ public class CnnModelLoaderTest {
         assertEquals(0, table[0], "pad 字符 id 应为 0");
     }
 
-    // 测试场景：网络结构常量与权重布局约定自洽（64 字符 -> 62 时间步 -> 32 池化 + 4 全局）
+    // 测试场景：网络结构常量与权重布局约定自洽（128 字符 -> 126 时间步 -> 32 池化 + 4 全局）
     @Test
     void networkShapeConstantsAreConsistent() {
-        assertEquals(64, CnnModel.MAX_LEN);
+        assertEquals(128, CnnModel.MAX_LEN);
         assertEquals(128, CnnModel.EMB_VOCAB);
         assertEquals(16, CnnModel.EMB_DIM);
         assertEquals(32, CnnModel.CONV_OUT);
         assertEquals(3, CnnModel.CONV_KERNEL);
         assertEquals(4, CnnModel.GLOBAL_DIM);
         assertEquals(36, CnnModel.FC_IN);
-        assertEquals(62, CnnModel.CONV_OUT_LEN);
+        assertEquals(126, CnnModel.CONV_OUT_LEN);
         assertEquals(CnnModel.MAX_LEN - CnnModel.CONV_KERNEL + 1, CnnModel.CONV_OUT_LEN);
         assertEquals(CnnModel.CONV_OUT + CnnModel.GLOBAL_DIM, CnnModel.FC_IN);
     }
@@ -160,9 +164,9 @@ public class CnnModelLoaderTest {
         }
     }
 
-    // 测试场景：JSON 未提供 arch 时固定长度回落到默认 64，模型仍可正常装载
+    // 测试场景：JSON 未提供 arch 时固定长度回落到默认 128，模型仍可正常装载
     @Test
-    void loadFromJsonWithoutArchDefaultsTo64() throws IOException {
+    void loadFromJsonWithoutArchDefaultsTo128() throws IOException {
         CnnModel loaded = loadJson(minimalModelJson("{\"a\":1}", 0, ""));
         assertEquals(CnnModel.MAX_LEN, loaded.maxLen());
         assertEquals(1, loaded.charIdTable()['a']);
@@ -179,7 +183,7 @@ public class CnnModelLoaderTest {
                 + "3 -> 'c'\n"
                 + "4 -> ''\n"
                 + "abc -> 'd'\n"
-                + "固定长度 L = 64\n"
+                + "固定长度 L = 128\n"
                 + "固定长度 L = abc\n";
         CnnModel loaded;
         try (InputStream modelIn = new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8));

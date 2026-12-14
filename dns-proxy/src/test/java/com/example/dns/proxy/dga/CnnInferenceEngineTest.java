@@ -162,6 +162,6 @@ public class CnnInferenceEngineTest {
     void constructorRejectsNullModelAndExposesInjectedModel() {
         assertThrows(IllegalArgumentException.class, () -> new CnnInferenceEngine(null));
         assertSame(model, engine.model(), "model() 必须返回构造时注入的模型实例");
-        assertEquals(64, engine.model().maxLen());
+        assertEquals(128, engine.model().maxLen());
     }
 }
