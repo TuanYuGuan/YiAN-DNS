@@ -62,6 +62,7 @@ class AiAllowlistUpdaterTest {
             assertTrue(u.matches("zzcdnx.com"), "裸域本身命中");
             assertFalse(u.matches("fakezzcdnx.com"), "非标签边界不得误命中");
             assertTrue(u.matches("deep.sub.cdn.example.com"), "* 前缀归一为后缀匹配");
+            assertTrue(u.matches("cdn.example.com"), "通配符条目同时豁免本体域名");
             assertTrue(u.matches("dotted.tail.cn"));
             assertFalse(u.matches("xcdn.example.com"));
             assertTrue(u.matches("A.ZZCDNX.COM."), "大小写与尾点不敏感");

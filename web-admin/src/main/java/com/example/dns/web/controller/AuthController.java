@@ -15,137 +15,172 @@ package com.example.dns.web.controller;
 import com.example.dns.storage.AuditLogService;
 import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.auth.LoginRateLimiter;
+import com.example.dns.web.auth.Role;
 import com.example.dns.web.auth.SecurityAuditFilter;
+import com.example.dns.web.auth.PermissionService;
+import com.example.dns.web.auth.UserService;
 import com.example.dns.web.dto.ApiError;
+import com.example.dns.web.dto.ChangePasswordRequest;
 import com.example.dns.web.dto.LoginRequest;
 import com.example.dns.web.dto.LoginResponse;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
 import com.sun.net.httpserver.HttpExchange;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 认证控制器：POST /api/auth/login（匿名）、POST /api/auth/logout、GET /api/auth/me（需 Bearer）。
+ * 认证控制器：POST /api/auth/login（匿名）、POST /api/auth/logout、GET /api/auth/me、
+ * POST /api/auth/change-password（修改自己密码）。
  * <p>
- * SQLite 持久化改造：登录成功/失败与登出经可选注入的 {@link AuditLogService}
- * 异步写入 audit_logs 表（来源 IP 记入 details），未启用持久化时行为与旧版完全一致。
- * <p>
- * 防暴力破解（等保 2.0，MiMO 红队 P0）：登录入口经 {@link LoginRateLimiter}
- * 按 IP 频控——同一 IP 60 秒内连续失败 5 次后，第 6 次请求直接返回
- * {@code 429 Too Many Requests}（附 {@code Retry-After: 60} 头）并写
- * {@code BRUTE_FORCE_BLOCKED} 审计，绝不再执行密码校验；回环地址豁免、
- * 内网地址阈值放宽，防运维自锁。
+ * 多用户体系：登录成功响应携带角色与强制改密标志；{@code /me} 同步返回角色，
+ * 供前端据角色隐藏「用户与权限」页签。防暴力破解：IP 维度 + 用户名维度双重频控。
  */
 public final class AuthController {
 
     private final AuthService auth;
     private final AuditLogService auditLog;
-    /** 安全事件审计过滤器（可为 null）：登录失败经此写入 LOGIN_FAILED 并累计防刷计数。 */
     private final SecurityAuditFilter securityAudit;
-    /** 登录频控拦截器：超限 IP 直接 429（回环豁免、内网放宽）。 */
+    /** IP 维度登录频控（防单 IP 爆破）。 */
     private final LoginRateLimiter loginLimiter;
+    /** 用户名维度登录频控（防分布式对单账号爆破）。 */
+    private final LoginRateLimiter userLimiter;
+    /** 多用户改密服务（可为 null：旧单账号模式不支持自助改密）。 */
+    private final UserService userService;
+    /** 细粒度权限服务（可为 null：me 不返回 permissions）。 */
+    private final PermissionService permissionService;
 
     public AuthController(AuthService auth) {
         this(auth, null, null);
     }
 
-    /**
-     * 兼容旧构造器：仅注入审计 VIP 通道（无防刷过滤器）。
-     *
-     * @param auth     认证服务
-     * @param auditLog 操作日志刷盘服务，可为 null（未启用 SQLite 持久化）
-     */
     public AuthController(AuthService auth, AuditLogService auditLog) {
         this(auth, auditLog, null);
     }
 
-    /**
-     * 带审计与防刷注入的构造器：频控使用生产默认参数（5 次/60 秒 + 内网豁免）。
-     *
-     * @param auth          认证服务
-     * @param auditLog      操作日志刷盘服务，可为 null（未启用 SQLite 持久化）
-     * @param securityAudit 安全事件审计过滤器；非 null 时登录失败走
-     *                      LOGIN_FAILED + BRUTE_FORCE_DETECTED（60 秒超 5 次）链路
-     */
     public AuthController(AuthService auth, AuditLogService auditLog,
                           SecurityAuditFilter securityAudit) {
         this(auth, auditLog, securityAudit, new LoginRateLimiter());
     }
 
-    /**
-     * 完整构造器（测试/自定义频控参数注入）。
-     *
-     * @param auth          认证服务
-     * @param auditLog      操作日志刷盘服务，可为 null
-     * @param securityAudit 安全事件审计过滤器，可为 null
-     * @param loginLimiter  登录频控拦截器（非 null；测试可关闭内网豁免以验证 429）
-     */
     public AuthController(AuthService auth, AuditLogService auditLog,
                           SecurityAuditFilter securityAudit, LoginRateLimiter loginLimiter) {
+        this(auth, auditLog, securityAudit, loginLimiter, null, null);
+    }
+
+    /** 注入多用户改密服务的便捷构造器（生产装配使用）。 */
+    public AuthController(AuthService auth, AuditLogService auditLog,
+                          SecurityAuditFilter securityAudit, UserService userService) {
+        this(auth, auditLog, securityAudit, new LoginRateLimiter(), userService, null);
+    }
+
+    /** 注入多用户改密 + 细粒度权限服务（生产装配使用，me 返回 permissions）。 */
+    public AuthController(AuthService auth, AuditLogService auditLog,
+                          SecurityAuditFilter securityAudit, UserService userService,
+                          PermissionService permissionService) {
+        this(auth, auditLog, securityAudit, new LoginRateLimiter(), userService,
+                permissionService);
+    }
+
+    /**
+     * 完整构造器。
+     *
+     * @param auth          认证服务
+     * @param auditLog      操作日志服务，可为 null
+     * @param securityAudit 安全事件审计过滤器，可为 null
+     * @param loginLimiter  IP 维度频控（非 null；测试可调参）
+     * @param userService   多用户改密服务；null 时 /change-password 返回 503
+     */
+    public AuthController(AuthService auth, AuditLogService auditLog,
+                          SecurityAuditFilter securityAudit, LoginRateLimiter loginLimiter,
+                          UserService userService, PermissionService permissionService) {
         this.auth = auth;
         this.auditLog = auditLog;
         this.securityAudit = securityAudit;
         this.loginLimiter = loginLimiter;
+        this.userLimiter = new LoginRateLimiter();
+        this.userService = userService;
+        this.permissionService = permissionService;
     }
 
     public void register(HttpRouter router) {
         router.anonymous("POST", "/api/auth/login", this::login);
-        router.post("/api/auth/logout", this::logout);
-        router.get("/api/auth/me", this::me);
+        router.add("POST", "/api/auth/logout", true, Role.VIEWER, this::logout);
+        router.add("GET", "/api/auth/me", true, Role.VIEWER, this::me);
+        // 改密接口：需求主路径 /api/v1/admin/users/change-password，保留旧路径兼容
+        router.add("POST", "/api/v1/admin/users/change-password", true, Role.VIEWER,
+                this::changePassword);
+        router.add("POST", "/api/auth/change-password", true, Role.VIEWER, this::changePassword);
     }
 
     private void login(HttpExchange exchange, Map<String, String> query) throws Exception {
         String clientIp = SecurityAuditFilter.clientIpOf(exchange);
         // 防暴力破解第一道闸：同 IP 窗口内失败超限直接 429，绝不执行密码校验
         if (!loginLimiter.tryAcquire(clientIp)) {
-            if (securityAudit != null) {
-                securityAudit.onBruteForceBlocked(clientIp,
-                        requestUsername(exchange, query),
-                        "登录失败次数超过频控阈值，请求已被拒绝（Retry-After "
-                                + LoginRateLimiter.RETRY_AFTER_SECONDS + " 秒）");
-            }
-            exchange.getResponseHeaders().add("Retry-After",
-                    String.valueOf(LoginRateLimiter.RETRY_AFTER_SECONDS));
-            HttpRouter.respondJson(exchange, 429,
-                    ApiError.of("TOO_MANY_ATTEMPTS", "登录尝试过于频繁，请稍后再试"));
+            blockWith429(exchange, securityAudit, clientIp, requestUsername(exchange),
+                    "登录失败次数超过 IP 频控阈值");
             return;
         }
         LoginRequest request = JsonSupport.read(exchange.getRequestBody(), LoginRequest.class);
-        AuthService.Session session = auth.login(
-                request == null ? null : request.username(),
+        String username = request == null ? null : request.username();
+        // 第二道闸：用户名维度（防分布式对单账号爆破）。
+        // 内网/回环来源与 IP 频控豁免口径一致（运维本机/内网共享出口不触发账号维度限流）。
+        boolean limitByUser = !LoginRateLimiter.isTrustedSource(clientIp);
+        String userKey = usernameKey(username);
+        if (limitByUser && !userLimiter.tryAcquire(userKey)) {
+            blockWith429(exchange, securityAudit, clientIp, username,
+                    "登录失败次数超过账号频控阈值");
+            return;
+        }
+        AuthService.Session session = auth.login(username,
                 request == null ? null : request.password());
         if (session == null) {
             loginLimiter.recordFailure(clientIp);
+            if (limitByUser) {
+                userLimiter.recordFailure(userKey);
+            }
             if (securityAudit != null) {
-                // 等保审计：密码错误（401）写入 LOGIN_FAILED 并累计同 IP 失败次数，
-                // 超过阈值（60 秒 5 次）自动追加 BRUTE_FORCE_DETECTED 告警
-                securityAudit.onLoginFailed(exchange,
-                        request == null ? null : request.username(),
-                        "密码错误（BAD_CREDENTIALS）");
+                securityAudit.onLoginFailed(exchange, username, "密码错误（BAD_CREDENTIALS）");
             } else {
-                record(exchange, request == null ? null : request.username(),
-                        "LOGIN_FAILED", "bad credentials");
+                record(exchange, username, "LOGIN_FAILED", "bad credentials");
             }
             HttpRouter.respondJson(exchange, 401,
                     ApiError.of("BAD_CREDENTIALS", "用户名或密码错误"));
             return;
         }
         loginLimiter.recordSuccess(clientIp);
+        if (limitByUser) {
+            userLimiter.recordSuccess(userKey);
+        }
         record(exchange, session.username(), "LOGIN_SUCCESS", "");
         HttpRouter.respondJson(exchange, 200,
-                new LoginResponse(session.token(), session.username(), session.expiresAtEpochMs()));
+                new LoginResponse(session.token(), session.username(), session.expiresAtEpochMs(),
+                        session.role(), session.passwordChangeRequired()));
     }
 
-    /**
-     * 429 审计留痕用的用户名提取：请求体是 JSON 登录请求时取尝试的用户名；
-     * 解析失败（攻击者常发垃圾 body）返回空串（落库归一化 anonymous），绝不抛异常。
-     */
-    private static String requestUsername(HttpExchange exchange, Map<String, String> query) {
+    /** 429 统一响应：审计留痕 + Retry-After 头 + 错误体。 */
+    private void blockWith429(HttpExchange exchange, SecurityAuditFilter audit, String clientIp,
+                              String username, String reason) throws Exception {
+        if (audit != null) {
+            audit.onBruteForceBlocked(clientIp, username, reason + "（Retry-After "
+                    + LoginRateLimiter.RETRY_AFTER_SECONDS + " 秒）");
+        }
+        exchange.getResponseHeaders().add("Retry-After",
+                String.valueOf(LoginRateLimiter.RETRY_AFTER_SECONDS));
+        HttpRouter.respondJson(exchange, 429,
+                ApiError.of("TOO_MANY_ATTEMPTS", "登录尝试过于频繁，请稍后再试"));
+    }
+
+    /** 用户名维度频控键前缀：避免与 IP 键冲突。 */
+    private static String usernameKey(String username) {
+        return "u:" + (username == null ? "" : username.trim().toLowerCase());
+    }
+
+    private static String requestUsername(HttpExchange exchange) {
         try {
             LoginRequest request = JsonSupport.read(exchange.getRequestBody(), LoginRequest.class);
-            return request == null || request.username() == null
-                    ? "" : request.username();
+            return request == null || request.username() == null ? "" : request.username();
         } catch (Exception ignored) {
             return "";
         }
@@ -161,6 +196,52 @@ public final class AuthController {
         HttpRouter.respondJson(exchange, 200, Map.of("loggedOut", removed));
     }
 
+    private void changePassword(HttpExchange exchange, Map<String, String> query) throws Exception {
+        if (userService == null) {
+            HttpRouter.respondJson(exchange, 503,
+                    ApiError.of("PASSWORD_CHANGE_UNAVAILABLE", "当前运行模式不支持自助改密"));
+            return;
+        }
+        ChangePasswordRequest request;
+        try {
+            request = JsonSupport.read(exchange.getRequestBody(), ChangePasswordRequest.class);
+        } catch (Exception e) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_JSON", "请求体不是合法 JSON"));
+            return;
+        }
+        String username = HttpRouter.operatorOf(exchange);
+        if (request == null || request.oldPassword() == null || request.newPassword() == null) {
+            HttpRouter.respondJson(exchange, 400,
+                    ApiError.of("BAD_REQUEST", "oldPassword/newPassword 不能为空"));
+            return;
+        }
+        try {
+            // 后端纵深校验：复杂度（≥12 且含大小写/数字/符号）、新旧不同、确认一致
+            UserService.validateChangePassword(request.oldPassword(), request.newPassword(),
+                    request.confirmNewPassword());
+            userService.changeOwnPassword(username, username,
+                    request.oldPassword(), request.newPassword());
+            String currentToken = HttpRouter.bearerToken(exchange);
+            auth.clearPasswordChangeRequired(currentToken);
+            if (request.invalidateOthers()) {
+                // 可选：失效该用户其他会话与全部 API Token（当前会话保持）
+                int sessions = auth.invalidateOtherSessions(username, currentToken);
+                long userId = userService.userIdOf(username);
+                int tokens = userId < 0 ? 0 : userService.revokeAllTokens(username, userId);
+                Map<String, Object> body = new java.util.LinkedHashMap<>();
+                body.put("changed", true);
+                body.put("invalidatedSessions", sessions);
+                body.put("revokedTokens", tokens);
+                HttpRouter.respondJson(exchange, 200, body);
+            } else {
+                HttpRouter.respondJson(exchange, 200, Map.of("changed", true));
+            }
+        } catch (IllegalArgumentException e) {
+            HttpRouter.respondJson(exchange, 400,
+                    ApiError.of("INVALID_PASSWORD", e.getMessage()));
+        }
+    }
+
     /** 审计记录入口：未启用持久化时静默跳过；客户端 IP 独立写入 client_ip 列。 */
     private void record(HttpExchange exchange, String username, String action, String note) {
         if (auditLog == null) {
@@ -173,9 +254,28 @@ public final class AuthController {
 
     private void me(HttpExchange exchange, Map<String, String> query) throws Exception {
         AuthService.Session session = auth.validate(HttpRouter.bearerToken(exchange));
-        HttpRouter.respondJson(exchange, 200, Map.of(
-                "username", session.username(),
-                "expiresAtEpochMs", session.expiresAtEpochMs(),
-                "activeSessions", auth.activeSessions()));
+        if (session == null) {
+            HttpRouter.respondJson(exchange, 401, ApiError.of("UNAUTHORIZED", "未登录或 token 已过期"));
+            return;
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("username", session.username());
+        body.put("role", session.role());
+        body.put("expiresAtEpochMs", session.expiresAtEpochMs());
+        body.put("mustChangePassword", session.passwordChangeRequired());
+        body.put("activeSessions", auth.activeSessions());
+        if (permissionService != null) {
+            // 当前用户在各资源面的有效权限（前端按钮隐藏/置灰用）
+            body.put("permissions", permissionService.effectiveAll(
+                    session.username(), Role.parse(session.role())));
+        }
+        if (session.tokenName() != null) {
+            body.put("tokenName", session.tokenName());
+        }
+        // 强制改密弹窗出现审计（me 返回待改密=true 即触发前端不可关闭弹窗）
+        if (session.passwordChangeRequired()) {
+            record(exchange, session.username(), "PASSWORD_CHANGE_REQUIRED_TRIGGERED", "");
+        }
+        HttpRouter.respondJson(exchange, 200, body);
     }
 }

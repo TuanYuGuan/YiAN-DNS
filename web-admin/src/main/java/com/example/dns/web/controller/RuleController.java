@@ -13,6 +13,7 @@
 package com.example.dns.web.controller;
 
 import com.example.dns.web.RuleService;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.RuleGroupSourcesRequest;
 import com.example.dns.web.dto.RuleListResponse;
@@ -53,16 +54,16 @@ public final class RuleController {
     }
 
     public void register(HttpRouter router) {
-        router.post("/api/rules", this::addRule);
-        router.get("/api/rules", this::getRules);
-        router.put("/api/rules", this::replaceRule);
-        router.get("/api/rules/sources", this::listSources);
-        router.post("/api/rules/sources", this::addSource);
-        router.put("/api/rules/sources", this::saveGroupSources);
-        router.add("DELETE", "/api/rules/sources", true, this::removeSource);
-        router.post("/api/rules/sources/refresh", this::refreshSources);
-        router.post("/api/v1/rules/whitelist", this::quickWhitelist);
-        router.post("/api/v1/rules/blocklist", this::quickBlocklist);
+        router.res("POST", "/api/rules", Resource.RULES, this::addRule);
+        router.res("GET", "/api/rules", Resource.RULES, this::getRules);
+        router.res("PUT", "/api/rules", Resource.RULES, this::replaceRule);
+        router.res("GET", "/api/rules/sources", Resource.RULES, this::listSources);
+        router.res("POST", "/api/rules/sources", Resource.RULES, this::addSource);
+        router.res("PUT", "/api/rules/sources", Resource.RULES, this::saveGroupSources);
+        router.res("DELETE", "/api/rules/sources", Resource.RULES, this::removeSource);
+        router.res("POST", "/api/rules/sources/refresh", Resource.RULES, this::refreshSources);
+        router.res("POST", "/api/v1/rules/whitelist", Resource.RULES, this::quickWhitelist);
+        router.res("POST", "/api/v1/rules/blocklist", Resource.RULES, this::quickBlocklist);
     }
 
     private void addRule(HttpExchange exchange, Map<String, String> query) throws Exception {

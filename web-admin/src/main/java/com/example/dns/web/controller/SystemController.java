@@ -14,6 +14,7 @@ package com.example.dns.web.controller;
 
 import com.example.dns.storage.AuditLogService;
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.SystemActionResponse;
 import com.example.dns.web.http.HttpRouter;
@@ -58,8 +59,9 @@ public final class SystemController {
     }
 
     public void register(HttpRouter router) {
-        router.post("/api/system/restart", this::restart);
-        router.post("/api/system/shutdown", this::shutdown);
+        // 系统操作（重启/关闭）：独立高危权限位 EXECUTE，默认仅 SUPER_ADMIN（可单独授予）
+        router.systemOp("POST", "/api/system/restart", this::restart);
+        router.systemOp("POST", "/api/system/shutdown", this::shutdown);
     }
 
     private void restart(HttpExchange exchange, Map<String, String> query) throws Exception {

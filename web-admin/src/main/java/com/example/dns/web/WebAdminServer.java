@@ -38,6 +38,7 @@ import com.example.dns.web.controller.SystemController;
 import com.example.dns.web.controller.SystemInfoController;
 import com.example.dns.web.controller.TrafficStatsController;
 import com.example.dns.web.controller.UpstreamController;
+import com.example.dns.web.controller.UserController;
 import com.example.dns.web.controller.ZoneController;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
@@ -90,6 +91,8 @@ public final class WebAdminServer implements AdminServer {
     private final Executor executor;
     /** Zone 写锁注入（测试用）；null 时 start() 自建。 */
     private final ReentrantLock zoneWriteLock;
+    /** 是否强制首次改密（生产装配开启；默认 false 保证旧行为不变）。 */
+    private final boolean enforceInitialPasswordChange;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
 
@@ -117,6 +120,7 @@ public final class WebAdminServer implements AdminServer {
         this.executor = builder.executor != null ? builder.executor
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
+        this.enforceInitialPasswordChange = builder.enforceInitialPasswordChange;
     }
 
     public static Builder builder(InetSocketAddress bindAddress) {
@@ -138,7 +142,26 @@ public final class WebAdminServer implements AdminServer {
         HttpRouter router = securityAudit == null
                 ? new HttpRouter(auth)
                 : new HttpRouter(auth, true, securityAudit);
-        new AuthController(auth, auditLog, securityAudit).register(router);
+        if (enforceInitialPasswordChange) {
+            router.enforcePasswordChange(true);
+        }
+        // 多用户体系：SQLite 已启用时初始化用户存储与默认管理员，并注册用户管理接口；
+        // 初始化失败时降级为旧单账号登录（绝不让管理面因多用户体系故障不可用）
+        com.example.dns.web.auth.UserService userService = initMultiUser(auth, auditLog);
+        // 细粒度权限服务：读 sys_user_permissions 覆盖 + 角色默认回退（未启用多用户时为 null）
+        com.example.dns.web.auth.PermissionService permissionService =
+                sqlitePersistence != null
+                        ? new com.example.dns.web.auth.PermissionService(
+                                sqlitePersistence.userStore(), auditLog)
+                        : null;
+        router.permissionService(permissionService);
+        if (userService != null) {
+            new AuthController(auth, auditLog, securityAudit, userService,
+                    permissionService).register(router);
+            new UserController(userService, permissionService).register(router);
+        } else {
+            new AuthController(auth, auditLog, securityAudit).register(router);
+        }
         new StatusController(configManager, auth, startedAtEpochMs,
                 true, bindAddress.getAddress().getHostAddress(), portOrNull(), cache).register(router);
         new QueryLogController(queryLog).register(router);
@@ -192,9 +215,37 @@ public final class WebAdminServer implements AdminServer {
 
     @Override
     public void stop() {
-
         if (server != null) {
             server.stop(0);
+        }
+    }
+
+    /**
+     * 初始化多用户体系：SQLite 已启用且注入认证服务/配置时，确保默认管理员存在，
+     * 并为 {@link AuthService} 装配凭据校验与 API Token 校验端口。失败降级为单账号。
+     */
+    private com.example.dns.web.auth.UserService initMultiUser(
+            com.example.dns.web.auth.AuthService authService,
+            com.example.dns.storage.AuditLogService auditLog) {
+        if (sqlitePersistence == null || authService == null || configManager == null) {
+            return null;
+        }
+        try {
+            com.example.dns.storage.UserStoreService userStore = sqlitePersistence.userStore();
+            var web = configManager.current().web();
+            // config 中的管理员密码可能是哈希（迁移后）或明文（迁移前/未启用迁移）：
+            // hashOrKeep 保证已哈希值不被二次哈希
+            String passwordHash =
+                    com.example.dns.web.auth.PasswordHasher.hashOrKeep(web.adminPassword());
+            userStore.ensureDefaultAdmin(web.adminUsername(), passwordHash, "SUPER_ADMIN");
+            com.example.dns.web.auth.UserService service =
+                    new com.example.dns.web.auth.UserService(userStore, auditLog, configManager);
+            authService.useCredentialVerifier(service);
+            authService.useApiTokenVerifier(service);
+            return service;
+        } catch (Exception e) {
+            System.err.println("[WARN] 多用户体系初始化失败，降级为单账号登录: " + e.getMessage());
+            return null;
         }
     }
 
@@ -344,6 +395,7 @@ public final class WebAdminServer implements AdminServer {
         private com.example.dns.web.PredictionSource predictionSource;
         private AiEngineFacade aiEngine;
         private ReentrantLock zoneWriteLock;
+        private boolean enforceInitialPasswordChange;
 
         /**
          * 注入 Zone 写锁（测试用）：缺省自建；注入后 ZoneController 与 DdnsController
@@ -351,6 +403,18 @@ public final class WebAdminServer implements AdminServer {
          */
         public Builder zoneWriteLock(ReentrantLock value) {
             this.zoneWriteLock = value;
+            return this;
+        }
+
+        /**
+         * 是否强制默认管理员首次登录改密（生产装配开启）。
+         * 默认 false：测试/旧装配行为完全不变（不改密闸门不生效）。
+         *
+         * @param value true 开启首次登录强制改密
+         * @return this
+         */
+        public Builder enforceInitialPasswordChange(boolean value) {
+            this.enforceInitialPasswordChange = value;
             return this;
         }
 

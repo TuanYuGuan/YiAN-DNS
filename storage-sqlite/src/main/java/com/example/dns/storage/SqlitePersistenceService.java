@@ -92,6 +92,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final UnifiedLogService unifiedLog;
     private final LogRuntimeSettings logSettings;
     private final SqliteQueryLogStore queryLogStore;
+    private final UserStoreService userStore;
 
     private final long statisticsRetentionMillis;
     private final long queryLogRetentionMillis;
@@ -140,6 +141,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.logSettings = new LogRuntimeSettings(resolveLogSettingsFile(builder));
         this.queryLogStore = new SqliteQueryLogStore(storage, queryLogDao, queryHour,
                 queryLogRetentionMillis);
+        this.userStore = new UserStoreService(storage, new SysUserDao(), new SysTokenDao(),
+                new SysUserPermissionDao());
 
         // 审计 VIP 通道：丢弃回调由装配方注入（dns-proxy 桥接到 metrics 指标
         // dns.audit.dropped_total），保证审计丢弃可感知、可告警（等保合规红线）；
@@ -372,6 +375,11 @@ public final class SqlitePersistenceService implements AutoCloseable {
     /** 操作日志异步刷盘服务。 */
     public AuditLogService auditLog() {
         return auditLog;
+    }
+
+    /** 用户与 API Token 存储门面（多用户体系 RBAC）。 */
+    public UserStoreService userStore() {
+        return userStore;
     }
 
     /** 错误日志异步刷盘服务（阈值由 {@link #logSettings()} 动态控制）。 */

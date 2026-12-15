@@ -262,6 +262,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     : configFiles.get(0);
             configManager.persistTo(persistFile);
             DnsConfig config = configManager.load();
+            // 管理员明文密码 → 加盐哈希自动迁移并写回 config.yaml（+ 文件权限 600）
+            configManager.migrateAdminPassword();
 
 
             // 2. 指标采集 + 各传输协议活跃连接追踪
@@ -1938,6 +1940,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .shutdownHandler(this::requestShutdown)
                 .upstreamStateResetter(this::resetUpstreamState)
                 .sqlitePersistence(sqliteStorage)
+                // 默认管理员首次登录强制改密（生产装配开启；测试/旧装配默认关闭以保持行为不变）
+                .enforceInitialPasswordChange(true)
                 .predictionSource(trafficPredictionService)
 
                 // AI Engine：状态/版本列表由 lambda 闭包捕获更新器（web-admin 不依赖

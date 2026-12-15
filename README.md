@@ -1,17 +1,17 @@
 简体中文 | [English](README_en.md) | [YiANDNSWiki(中文)](https://www.yiancloud.com.cn/yiandns_chinese_wiki) | [YiANDNSWiki(English)](https://www.yiancloud.com.cn/yiandns_english_wiki) | [软件隐私政策](https://www.yiancloud.com.cn/yiandns-rivacy)
 
 
-# 易安云网联DNS网关系统(YiANDNS)（v1.2.0-Beta.2 Marhaba）
+# 易安云网联DNS网关系统(YiANDNS)（v1.2.0-Beta.3 Marhaba）
 
 企业级 DNS 服务系统：UDP/TCP 双栈监听、DoT/DoH/DoQ 与 YiAN-Link 加密传输、广告/追踪域名过滤、客户端分组策略与域名分流（Split DNS）、频率感知动态 TTL 缓存、多上游负载均衡/趋势预测/并行请求与熔断降级、查询日志与首页性能监控、Web 管理 REST API、ServiceLoader 插件扩展。
 
-- **版本**：v1.2.0-Beta.2 Marhaba
+- **版本**：v1.2.0-Beta.3 Marhaba
 - **运行时要求**：JDK 21 及以上（构建产物以 `--release 21` 编译）
 - **工程结构**：Maven 多模块——1 个父 POM + 11 个代码模块，共 12 个 reactor 构建项目
 
 ## 发行版代号
 
-- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **Marhaba**；当前版本 `v1.2.0-Beta.2 Marhaba`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.2.0-Beta.2`（语义版本规范不允许空格与引号）。
+- 本项目发行版自 **v1.0.0** 起至 **v1.2.20** 统一使用发行版代号 **Marhaba**；当前版本 `v1.2.0-Beta.3 Marhaba`。代号仅用于发行版展示（README、启动横幅），Maven `pom` 与 manifest 构建版本号保持纯语义版本 `1.2.0-Beta.3`（语义版本规范不允许空格与引号）。
 
 ---
 
@@ -42,7 +42,7 @@ YiANDNS 坚信，底层网络基础设施的演进离不开真实环境的数据
 
 ### 1. 获取发行版
 
-- 已发布 Release 时：前往项目托管平台（AtomGit）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.2.0-Beta.2.jar`，无需本地构建。
+- 已发布 Release 时：前往项目托管平台（AtomGit）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.2.0-Beta.3.jar`，无需本地构建。
 - 尚未发布 Release 或需要定制构建时：按下方"从源码构建"流程自行构建。
 
 > 仓库 `.gitignore` 已排除 `target/` 与 `*.jar`，编译产物不随源码分发；`git clone` 后需自行构建才能得到可执行 jar。
@@ -51,7 +51,7 @@ YiANDNS 坚信，底层网络基础设施的演进离不开真实环境的数据
 
 ```powershell
 # 使用示例配置启动（DNS 监听 0.0.0.0:53，Web 管理 127.0.0.1:8080）
-java -jar "dns-proxy\target\dns-proxy-1.2.0-Beta.2.jar" "config\config.example.yaml"
+java -jar "dns-proxy\target\dns-proxy-1.2.0-Beta.3.jar" "config\config.example.yaml"
 
 # 不传参数时自动探测当前目录的 config.yaml / config.yml / config.json；
 # 均不存在则使用内置默认配置启动。
@@ -88,7 +88,7 @@ docker run -d --name yiandns \
   -v /opt/yiandns/data:/app/data \
   -v /opt/yiandns/config:/app/config \
   -v /opt/yiandns/TLS:/app/TLS \
-  yiandns/dns-proxy:1.2.0-Beta.2
+  yiandns/dns-proxy:1.2.0-Beta.3
 ```
 
 `data/` 下同时保存 `yiandns.db`、`license.json`、`instance.uuid` 等运行期状态，挂载后
@@ -103,7 +103,7 @@ docker run -d --name yiandns \
 ## 命令行与退出码
 
 ```
-java -jar dns-proxy-1.2.0-Beta.2.jar [配置文件路径]
+java -jar dns-proxy-1.2.0-Beta.3.jar [配置文件路径]
 ```
 
 | 退出码 | 常量 | 含义 |
@@ -324,7 +324,7 @@ mvn -s maven-settings.xml -B -pl dns-proxy -am clean test
 
 ```
 Main-Class: com.example.dns.proxy.DnsGatewayApplication
-Implementation-Version: 1.2.0-Beta.2
+Implementation-Version: 1.2.0-Beta.3
 ```
 ---
 

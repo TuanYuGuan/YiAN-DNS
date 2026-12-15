@@ -12,63 +12,34 @@
 
 package com.example.dns.web.auth;
 
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.security.SecureRandom;
-import java.security.spec.InvalidKeySpecException;
-import java.util.Base64;
-
 /**
- * PBKDF2WithHmacSHA256 密码哈希：随机盐 + 高迭代，存储格式 pbkdf2$iterations$saltB64$hashB64。
- * 校验用 MessageDigest.isEqual 常数时间比较，防时序侧信道。
+ * web-admin 侧密码哈希门面：全部委托 config 模块的权威实现
+ * {@link com.example.dns.config.PasswordHasher}（PBKDF2WithHmacSHA256、12 万迭代、
+ * 随机盐、常数时间比较），保证登录/迁移/DDNS 三处哈希口径完全一致。
+ * 保留本类与既有公共 API，既有调用点与测试零改动。
  */
 public final class PasswordHasher {
-
-    private static final String ALGORITHM = "PBKDF2WithHmacSHA256";
-    private static final int ITERATIONS = 120_000;
-    private static final int SALT_BYTES = 16;
-    private static final int KEY_BITS = 256;
-    private static final SecureRandom RANDOM = new SecureRandom();
 
     private PasswordHasher() {
     }
 
+    /** 生成新的加盐哈希（格式 {@code pbkdf2$iter$salt$hash}）。 */
     public static String hash(String rawPassword) {
-        byte[] salt = new byte[SALT_BYTES];
-        RANDOM.nextBytes(salt);
-        byte[] hash = pbkdf2(rawPassword, salt, ITERATIONS);
-        return "pbkdf2$" + ITERATIONS + "$"
-                + Base64.getEncoder().encodeToString(salt) + "$"
-                + Base64.getEncoder().encodeToString(hash);
+        return com.example.dns.config.PasswordHasher.hash(rawPassword);
     }
 
+    /** 常数时间比对明文与存储哈希。 */
     public static boolean matches(String rawPassword, String stored) {
-        if (rawPassword == null || stored == null || !stored.startsWith("pbkdf2$")) {
-            return false;
-        }
-        String[] parts = stored.split("\\$");
-        if (parts.length != 4) {
-            return false;
-        }
-        try {
-            int iterations = Integer.parseInt(parts[1]);
-            byte[] salt = Base64.getDecoder().decode(parts[2]);
-            byte[] expected = Base64.getDecoder().decode(parts[3]);
-            byte[] actual = pbkdf2(rawPassword, salt, iterations);
-            return MessageDigest.isEqual(expected, actual);
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
+        return com.example.dns.config.PasswordHasher.matches(rawPassword, stored);
     }
 
-    private static byte[] pbkdf2(String password, byte[] salt, int iterations) {
-        try {
-            PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, iterations, KEY_BITS);
-            return SecretKeyFactory.getInstance(ALGORITHM).generateSecret(spec).getEncoded();
-        } catch (NoSuchAlgorithmException | InvalidKeySpecException e) {
-            throw new IllegalStateException("PBKDF2 不可用", e);
-        }
+    /** 是否已是合法哈希格式（区分明文与哈希，防二次哈希）。 */
+    public static boolean isHash(String value) {
+        return com.example.dns.config.PasswordHasher.isHash(value);
+    }
+
+    /** 已是哈希原样返回，明文则加盐哈希（读取配置时防二次哈希）。 */
+    public static String hashOrKeep(String value) {
+        return com.example.dns.config.PasswordHasher.hashOrKeep(value);
     }
 }

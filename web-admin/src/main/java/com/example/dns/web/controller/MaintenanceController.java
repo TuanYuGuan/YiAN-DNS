@@ -19,6 +19,7 @@ import com.example.dns.metrics.performance.PerformanceMetrics;
 import com.example.dns.storage.AuditLogService;
 import com.example.dns.storage.SqlitePersistenceService;
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.http.HttpRouter;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -76,8 +77,8 @@ public final class MaintenanceController {
     }
 
     public void register(HttpRouter router) {
-        router.post("/api/maintenance/clear-query-log", this::clearQueryLog);
-        router.post("/api/maintenance/clear-stats", this::clearStats);
+        router.res("POST", "/api/maintenance/clear-query-log", Resource.MAINTENANCE, this::clearQueryLog);
+        router.res("POST", "/api/maintenance/clear-stats", Resource.MAINTENANCE, this::clearStats);
     }
 
     private void clearQueryLog(HttpExchange exchange, Map<String, String> query) throws Exception {

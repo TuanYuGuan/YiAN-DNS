@@ -677,3 +677,39 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   与 target 逐字节一致）；`dns-proxy-1.2.0-Beta.1.jar`（`40486431…b487b`）
   与 `dns-proxy-1.1.5.jar` 保留为历史包，跨版本共存无作废关系。
   上线无 schema 手工变更（`cause_type` 列与复合索引保留，服务 `AI_DGA_BLOCK` 筛选）。
+### v1.2.0-Beta.3（2026-12-15，企业级鉴权基线轮：多用户/RBAC/Token + 密码哈希迁移 + 强制改密 + 细粒度资源权限；API-Server 本轮无涉及）
+
+- **升版口径**：`1.2.0-Beta.2` → `1.2.0-Beta.3`（14 个 `pom.xml` + `package.json` 版本字段；
+  `package-lock.json` 经 `npm install --package-lock-only` 合规更新——diff 仅根 `version` 两处，
+  `lodash-unified@1.0.3` 等第三方零误伤）+ `README.md`/`README_en.md` 各 9 处版本行与 jar 名
+  + `PredictiveVirtualThreadGuardCalibrationTest` 追加两行 Beta.3 断言（旧 Beta.2 行注释改「历史版本」）
+  + `SystemInfoSamplerTest` 追加一行。代号区间 1.0.0→1.2.20 自动覆盖 **Marhaba**；主代码零版本字面量
+  （`DnsGatewayApplication.class` grep `1.2.0-Beta.2`=0、`1.2.0-Beta.3`=0，版本展示仅 manifest
+  `Implementation-Version`），横幅逻辑零改动。
+- **固化范围**（Beta.2 同版本期间的三个安全轮随本轮升版固化；本体仍为 **SQLite**，非 MySQL）：
+  ① **多用户/RBAC/API Token**：`sys_users`/`sys_tokens`（PBKDF2+SHA-256 哈希、明文仅生成时一次）、
+  `SUPER_ADMIN⊃ADMIN⊃VIEWER` 等级 + `HttpRouter.Route.minRole`（GET→VIEWER、写→ADMIN、
+  用户管理/系统操作→SUPER）；登录 IP+用户名双维度限流（内网豁免同口径）；审计含真实操作人。
+  ② **config 密码哈希**：`config/PasswordHasher`（PBKDF2WithHmacSHA256/120000/16B 盐/常数时间/
+  `hashOrKeep` 防二次哈希）为权威实现，web-admin 委托；启动 `migrateAdminPassword()` 明文→哈希
+  自动迁移写回 `config.yaml` + 文件权限 600 + 逐字 WARN；DDNS Basic 改哈希兼容比对；
+  `/api/config` 输出 adminPassword 脱敏 `******` 且写入剥离。
+  ③ **首次强制改密**：`must_change_password DEFAULT 1`（旧库 `ensureColumn` 幂等补列）、
+  业务接口 **409 `PASSWORD_CHANGE_REQUIRED`** 硬闸门（豁免 login/logout/me/双路径 change-password）、
+  Token 场景同样拦截、改密成功当前会话恢复+其他会话/Token 可失效、前端不可关闭弹窗+强制重登；
+  审计 `PASSWORD_CHANGE_REQUIRED_TRIGGERED`/`PASSWORD_CHANGED`。
+  ④ **细粒度资源权限**：`sys_user_permissions(user_id,resource,permission UNIQUE)` 覆盖表，
+  7 资源面 **ZONE/RULES/CONFIG/AI_ENGINE/MAINTENANCE/LICENSE（READ/WRITE）+ SYSTEM_OPS（独立 EXECUTE，
+  默认仅 SUPER_ADMIN，可单独授予）**；判定=用户自定义>角色默认且**截断到角色上限**（VIEWER 不可自授写）；
+  用户管理/Token/权限配置固定 SUPER_ADMIN（防提权循环）；`GET/PUT /api/v1/admin/users/{id}/permissions`；
+  审计 `PERMISSION_UPDATE`（变更前后）；前端权限配置对话框（下拉+系统操作开关，`equalsIgnoreCase`
+  修复驼峰键 `systemOps/aiEngine` 授予 400 缺陷）+ `provide/inject canWrite` 按钮置灰；
+  纯只读监控面（状态/指标/日志查看等）不设权限（所有登录可看）；旧用户无覆盖行自动回退角色默认。
+- **验证口径**：全量 `mvn clean package` 14 模块 BUILD SUCCESS 2:43——config 113/0、
+  storage-sqlite 41/0、web-admin **375/0**（含 FineGrainedPermissionTest 与 AdminPasswordMigrationTest
+  所在链路全绿）、dns-proxy 226/0；根发布位 `dns-proxy-1.2.0-Beta.3.jar`（33,949,087B，SHA256
+  **`8fe89a817d4facd5475fd526595d08bf431929e0b8700819a3cbae80f5b516bf`**，根=target 逐字节一致）；
+  manifest `Implementation-Version: 1.2.0-Beta.3`；入包取证（新类字节码/javap equalsIgnoreCase/
+  DDL/bundle/robots）与本地实跑 **32/0**（`TestServer/diag/pack-dns-20261215-b3/` 25563/28294
+  dataDir 隔离，横幅断言 `v1.2.0-Beta.3 Marhaba`）。测试机 .128 **本轮未同步**（仍运行 Beta.2 `866a2c0d`）；
+  Beta.2 根包保留为历史包，跨版本共存无作废关系。上线无 schema 手工变更（三 sys_* 表启动自动幂等建）。

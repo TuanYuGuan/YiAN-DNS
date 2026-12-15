@@ -234,10 +234,15 @@ class PredictiveVirtualThreadGuardCalibrationTest {
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.2.0-SNAPSHOT"));
         assertEquals("Your name lit up my world.",
                 DnsGatewayApplication.releaseTagline("1.2.0-SNAPSHOT"));
-        // v1.2.0-Beta.2（C2/隧道/黑洞硬规则移除轮）发布口径断言——当前主干版本串。
+        // v1.2.0-Beta.2（C2/隧道/黑洞硬规则移除轮）发布口径断言——历史版本串（12-13 起同版本多轮覆盖）。
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.2.0-Beta.2"));
         assertEquals("Your name lit up my world.",
                 DnsGatewayApplication.releaseTagline("1.2.0-Beta.2"));
+        // v1.2.0-Beta.3（多用户/RBAC/Token + 密码哈希迁移 + 强制改密 + 细粒度资源权限轮）
+        // 发布口径断言——当前主干版本串。
+        assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.2.0-Beta.3"));
+        assertEquals("Your name lit up my world.",
+                DnsGatewayApplication.releaseTagline("1.2.0-Beta.3"));
         assertEquals("Marhaba", DnsGatewayApplication.releaseCodename("1.1.5-LTS.0"));
         assertEquals("Your name lit up my world.",
                 DnsGatewayApplication.releaseTagline("1.1.5-LTS.0"));

@@ -113,6 +113,10 @@
           </section>
         </el-tab-pane>
 
+        <el-tab-pane v-if="isSuperAdmin" label="用户与权限" name="users">
+          <UserPermission />
+        </el-tab-pane>
+
         <el-tab-pane label="日志设置" name="log">
           <section class="settings-section">
             <div class="section-title">数据存储</div>
@@ -160,7 +164,8 @@
               统计/解析/操作日志持久化于 SQLite（dataDir/yiandns.db），重启不丢失；三项保留时长独立生效，每小时自动清理过期数据。
             </div>
             <el-form-item>
-              <el-button type="primary" :loading="saving.system" @click="saveSystem">保存存储设置</el-button>
+              <el-button type="primary" :loading="saving.system" :disabled="!canWrite('config')"
+                         @click="saveSystem">保存存储设置</el-button>
               <el-button @click="loadAll">重置</el-button>
             </el-form-item>
           </section>
@@ -180,14 +185,17 @@
             <span class="time-hint">{{ formatRetention(statsHoursOf(basic)) }}</span>
           </el-form-item>
           <el-form-item>
-            <el-button type="primary" :loading="saving.log" @click="saveLog">保存日志设置</el-button>
+              <el-button type="primary" :loading="saving.log" :disabled="!canWrite('config')"
+                         @click="saveLog">保存日志设置</el-button>
             <el-button @click="loadAll">重置</el-button>
           </el-form-item>
           <el-form-item label="数据清理">
-            <el-button class="danger-outline" :loading="clearing" @click="confirmClear('log')">
+            <el-button class="danger-outline" :loading="clearing"
+                       :disabled="!canWrite('maintenance')" @click="confirmClear('log')">
               清除保存数据
             </el-button>
-            <el-button class="danger-outline" :loading="clearing" @click="confirmClear('stats')">
+            <el-button class="danger-outline" :loading="clearing"
+                       :disabled="!canWrite('maintenance')" @click="confirmClear('stats')">
               清除统计数据
             </el-button>
             <div class="form-tip">
@@ -421,11 +429,12 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import UpstreamSettings from './UpstreamSettings.vue'
 import CacheSettings from './CacheSettings.vue'
 import ProtocolSettings from './ProtocolSettings.vue'
+import UserPermission from './UserPermission.vue'
 import {
   clearQueryLog as apiClearQueryLog,
   clearStats as apiClearStats,
@@ -505,6 +514,21 @@ const STATS_RETENTION_OPTIONS = [
 
 // 分区由左侧纵栏二级菜单驱动（v-model:section），面板内部不再提供下拉框
 const section = defineModel('section', { default: 'basic' })
+// 当前登录用户角色：仅 SUPER_ADMIN 显示「用户与权限」页签
+const props = defineProps({
+  currentRole: { type: String, default: '' }
+})
+const isSuperAdmin = computed(() => props.currentRole === 'SUPER_ADMIN')
+// 细粒度权限（Dashboard provide 的当前用户资源面有效权限）：控制写按钮与保存入口
+const permissions = inject('permissions', ref({}))
+function canWrite(resource) {
+  const p = permissions.value && permissions.value[resource]
+  if (!p) return true // 未返回权限（旧后端/未启用）→ 不拦截，向后兼容
+  return p === 'WRITE' || p === 'EXECUTE'
+}
+function canExecute(resource) {
+  return permissions.value && permissions.value[resource] === 'EXECUTE'
+}
 
 const SECTION_TITLES = {
   basic: '基本设置',
@@ -869,6 +893,10 @@ async function loadAll() {
 }
 
 async function saveSystem() {
+  if (!canWrite('config')) {
+    ElMessage.warning('无「配置管理」写权限')
+    return
+  }
   saving.system = true
   try {
     await saveConfig({
@@ -889,6 +917,10 @@ async function saveSystem() {
 }
 
 async function saveLog() {
+  if (!canWrite('config')) {
+    ElMessage.warning('无「配置管理」写权限')
+    return
+  }
   const statsHours = statsHoursOf(basic)
   saving.log = true
   try {
@@ -1422,6 +1454,10 @@ function validateRoutingRows(rows) {
 }
 
 async function saveRuleList(group) {
+  if (!canWrite('rules')) {
+    ElMessage.warning('无「管控规则」写权限')
+    return
+  }
   const list = rules[group]
   if (!list) return
   const kind = ruleKind(group)
@@ -1471,6 +1507,10 @@ async function saveRuleList(group) {
 }
 
 async function updateRuleList(group) {
+  if (!canWrite('rules')) {
+    ElMessage.warning('无「管控规则」写权限')
+    return
+  }
   const list = rules[group]
   if (!list) return
   list.updating = true

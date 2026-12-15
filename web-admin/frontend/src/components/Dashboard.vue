@@ -190,7 +190,7 @@
           </el-row>
         </template>
 
-        <SettingsPanel v-else-if="activeNav.startsWith('settings:')" v-model:section="settingsSection" />
+        <SettingsPanel v-else-if="activeNav.startsWith('settings:')" v-model:section="settingsSection" :current-role="currentRole" />
 
         <ZoneSettings v-else-if="activeNav === 'zones'" />
 
@@ -205,11 +205,36 @@
         <LogSettings v-else />
       </div>
     </main>
+
+    <!-- 首次登录强制修改默认密码（后端开启强制闸门，未改前无法访问其它接口） -->
+    <el-dialog
+      v-model="cpVisible"
+      title="首次登录必须修改默认密码"
+      width="420px"
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+      :show-close="false"
+    >
+      <el-form label-width="100px">
+        <el-form-item label="原密码">
+          <el-input v-model="cpForm.oldPassword" type="password" show-password />
+        </el-form-item>
+        <el-form-item label="新密码">
+          <el-input v-model="cpForm.newPassword" type="password" show-password placeholder="至少 6 位" />
+        </el-form-item>
+        <el-form-item label="确认新密码">
+          <el-input v-model="cpForm.confirm" type="password" show-password />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button type="primary" :loading="cpSaving" @click="submitChangePassword">提交</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount, markRaw } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, markRaw, provide } from 'vue'
 import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
 import { Histogram, Setting, Document, Connection, Location, DataBoard, TrendCharts, MagicStick } from '@element-plus/icons-vue'
@@ -223,6 +248,7 @@ import ApiSettings from './ApiSettings.vue'
 import AiEngine from './AiEngine.vue'
 import ZoneSettings from './ZoneSettings.vue'
 import { request, clearToken } from '../api/http.js'
+import { changePassword, fetchMe } from '../api/auth.js'
 
 const emit = defineEmits(['logout'])
 
@@ -231,6 +257,14 @@ const activeNav = ref('status')
 // 设置分区（basic/service/rules/protocol），由左侧纵栏二级菜单驱动
 const settingsSection = ref('basic')
 const online = ref(false)
+// 当前登录用户角色（用于按角色隐藏「用户与权限」页签）与首次登录强制改密
+const currentRole = ref('')
+// 当前用户各资源面有效权限（me.permissions；子组件 inject 后按面控制写按钮）
+const permissions = ref({})
+provide('permissions', permissions)
+const cpVisible = ref(false)
+const cpSaving = ref(false)
+const cpForm = reactive({ oldPassword: '', newPassword: '', confirm: '' })
 // 仅保存卡片数值（value）；折线一律来自后端序列，不再维护本地 sparkline
 const metrics = reactive({
   qps: { value: 0 },
@@ -685,6 +719,69 @@ async function handleLogout() {
   emit('logout')
 }
 
+/** 加载当前登录用户身份（角色 + 是否需强制改密）。 */
+async function loadIdentity() {
+  try {
+    const me = await fetchMe()
+    if (me) {
+      currentRole.value = me.role || ''
+      permissions.value = me.permissions || {}
+      if (me.mustChangePassword) {
+        cpVisible.value = true
+      }
+    }
+  } catch (e) {
+    console.warn('[DNS控制台] 加载当前用户信息失败:', e)
+  }
+}
+
+/** 提交首次登录的强制改密。 */
+async function submitChangePassword() {
+  if (!cpForm.oldPassword || !cpForm.newPassword) {
+    ElMessage.warning('请输入原密码和新密码')
+    return
+  }
+  if (cpForm.newPassword.length < 12 || cpForm.newPassword.length > 128) {
+    ElMessage.warning('新密码长度必须为 12-128 字符')
+    return
+  }
+  if (!/[A-Z]/.test(cpForm.newPassword) || !/[a-z]/.test(cpForm.newPassword)
+      || !/\d/.test(cpForm.newPassword) || !/[^A-Za-z0-9]/.test(cpForm.newPassword)) {
+    ElMessage.warning('新密码必须包含大写字母、小写字母、数字和符号')
+    return
+  }
+  if (cpForm.newPassword === cpForm.oldPassword) {
+    ElMessage.warning('新密码不能与旧密码相同')
+    return
+  }
+  if (cpForm.newPassword !== cpForm.confirm) {
+    ElMessage.warning('两次输入的新密码不一致')
+    return
+  }
+  cpSaving.value = true
+  try {
+    await changePassword(cpForm.oldPassword, cpForm.newPassword, cpForm.confirm, true)
+    cpVisible.value = false
+    cpForm.oldPassword = ''
+    cpForm.newPassword = ''
+    cpForm.confirm = ''
+    // 改密成功 → 强制重新登录（清除本地 token 并引导回登录页，不可继续停留在控制台）
+    await ElMessageBox.alert('密码已修改，请重新登录', '修改成功', {
+      type: 'success',
+      confirmButtonText: '重新登录',
+      showCancelButton: false,
+      closeOnClickModal: false,
+      closeOnPressEscape: false
+    }).catch(() => {})
+    clearToken()
+    emit('logout')
+  } catch (e) {
+    ElMessage.error('修改失败：' + e.message)
+  } finally {
+    cpSaving.value = false
+  }
+}
+
 
 // 侧边栏选中：settings:<分区> 同步给设置面板，同时保持菜单高亮
 function onNavSelect(index) {
@@ -695,6 +792,7 @@ function onNavSelect(index) {
 }
 
 onMounted(() => {
+  loadIdentity()
   fetchData()
   fetchPerformance()
   fetchHistory()

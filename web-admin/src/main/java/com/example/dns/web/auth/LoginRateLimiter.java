@@ -210,4 +210,16 @@ public final class LoginRateLimiter {
         String lower = ip.toLowerCase();
         return lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd");
     }
+
+    /**
+     * 该来源是否属于内网/回环（与 IP 频控豁免口径一致）。
+     * 用户名维度限流复用它：内网/回环来源跳过账号维度限流，避免运维本机/内网共享出口误伤
+     * （公网来源仍严格按用户名维度限流）。
+     *
+     * @param ip 客户端 IP
+     * @return true 表示受信任来源（内网/回环）
+     */
+    public static boolean isTrustedSource(String ip) {
+        return isLoopback(ip) || isInternalAddress(ip);
+    }
 }

@@ -16,9 +16,12 @@ import com.example.dns.plugin.DnsConfigProvider;
 import com.example.dns.plugin.PluginContext;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -146,6 +149,47 @@ public final class DnsConfigManager implements DnsConfigProvider {
      */
     public synchronized void persist() throws IOException {
         persist(persistTarget, runtimeOverlay);
+    }
+
+    /**
+     * 启动期管理员明文密码自动迁移（向后兼容红线）：
+     * 若 {@code web.adminPassword} 仍为明文（非 {@code pbkdf2$} 哈希），生成加盐哈希并经
+     * {@link #updateOverlay} 写回配置文件（校验→落盘→应用内存三步原子），随后把配置文件
+     * 权限收紧为 {@code 600}（POSIX；Windows 等非 POSIX 平台跳过）。
+     *
+     * @return true 表示发生了明文→哈希迁移；false 表示已是哈希或迁移失败（本次仍以明文口径运行）
+     */
+    public synchronized boolean migrateAdminPassword() {
+        String password = current().web().adminPassword();
+        if (password == null || password.isEmpty() || PasswordHasher.isHash(password)) {
+            return false;
+        }
+        String hashed = PasswordHasher.hash(password);
+        try {
+            updateOverlay(Map.of(SECTION_WEB, Map.of("adminPassword", hashed)));
+        } catch (ConfigValidationException | RuntimeException e) {
+            // 迁移失败不阻断启动：内存/登录仍按原明文口径运行，下次启动重试迁移
+            System.err.println("[WARN] 管理员明文密码迁移写回失败（本次仍以明文口径运行）: "
+                    + e.getMessage());
+            return false;
+        }
+        hardenConfigFilePermissions();
+        System.out.println("[WARN] 已检测到明文密码并自动迁移为哈希存储，请尽快在后台修改");
+        return true;
+    }
+
+    /** 配置文件权限收紧为 600（仅属主可读写）；非 POSIX 平台静默跳过（建议性要求）。 */
+    private void hardenConfigFilePermissions() {
+        Path target = persistTarget;
+        if (target == null || !Files.exists(target)) {
+            return;
+        }
+        try {
+            Files.setPosixFilePermissions(target,
+                    EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+        } catch (UnsupportedOperationException | IOException | SecurityException e) {
+            // Windows 等非 POSIX 平台无 POSIX 权限位：跳过即可
+        }
     }
 
     private void persist(Path target, ConfigNode overlay) throws IOException {

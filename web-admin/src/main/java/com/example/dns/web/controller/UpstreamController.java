@@ -13,6 +13,7 @@
 package com.example.dns.web.controller;
 
 import com.example.dns.web.UpstreamStateResetter;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.UpstreamResetResponse;
 import com.example.dns.web.http.HttpRouter;
@@ -36,7 +37,7 @@ public final class UpstreamController {
     }
 
     public void register(HttpRouter router) {
-        router.post("/api/upstream/reset", this::reset);
+        router.res("POST", "/api/upstream/reset", Resource.CONFIG, this::reset);
     }
 
     private void reset(HttpExchange exchange, Map<String, String> query) throws Exception {

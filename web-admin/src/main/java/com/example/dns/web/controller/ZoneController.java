@@ -15,6 +15,7 @@ package com.example.dns.web.controller;
 import com.example.dns.api.RecordType;
 import com.example.dns.storage.AuditLogService;
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.ZoneCreateRequest;
@@ -136,19 +137,19 @@ public final class ZoneController {
 
     /** 注册路由（Bearer 鉴权由 HttpRouter 统一处理）。 */
     public void register(HttpRouter router) {
-        router.get("/api/v1/zones/status", this::status);
-        router.post("/api/v1/zones/upload", this::upload);
-        router.post("/api/v1/zones", this::createZone);
-        router.post("/api/v1/zones/views", this::createView);
+        router.res("GET", "/api/v1/zones/status", Resource.ZONE, this::status);
+        router.res("POST", "/api/v1/zones/upload", Resource.ZONE, this::upload);
+        router.res("POST", "/api/v1/zones", Resource.ZONE, this::createZone);
+        router.res("POST", "/api/v1/zones/views", Resource.ZONE, this::createView);
         // 具体路径先注册，避免 /zones/{view}/{zoneName} 吞掉 /zones/views/{view}
-        router.template("PUT", "/api/v1/zones/views/{view}/name", this::renameView);
-        router.template("DELETE", "/api/v1/zones/views/{view}", this::deleteViewZones);
-        router.template("GET", "/api/v1/zones/{view}/{zoneName}/records", this::listRecords);
-        router.template("POST", "/api/v1/zones/{view}/{zoneName}/records", this::addRecord);
-        router.template("PUT", "/api/v1/zones/{view}/{zoneName}/records", this::updateRecord);
-        router.template("DELETE", "/api/v1/zones/{view}/{zoneName}/records", this::deleteRecord);
-        router.template("PUT", "/api/v1/zones/{view}/{zoneName}/move", this::moveZone);
-        router.template("DELETE", "/api/v1/zones/{view}/{zoneName}", this::deleteZone);
+        router.resTemplate("PUT", "/api/v1/zones/views/{view}/name", Resource.ZONE, this::renameView);
+        router.resTemplate("DELETE", "/api/v1/zones/views/{view}", Resource.ZONE, this::deleteViewZones);
+        router.resTemplate("GET", "/api/v1/zones/{view}/{zoneName}/records", Resource.ZONE, this::listRecords);
+        router.resTemplate("POST", "/api/v1/zones/{view}/{zoneName}/records", Resource.ZONE, this::addRecord);
+        router.resTemplate("PUT", "/api/v1/zones/{view}/{zoneName}/records", Resource.ZONE, this::updateRecord);
+        router.resTemplate("DELETE", "/api/v1/zones/{view}/{zoneName}/records", Resource.ZONE, this::deleteRecord);
+        router.resTemplate("PUT", "/api/v1/zones/{view}/{zoneName}/move", Resource.ZONE, this::moveZone);
+        router.resTemplate("DELETE", "/api/v1/zones/{view}/{zoneName}", Resource.ZONE, this::deleteZone);
     }
 
     private void status(HttpExchange exchange, Map<String, String> query) throws IOException {

@@ -184,6 +184,49 @@ public final class SqliteStorage implements AutoCloseable {
                 updated_at INTEGER NOT NULL
             )""";
 
+    /**
+     * 多用户体系账户表：username 唯一，password_hash 为 PBKDF2 哈希（绝不明文）。
+     * must_change_password 为强制首次登录改密标志（默认管理员初始为 1）。
+     */
+    static final String DDL_SYS_USERS = """
+            CREATE TABLE IF NOT EXISTS sys_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'VIEWER',
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                must_change_password INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )""";
+
+    /**
+     * API Token 表：token_hash 为 Token 明文 SHA-256 哈希（唯一），明文绝不落库；
+     * expires_at=0 表示永不过期，last_used_at=0 表示从未使用。
+     */
+    static final String DDL_SYS_TOKENS = """
+            CREATE TABLE IF NOT EXISTS sys_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                token_name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                expires_at INTEGER NOT NULL DEFAULT 0,
+                last_used_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )""";
+
+    /** 用户细粒度权限覆盖表：每用户每资源面一行（判定时未配置则回退角色默认）。 */
+    static final String DDL_SYS_USER_PERMISSIONS = """
+            CREATE TABLE IF NOT EXISTS sys_user_permissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                resource TEXT NOT NULL,
+                permission TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(user_id, resource)
+            )""";
+
     private static final String[] DDL_INDEXES = {
             "CREATE INDEX IF NOT EXISTS idx_statistics_updated_at ON statistics(updated_at)",
             "CREATE INDEX IF NOT EXISTS idx_query_logs_timestamp ON query_logs(timestamp)",
@@ -206,7 +249,9 @@ public final class SqliteStorage implements AutoCloseable {
             // 客户端 IP 小时桶区间聚合：type 等值 + hour_ts 范围扫描
             "CREATE INDEX IF NOT EXISTS idx_qlog_hour_type_ts ON qlog_hour(sld_type, hour_ts)",
             "CREATE INDEX IF NOT EXISTS idx_metrics_prediction_predicted_at ON metrics_prediction(predicted_at_ms)",
-            "CREATE INDEX IF NOT EXISTS idx_metrics_prediction_target_hour ON metrics_prediction(target_hour_bucket)"
+            "CREATE INDEX IF NOT EXISTS idx_metrics_prediction_target_hour ON metrics_prediction(target_hour_bucket)",
+            // 用户 Token 按 user_id 聚合查询（列表/级联删除）
+            "CREATE INDEX IF NOT EXISTS idx_sys_tokens_user ON sys_tokens(user_id)"
     };
 
     private final Path dbFile;
@@ -275,6 +320,14 @@ public final class SqliteStorage implements AutoCloseable {
             st.execute(DDL_METRICS_HOURLY_TRAFFIC);
             st.execute(DDL_METRICS_PREDICTION);
             st.execute(DDL_PREDICTION_META);
+            // 多用户体系：账户表 + API Token 表
+            st.execute(DDL_SYS_USERS);
+            st.execute(DDL_SYS_TOKENS);
+            st.execute(DDL_SYS_USER_PERMISSIONS);
+            // 旧库 sys_users 缺 must_change_password 列时补列（DEFAULT 1）：
+            // 旧版本迁移尚未设置该标记 → 默认视为需强制改密（需求 1.3）
+            ensureColumn(st, "sys_users", "must_change_password",
+                    "INTEGER NOT NULL DEFAULT 1");
             // v1.1.0-Beta3 旧库迁移：audit_logs 缺少 client_ip 时补列（幂等）
             ensureColumn(st, "audit_logs", "client_ip", "TEXT NOT NULL DEFAULT ''");
             // 查询日志原因来源判别列 cause_type：旧库 query_logs 缺该列时补列（幂等）。

@@ -17,6 +17,7 @@ import com.example.dns.config.ConfigValidationException;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.storage.AuditLogService;
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.ConfigUpdateResponse;
 import com.example.dns.web.dto.ValidationError;
@@ -58,12 +59,12 @@ public final class ConfigController {
     }
 
     public void register(HttpRouter router) {
-        router.get("/api/config", this::current);
-        router.put("/api/config", this::update);
+        router.res("GET", "/api/config", Resource.CONFIG, this::current);
+        router.res("PUT", "/api/config", Resource.CONFIG, this::update);
     }
 
     private void current(HttpExchange exchange, Map<String, String> query) throws Exception {
-        HttpRouter.respondJson(exchange, 200, configManager.current().toTree());
+        HttpRouter.respondJson(exchange, 200, sanitize(configManager.current().toTree()));
     }
 
     @SuppressWarnings("unchecked")
@@ -79,10 +80,13 @@ public final class ConfigController {
             HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST", "patch 不能为空"));
             return;
         }
+        // 凭据不可经配置 API 修改：剥离 web.adminPassword（改密走 /api/auth/change-password）
+        stripPasswordFromPatch(patch);
         try {
             configManager.updateOverlay(patch);
             recordAudit(exchange, patch, "CONFIG_UPDATE", "");
-            HttpRouter.respondJson(exchange, 200, ConfigUpdateResponse.ok(configManager.current().toTree()));
+            HttpRouter.respondJson(exchange, 200,
+                    ConfigUpdateResponse.ok(sanitize(configManager.current().toTree())));
         } catch (ConfigValidationException e) {
             recordAudit(exchange, patch, "CONFIG_REJECTED", "validation: " + summarize(e));
             HttpRouter.respondJson(exchange, 400,
@@ -103,6 +107,25 @@ public final class ConfigController {
         }
         auditLog.record(currentUsername(exchange), remoteIp(exchange), action,
                 String.join(",", patch.keySet()), note);
+    }
+
+    /** API 输出脱敏：web.adminPassword 属凭据，明文/哈希一律不下发前端。 */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> sanitize(Map<String, Object> tree) {
+        Object web = tree.get("web");
+        if (web instanceof Map<?, ?> webMap) {
+            ((Map<String, Object>) webMap).put("adminPassword", "******");
+        }
+        return tree;
+    }
+
+    /** 从配置更新 patch 中剥离 web.adminPassword（凭据只能走改密接口，不能经配置 API 写）。 */
+    @SuppressWarnings("unchecked")
+    private static void stripPasswordFromPatch(Map<String, Object> patch) {
+        Object web = patch.get("web");
+        if (web instanceof Map<?, ?> webMap) {
+            ((Map<String, Object>) webMap).remove("adminPassword");
+        }
     }
 
     /** 管理面客户端 IP。 */

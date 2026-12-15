@@ -13,6 +13,10 @@
 package com.example.dns.web.http;
 
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.Permission;
+import com.example.dns.web.auth.PermissionService;
+import com.example.dns.web.auth.Resource;
+import com.example.dns.web.auth.Role;
 import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.sun.net.httpserver.HttpExchange;
@@ -29,10 +33,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * 轻量路由：方法+路径精确匹配，统一处理 Bearer 鉴权、CORS、JSON 错误封装与异常兜底。
+ * 轻量路由：方法+路径精确匹配，统一处理 Bearer 鉴权、RBAC 权限、CORS、JSON 错误封装与异常兜底。
  * 处理器在虚拟线程上执行（HttpServer executor 由装配方指定 Thread.ofVirtual）。
  * 另支持路径模板（形如 /a/{id}/b）：精确路由未命中时回退模板匹配，
  * 路径参数并入 query map（同名时覆盖 query 参数）。
+ *
+ * <p><b>RBAC：</b>每条受保护路由携带最小角色要求——GET 默认 {@link Role#VIEWER}（只读），
+ * 写方法默认 {@link Role#ADMIN}；用户管理等敏感接口显式要求 {@link Role#SUPER_ADMIN}。
+ * 角色等级不满足时返回 403（越权探测由 {@link SecurityAuditFilter} 留痕）。</p>
  */
 public final class HttpRouter {
 
@@ -41,10 +49,14 @@ public final class HttpRouter {
         void handle(HttpExchange exchange, Map<String, String> query) throws Exception;
     }
 
+    /** 认证通过后写入 exchange 属性，供处理器读取真实操作人/角色。 */
+    public static final String ATTR_SESSION = "yd.auth.session";
+
     private record RouteKey(String method, String path) {
     }
 
-    private record Route(boolean requiresAuth, Handler handler) {
+    private record Route(boolean requiresAuth, Role minRole, Resource resource,
+                         Permission requiredPermission, Handler handler) {
     }
 
     private record TemplateRoute(String method, String[] segments, Route route) {
@@ -62,6 +74,10 @@ public final class HttpRouter {
      * 负责把路由层的 401（Bearer 校验失败）与 403（业务越权拒绝）写入审计 VIP 通道。
      */
     private final SecurityAuditFilter securityAudit;
+    /** 是否强制首次改密（仅生产装配开启；默认 false 保证测试/旧装配行为不变）。 */
+    private boolean enforcePasswordChange;
+    /** 细粒度权限服务（null 时资源面路由退化为角色等级判定）。 */
+    private PermissionService permissionService;
 
     public HttpRouter(AuthService auth) {
         this(auth, true);
@@ -84,24 +100,82 @@ public final class HttpRouter {
         this.securityAudit = securityAudit;
     }
 
+    /** 开启强制首次改密闸门：会话标记需改密时，除白名单接口外一律 403。 */
+    public HttpRouter enforcePasswordChange(boolean value) {
+        this.enforcePasswordChange = value;
+        return this;
+    }
+
+    /** 注入细粒度权限服务（资源面 READ/WRITE 判定；null 时退化为角色等级判定）。 */
+    public HttpRouter permissionService(PermissionService service) {
+        this.permissionService = service;
+        return this;
+    }
+
     public HttpRouter get(String path, Handler handler) {
-        return add("GET", path, true, handler);
+        return add("GET", path, true, Role.VIEWER, handler);
     }
 
     public HttpRouter post(String path, Handler handler) {
-        return add("POST", path, true, handler);
+        return add("POST", path, true, Role.ADMIN, handler);
     }
 
     public HttpRouter put(String path, Handler handler) {
-        return add("PUT", path, true, handler);
+        return add("PUT", path, true, Role.ADMIN, handler);
+    }
+
+    public HttpRouter delete(String path, Handler handler) {
+        return add("DELETE", path, true, Role.ADMIN, handler);
     }
 
     public HttpRouter anonymous(String method, String path, Handler handler) {
-        return add(method, path, false, handler);
+        return add(method, path, false, Role.VIEWER, handler);
     }
 
+    /** 旧签名：按 HTTP 方法推断最小角色（GET→VIEWER，其余→ADMIN）。 */
     public HttpRouter add(String method, String path, boolean requiresAuth, Handler handler) {
-        routes.put(new RouteKey(method, path), new Route(requiresAuth, handler));
+        return add(method, path, requiresAuth, defaultRoleFor(method), handler);
+    }
+
+    public HttpRouter add(String method, String path, boolean requiresAuth, Role minRole,
+                          Handler handler) {
+        routes.put(new RouteKey(method, path),
+                new Route(requiresAuth, minRole, null, null, handler));
+        return this;
+    }
+
+    /** 仅 SUPER_ADMIN 可访问的精确路由（用户管理/Token/权限配置，固定不开放为可配置面）。 */
+    public HttpRouter superAdmin(String method, String path, Handler handler) {
+        return add(method, path, true, Role.SUPER_ADMIN, handler);
+    }
+
+    /**
+     * 注册可配置资源面路由（细粒度 READ/WRITE）：GET→READ、写方法→WRITE；
+     * minRole 恒 VIEWER（登录即可进入判定，最终权限由资源面 effective 决定）。
+     *
+     * @param resource 所属资源面（拦截器据此查用户覆盖/角色默认）
+     */
+    public HttpRouter res(String method, String path, Resource resource, Handler handler) {
+        Permission need = "GET".equalsIgnoreCase(method) ? Permission.READ : Permission.WRITE;
+        routes.put(new RouteKey(method, path),
+                new Route(true, Role.VIEWER, resource, need, handler));
+        return this;
+    }
+
+    /** 注册可配置资源面的路径模板路由（细粒度 READ/WRITE）。 */
+    public HttpRouter resTemplate(String method, String pattern, Resource resource,
+                                  Handler handler) {
+        Permission need = "GET".equalsIgnoreCase(method) ? Permission.READ : Permission.WRITE;
+        String normalized = pattern.startsWith("/") ? pattern.substring(1) : pattern;
+        templateRoutes.add(new TemplateRoute(method, normalized.split("/"),
+                new Route(true, Role.VIEWER, resource, need, handler)));
+        return this;
+    }
+
+    /** 注册系统操作路由（独立高危位 EXECUTE，默认仅 SUPER_ADMIN）。 */
+    public HttpRouter systemOp(String method, String path, Handler handler) {
+        routes.put(new RouteKey(method, path),
+                new Route(true, Role.VIEWER, Resource.SYSTEM_OPS, Permission.EXECUTE, handler));
         return this;
     }
 
@@ -110,10 +184,24 @@ public final class HttpRouter {
      * {@code {name}} 段捕获的值并入 handler 的 query map（覆盖同名 query 参数）。
      */
     public HttpRouter template(String method, String pattern, Handler handler) {
+        return template(method, pattern, defaultRoleFor(method), handler);
+    }
+
+    /** 注册带最小角色要求的路径模板路由。 */
+    public HttpRouter template(String method, String pattern, Role minRole, Handler handler) {
         String normalized = pattern.startsWith("/") ? pattern.substring(1) : pattern;
         templateRoutes.add(new TemplateRoute(method, normalized.split("/"),
-                new Route(true, handler)));
+                new Route(true, minRole, null, null, handler)));
         return this;
+    }
+
+    /** 仅 SUPER_ADMIN 可访问的模板路由。 */
+    public HttpRouter superAdminTemplate(String method, String pattern, Handler handler) {
+        return template(method, pattern, Role.SUPER_ADMIN, handler);
+    }
+
+    private static Role defaultRoleFor(String method) {
+        return "GET".equalsIgnoreCase(method) ? Role.VIEWER : Role.ADMIN;
     }
 
     private TemplateMatch matchTemplate(String method, String path) {
@@ -198,15 +286,46 @@ public final class HttpRouter {
                         "未知接口: " + exchange.getRequestMethod() + " " + path));
                 return;
             }
-            if (route.requiresAuth() && !isAuthorized(exchange)) {
-                // 等保审计：Bearer 缺失/失效的 401 必须留痕（暴力破解探测的常见信号）
-                if (securityAudit != null) {
-                    securityAudit.onLoginFailed(exchange, null,
-                            "Bearer 令牌缺失或无效（requiresAuth 路由）");
+            if (route.requiresAuth()) {
+                AuthService.Session session = auth == null ? null
+                        : auth.validate(bearerToken(exchange));
+                if (session == null) {
+                    // 等保审计：Bearer 缺失/失效的 401 必须留痕（暴力破解探测的常见信号）
+                    if (securityAudit != null) {
+                        securityAudit.onLoginFailed(exchange, null,
+                                "Bearer 令牌缺失或无效（requiresAuth 路由）");
+                    }
+                    respondJson(exchange, 401, ApiError.of("UNAUTHORIZED",
+                            "未登录或 token 已过期"));
+                    return;
                 }
-                respondJson(exchange, 401, ApiError.of("UNAUTHORIZED",
-                        "未登录或 token 已过期"));
-                return;
+                if (enforcePasswordChange && session.passwordChangeRequired()
+                        && !isPasswordChangeAllowed(path)) {
+                    // 强制改密闸门（后端不可绕过，F12 绕不过）：409 冲突 + PASSWORD_CHANGE_REQUIRED
+                    respondJson(exchange, 409, ApiError.of("PASSWORD_CHANGE_REQUIRED",
+                            "首次登录需先修改默认密码"));
+                    return;
+                }
+                Role actual = Role.parse(session.role());
+                if (route.resource() != null && permissionService != null) {
+                    // 细粒度资源面判定：用户自定义 > 角色默认，截断到角色上限（红线1/3）
+                    Permission need = route.requiredPermission();
+                    Permission effective = permissionService.effective(
+                            session.username(), actual, route.resource());
+                    if (!effective.satisfies(need)) {
+                        respondJson(exchange, 403, ApiError.of("FORBIDDEN",
+                                "无权访问 " + route.resource().label()
+                                        + "（需 " + need.label() + "，当前 "
+                                        + effective.label() + "）"));
+                        return;
+                    }
+                } else if (!actual.satisfies(route.minRole())) {
+                    // 403 越权：securityAudit.afterHandler 会在返回后记录 FORBIDDEN_ACCESS
+                    respondJson(exchange, 403, ApiError.of("FORBIDDEN",
+                            "当前角色无权访问该接口"));
+                    return;
+                }
+                exchange.setAttribute(ATTR_SESSION, session);
             }
             Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
             if (pathParams != null) {
@@ -236,12 +355,25 @@ public final class HttpRouter {
         }
     }
 
-    private boolean isAuthorized(HttpExchange exchange) {
-        String header = exchange.getRequestHeaders().getFirst("Authorization");
-        if (header == null || !header.startsWith("Bearer ")) {
-            return false;
-        }
-        return auth.validate(header.substring("Bearer ".length()).trim()) != null;
+    /** 强制改密豁免路径：查看自身、登出、改密（新旧路径）、登录本身。 */
+    private static boolean isPasswordChangeAllowed(String path) {
+        return "/api/auth/me".equals(path)
+                || "/api/auth/logout".equals(path)
+                || "/api/v1/admin/users/change-password".equals(path)
+                || "/api/auth/change-password".equals(path)
+                || "/api/auth/login".equals(path);
+    }
+
+    /** 读取本次请求解析出的会话（匿名/未鉴权返回 null）。 */
+    public static AuthService.Session sessionOf(HttpExchange exchange) {
+        Object attr = exchange.getAttribute(ATTR_SESSION);
+        return attr instanceof AuthService.Session session ? session : null;
+    }
+
+    /** 读取真实操作人用户名（会话/Trace 用户；未知为 anonymous）。 */
+    public static String operatorOf(HttpExchange exchange) {
+        AuthService.Session session = sessionOf(exchange);
+        return session == null ? "anonymous" : session.username();
     }
 
     public static String bearerToken(HttpExchange exchange) {

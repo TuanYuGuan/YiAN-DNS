@@ -12,5 +12,14 @@
 
 package com.example.dns.web.dto;
 
-public record LoginResponse(String token, String username, long expiresAtEpochMs) {
+/**
+ * 登录响应：多用户体系下附带角色与是否需要强制改密。
+ * 保留三参构造器以兼容旧调用（默认 SUPER_ADMIN、无需改密）。
+ */
+public record LoginResponse(String token, String username, long expiresAtEpochMs,
+                            String role, boolean passwordChangeRequired) {
+
+    public LoginResponse(String token, String username, long expiresAtEpochMs) {
+        this(token, username, expiresAtEpochMs, "SUPER_ADMIN", false);
+    }
 }

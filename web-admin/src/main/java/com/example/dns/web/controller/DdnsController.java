@@ -301,7 +301,7 @@ public final class DdnsController {
         if (credentials != null) {
             var web = configManager.current().web();
             if (constantTimeEquals(web.adminUsername(), credentials[0])
-                    && constantTimeEquals(web.adminPassword(), credentials[1])) {
+                    && verifyAdminPassword(web.adminPassword(), credentials[1])) {
                 return true;
             }
         }
@@ -315,6 +315,19 @@ public final class DdnsController {
         exchange.getResponseHeaders().add("WWW-Authenticate", "Basic realm=\"YiANDNS\"");
         HttpRouter.respondJson(exchange, 401, ApiError.of("UNAUTHORIZED", "Basic 鉴权失败"));
         return false;
+    }
+
+    /**
+     * 校验配置中的管理员密码：迁移后为 {@code pbkdf2$} 哈希走常数时间 PBKDF2 比对，
+     * 迁移前（旧明文配置）兼容常数时间明文比对。任何路径都不记录凭据内容。
+     */
+    private static boolean verifyAdminPassword(String configured, String provided) {
+        if (configured == null || provided == null) {
+            return false;
+        }
+        return com.example.dns.config.PasswordHasher.isHash(configured)
+                ? com.example.dns.config.PasswordHasher.matches(provided, configured)
+                : constantTimeEquals(configured, provided);
     }
 
     /** 解析 Basic 凭据（{@code 用户名:密码}，密码可含冒号）；格式非法返回 null。 */

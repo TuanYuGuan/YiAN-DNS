@@ -13,6 +13,7 @@
 package com.example.dns.web.controller;
 
 import com.example.dns.web.WebAdminServer.AiEngineFacade;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.http.HttpRouter;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -50,9 +51,9 @@ public final class AiEngineController {
 
     /** 注册路由（facade 可为 null，全部端点降级可用）。 */
     public void register(HttpRouter router) {
-        router.get("/api/v1/ai/engine/status", this::status);
-        router.get("/api/v1/ai/model/versions", this::versions);
-        router.post("/api/v1/ai/engine/check", this::checkNow);
+        router.res("GET", "/api/v1/ai/engine/status", Resource.AI_ENGINE, this::status);
+        router.res("GET", "/api/v1/ai/model/versions", Resource.AI_ENGINE, this::versions);
+        router.res("POST", "/api/v1/ai/engine/check", Resource.AI_ENGINE, this::checkNow);
     }
 
     /** 运行态快照：装配缺失时 available:false，前端据此隐藏版本控件。 */

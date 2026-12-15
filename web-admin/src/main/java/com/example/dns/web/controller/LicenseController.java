@@ -12,6 +12,7 @@
 
 package com.example.dns.web.controller;
 
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
@@ -80,16 +81,16 @@ public final class LicenseController {
     }
 
     public void register(HttpRouter router) {
-        router.get("/api/v1/license/status", this::status);
-        router.put("/api/v1/license/key", this::updateKey);
-        router.put("/api/v1/license/telemetry", this::updateTelemetry);
-        router.post("/api/v1/license/telemetry/report", this::reportTelemetryNow);
-        router.get("/api/v1/license/sources", this::listSources);
-        router.template("POST", "/api/v1/license/sources/{sourceId}/enable", this::enable);
-        router.template("POST", "/api/v1/license/sources/{sourceId}/disable", this::disable);
-        router.get("/api/v1/license/sources/auto-update", this::getAutoUpdate);
-        router.put("/api/v1/license/sources/auto-update", this::putAutoUpdate);
-        router.post("/api/v1/license/sources/refresh-now", this::refreshNow);
+        router.res("GET", "/api/v1/license/status", Resource.LICENSE, this::status);
+        router.res("PUT", "/api/v1/license/key", Resource.LICENSE, this::updateKey);
+        router.res("PUT", "/api/v1/license/telemetry", Resource.LICENSE, this::updateTelemetry);
+        router.res("POST", "/api/v1/license/telemetry/report", Resource.LICENSE, this::reportTelemetryNow);
+        router.res("GET", "/api/v1/license/sources", Resource.LICENSE, this::listSources);
+        router.resTemplate("POST", "/api/v1/license/sources/{sourceId}/enable", Resource.LICENSE, this::enable);
+        router.resTemplate("POST", "/api/v1/license/sources/{sourceId}/disable", Resource.LICENSE, this::disable);
+        router.res("GET", "/api/v1/license/sources/auto-update", Resource.LICENSE, this::getAutoUpdate);
+        router.res("PUT", "/api/v1/license/sources/auto-update", Resource.LICENSE, this::putAutoUpdate);
+        router.res("POST", "/api/v1/license/sources/refresh-now", Resource.LICENSE, this::refreshNow);
     }
 
     // ===== 上游拦截源自动更新（网关本机侧，2026-12-03 需求 B） =====

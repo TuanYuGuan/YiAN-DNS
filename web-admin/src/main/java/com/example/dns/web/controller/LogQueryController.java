@@ -28,6 +28,7 @@ import com.example.dns.storage.SqlitePersistenceService;
 import com.example.dns.storage.TopStatItem;
 import com.example.dns.storage.UnifiedLogRow;
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.Resource;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.PageResult;
 import com.example.dns.web.dto.QueryLogItemDto;
@@ -128,7 +129,8 @@ public final class LogQueryController {
         router.get("/api/v1/logs/ai_dga/top_stats", this::aiDgaTopStats);
 
         router.get("/api/v1/logs/settings", this::settings);
-        router.put("/api/v1/logs/settings", this::updateSettings);
+        // 日志设置写入归「配置管理」资源面；日志查看为纯只读展示（保持角色级只读）
+        router.res("PUT", "/api/v1/logs/settings", Resource.CONFIG, this::updateSettings);
         router.template("GET", "/api/v1/logs/{type}", this::list);
     }
 

@@ -17,12 +17,34 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 管理员登录与 Bearer Token 会话：登录成功签发随机 token，TTL 过期自动失效。
- * 凭据在构造时由配置明文派生 PBKDF2 哈希，校验走常数时间比较。
+ * 登录会话与 Bearer 鉴权中心。支持两种凭据来源，行为向后兼容：
+ * <ul>
+ *   <li><b>旧单账号模式</b>（未注入 {@link CredentialVerifier}）：构造时由配置明文派生
+ *       PBKDF2 哈希，校验走常数时间比较——行为与改造前完全一致；</li>
+ *   <li><b>多用户模式</b>（注入 {@link CredentialVerifier}）：登录委托给 SQLite 用户体系，
+ *       会话携带角色与强制改密标志。</li>
+ * </ul>
+ * 另外，{@link #validate} 在内存会话未命中时可回退到 {@link ApiTokenVerifier}，
+ * 使 API Token 与 Bearer 会话并存：浏览器用 Session，脚本/自动化用 Token。
  */
 public final class AuthService {
 
-    public record Session(String token, String username, long expiresAtEpochMs) {
+    /**
+     * 会话快照。多用户模式下 {@link #role} 为账户角色、{@link #passwordChangeRequired}
+     * 标记强制改密；API Token 命中产生的会话 {@link #tokenName} 非空、不做强制改密。
+     * 保留三参构造器以兼容旧调用（角色默认 SUPER_ADMIN、无需改密）。
+     */
+    public record Session(String token, String username, long expiresAtEpochMs,
+                          String role, boolean passwordChangeRequired, String tokenName) {
+
+        public Session(String token, String username, long expiresAtEpochMs) {
+            this(token, username, expiresAtEpochMs, Role.SUPER_ADMIN.name(), false, null);
+        }
+
+        public Session(String token, String username, long expiresAtEpochMs, String role,
+                       boolean passwordChangeRequired) {
+            this(token, username, expiresAtEpochMs, role, passwordChangeRequired, null);
+        }
     }
 
     private final String username;
@@ -30,8 +52,14 @@ public final class AuthService {
     private final long ttlMillis;
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
 
+    /** 多用户凭据校验端口（null = 旧单账号模式）。 */
+    private volatile CredentialVerifier credentialVerifier;
+    /** API Token 校验端口（null = 不支持 API Token）。 */
+    private volatile ApiTokenVerifier apiTokenVerifier;
+
     public AuthService(String username, String password) {
-        this(username, PasswordHasher.hash(Objects.requireNonNull(password, "password")),
+        // password 可能是明文（旧配置）或哈希（迁移后）：hashOrKeep 防二次哈希
+        this(username, PasswordHasher.hashOrKeep(Objects.requireNonNull(password, "password")),
                 8 * 3_600_000L);
     }
 
@@ -46,30 +74,48 @@ public final class AuthService {
     }
 
     /**
-     * 时序侧信道诱饵哈希（用户名不存在时替代真实哈希参与比对）：
-     * 与真实哈希同格式（pbkdf2$120000$…），保证 {@link PasswordHasher#matches}
-     * 无论走真哈希还是诱饵都执行一次完整 PBKDF2（120000 迭代）。
-     * 静态初始化一次，不产生每请求开销。
+     * 启用多用户模式：登录凭据改由 {@code verifier} 校验（SQLite 用户体系）。
+     * 未调用时保持旧单账号行为。
+     */
+    public void useCredentialVerifier(CredentialVerifier verifier) {
+        this.credentialVerifier = verifier;
+    }
+
+    /** 启用 API Token 鉴权：{@link #validate} 在会话未命中时回退到 Token 校验。 */
+    public void useApiTokenVerifier(ApiTokenVerifier verifier) {
+        this.apiTokenVerifier = verifier;
+    }
+
+    /**
+     * 时序侧信道诱饵哈希（旧单账号模式下用户名不存在时替代真实哈希参与比对）。
+     * 多用户模式由 {@link CredentialVerifier} 内部处理等价的诱饵逻辑。
      */
     private static final String DECOY_HASH = PasswordHasher.hash("decoy-timing-guard");
 
     /**
-     * 管理员登录（时序恒定版）。
-     * <p>
-     * <b>时序侧信道防御（MiMO 红队 P0）：</b>旧实现
-     * {@code user != null && verifyPassword(...)} 依赖 {@code &&} 短路——用户名不存在时
-     * 直接跳过约 100ms 的 PBKDF2 计算，攻击者可通过测量响应时间精准枚举有效用户名。
-     * 现在无论用户名是否存在，都强制执行一次完整 PBKDF2（用户名不存在时对
-     * {@link #DECOY_HASH} 诱饵哈希比对），成功/密码错/用户不存在三条路径的耗时差
-     * 收敛到毫秒级，彻底堵死时序探测。密码为 null 同样以空串参与计算，
-     * 避免 null 快速失败路径泄露信息。</p>
+     * 登录（时序恒定版）。
+     * <p>多用户模式下委托 {@link CredentialVerifier#verify}；否则沿用旧单账号校验，
+     * 用户名不存在时同样执行一次完整 PBKDF2（对 {@link #DECOY_HASH}）以防用户名枚举。</p>
      *
      * @param user     尝试的用户名
      * @param password 尝试的密码
-     * @return 会话；凭据不匹配（含用户名不存在）返回 null
+     * @return 会话；凭据不匹配（含用户名不存在/已禁用）返回 null
      */
     public Session login(String user, String password) {
         purgeExpired();
+        CredentialVerifier verifier = this.credentialVerifier;
+        if (verifier != null) {
+            CredentialVerifier.Verified verified = verifier.verify(user, password);
+            if (verified == null) {
+                return null;
+            }
+            String token = newToken();
+            Session session = new Session(token, verified.username(),
+                    System.currentTimeMillis() + ttlMillis, verified.role(),
+                    verified.passwordChangeRequired());
+            sessions.put(token, session);
+            return session;
+        }
         boolean usernameMatches = constantTimeEquals(username, user);
         boolean passwordMatches = PasswordHasher.matches(
                 password == null ? "" : password,
@@ -83,23 +129,76 @@ public final class AuthService {
         return session;
     }
 
+    /**
+     * 校验 Bearer 令牌：先查内存会话（过期即清理），未命中再回退到 API Token 校验。
+     *
+     * @param token 原始令牌（会话 token 或 API Token 明文）
+     * @return 有效会话；无效返回 null
+     */
     public Session validate(String token) {
         if (token == null || token.isBlank()) {
             return null;
         }
         Session session = sessions.get(token);
-        if (session == null) {
-            return null;
+        if (session != null) {
+            if (session.expiresAtEpochMs() < System.currentTimeMillis()) {
+                sessions.remove(token);
+            } else {
+                return session;
+            }
         }
-        if (session.expiresAtEpochMs() < System.currentTimeMillis()) {
-            sessions.remove(token);
-            return null;
+        ApiTokenVerifier verifier = this.apiTokenVerifier;
+        if (verifier != null) {
+            ApiTokenVerifier.Resolved resolved = verifier.verify(token);
+            if (resolved != null) {
+                // Token 鉴权同样携带所属用户的强制改密标记（红线3：Token 场景不绕过闸门）
+                return new Session(token, resolved.username(), Long.MAX_VALUE,
+                        resolved.role(), resolved.mustChangePassword(), resolved.tokenName());
+            }
         }
-        return session;
+        return null;
     }
 
     public boolean logout(String token) {
         return token != null && sessions.remove(token) != null;
+    }
+
+    /**
+     * 修改密码成功后清除指定会话的强制改密标志：同一会话无需重新登录即可继续访问
+     * （强制改密闸门读取的是会话快照，须随之刷新）。
+     *
+     * @param token 当前会话令牌
+     */
+    public void clearPasswordChangeRequired(String token) {
+        if (token == null) {
+            return;
+        }
+        sessions.computeIfPresent(token, (key, session) -> new Session(session.token(),
+                session.username(), session.expiresAtEpochMs(), session.role(), false,
+                session.tokenName()));
+    }
+
+    /**
+     * 改密后失效指定用户的其他会话（保留 {@code keepToken} 当前会话）。
+     *
+     * @param username  用户名
+     * @param keepToken 需保留的当前会话令牌（可为 null，表示全部移除该用户会话）
+     * @return 实际移除的会话数
+     */
+    public int invalidateOtherSessions(String username, String keepToken) {
+        if (username == null) {
+            return 0;
+        }
+        int removed = 0;
+        for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+            Session session = entry.getValue();
+            if (username.equals(session.username()) && !entry.getKey().equals(keepToken)) {
+                if (sessions.remove(entry.getKey(), session)) {
+                    removed++;
+                }
+            }
+        }
+        return removed;
     }
 
     public int activeSessions() {
