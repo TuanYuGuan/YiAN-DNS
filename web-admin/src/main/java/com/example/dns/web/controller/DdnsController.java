@@ -14,6 +14,11 @@ package com.example.dns.web.controller;
 
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.storage.AuditLogService;
+import com.example.dns.web.auth.ApiTokenVerifier;
+import com.example.dns.web.auth.Permission;
+import com.example.dns.web.auth.PermissionService;
+import com.example.dns.web.auth.Resource;
+import com.example.dns.web.auth.Role;
 import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
@@ -50,10 +55,24 @@ import java.util.stream.Stream;
  *
  * <p>端点：{@code GET /api/v1/ddns/update?domain=home.example.com[&ip=...][&view=default]}。</p>
  *
- * <p><b>鉴权：</b>不走 Bearer 会话，直接复用 Web 管理员凭据
- * （{@code web.adminUsername} / {@code web.adminPassword}）做 HTTP Basic 校验，
- * 常量时间比较；失败返回 401 并携带 {@code WWW-Authenticate: Basic realm="YiANDNS"}。
- * 凭据在任何失败路径下都不会写入日志。每次请求读取当前配置，配置热更新后即时生效。</p>
+ * <p><b>鉴权（Bearer 优先，Basic 过渡共存）：</b>
+ * {@code Authorization: Bearer <API_TOKEN>} 走 {@link ApiTokenVerifier}（sys_tokens
+ * SHA-256 哈希检索，撤销/过期/用户禁用即失效）——校验通过后按 {@link Resource#ZONE}
+ * 资源面做细粒度 RBAC（有效权限须 ≥ {@link Permission#WRITE}，不足返回 403
+ * {@code PERMISSION_DENIED}）。Token 无效/已吊销/用户被禁用一律 401
+ * {@code UNAUTHORIZED} 同一文案，绝不区分具体原因（防吊销状态探测 oracle）。
+ * 未携带 Bearer 头而携带 Basic 时走旧管理员凭据通道——<b>有意保留一个过渡版本周期</b>：
+ * DDNS 中断是静默故障（客户端只写本地日志），各部署点 jar 版本与 Token 配置进度
+ * 不受本端统一控制，一刀切会使未迁移环境整体失效；Basic 失败路径仍走
+ * LOGIN_FAILED 审计与防刷计数。待全部客户端迁移完成后，下个版本将 Basic 统一
+ * 改为 401 + 升级提示下线。401 响应携带
+ * {@code WWW-Authenticate: Basic realm="YiANDNS"}（兼容存量客户端重试语义）。
+ * 凭据（密码与 Token 明文）在任何失败路径下都不会写入日志或响应体。
+ * 每次请求读取当前配置，配置热更新后即时生效。</p>
+ *
+ * <p><b>强制改密（409）不适用于本端点（有意设计）：</b>API Token 与口令生命周期解耦
+ * （Token 在改密后仍然有效），DDNS 是无人值守机器面，409 闸门会让无浏览器客户端
+ * 永久死锁；「待改密」风险由管理面登录管线与审计（记录用户名/tokenName）兜底。</p>
  *
  * <p><b>防篡改：</b>只允许把 Zone 文件中<b>已存在</b>的 A/AAAA 记录替换为新地址，
  * 绝不新建记录、绝不改写其他类型（CNAME 冲突同样拒绝）。因此即使凭据泄露，
@@ -81,8 +100,12 @@ public final class DdnsController {
     private final ReentrantLock writeLock;
     /** 审计 VIP 通道（可为 null：未启用 SQLite 持久化时跳过审计）。 */
     private final AuditLogService auditLog;
-    /** 安全事件审计过滤器（可为 null）：Basic 鉴权失败经此写入 LOGIN_FAILED + 防刷计数。 */
+    /** 安全事件审计过滤器（可为 null）：鉴权失败经此写入 LOGIN_FAILED + 防刷计数。 */
     private final SecurityAuditFilter securityAudit;
+    /** API Token 校验端口（可为 null：多用户体系未启用时 Bearer 通道一律 401，绝不旁路）。 */
+    private final ApiTokenVerifier tokenVerifier;
+    /** 细粒度权限服务（可为 null：null 时 Bearer 通路 fail-closed 403，默认拒绝）。 */
+    private final PermissionService permissionService;
 
     /**
      * @param zoneManager   本地 Zone 管理器；null 表示功能未启用，接口返回 503
@@ -91,29 +114,52 @@ public final class DdnsController {
      */
     public DdnsController(ZoneManager zoneManager, DnsConfigManager configManager,
                           ReentrantLock writeLock) {
-        this(zoneManager, configManager, writeLock, null, null);
+        this(zoneManager, configManager, writeLock, null, null, null, null);
     }
 
     /**
-     * 带审计注入的完整构造器。
+     * 带审计注入的兼容构造器（无 Bearer 通道：多用户体系不可用场景）。
      *
      * @param zoneManager   本地 Zone 管理器；null 表示功能未启用，接口返回 503
      * @param configManager 配置管理器（动态读取 Web 管理员凭据）
      * @param writeLock     与 {@link ZoneController} 共享的 Zone 写锁
      * @param auditLog      审计 VIP 通道；null 时跳过 DDNS_UPDATE 审计（未启用持久化）
-     * @param securityAudit 安全事件审计过滤器；null 时 Basic 401 不写 LOGIN_FAILED/防刷
+     * @param securityAudit 安全事件审计过滤器；null 时鉴权 401 不写 LOGIN_FAILED/防刷
      */
     public DdnsController(ZoneManager zoneManager, DnsConfigManager configManager,
                           ReentrantLock writeLock, AuditLogService auditLog,
                           SecurityAuditFilter securityAudit) {
+        this(zoneManager, configManager, writeLock, auditLog, securityAudit, null, null);
+    }
+
+    /**
+     * 完整构造器（Bearer + RBAC + 审计全通道）。
+     *
+     * @param zoneManager      本地 Zone 管理器；null 表示功能未启用，接口返回 503
+     * @param configManager    配置管理器（动态读取 Web 管理员凭据，Basic 过渡通道用）
+     * @param writeLock        与 {@link ZoneController} 共享的 Zone 写锁
+     * @param auditLog         审计 VIP 通道；null 时跳过 DDNS_UPDATE 审计（未启用持久化）
+     * @param securityAudit    安全事件审计过滤器；null 时鉴权 401 不写 LOGIN_FAILED/防刷
+     * @param tokenVerifier    API Token 校验端口（{@code UserService} 实现）；
+     *                         null 时携带 Bearer 头的请求一律 401
+     * @param permissionService 细粒度权限服务（ZONE 资源面 WRITE 判定）；
+     *                         null 时 Bearer 通路 fail-closed 403
+     */
+    public DdnsController(ZoneManager zoneManager, DnsConfigManager configManager,
+                          ReentrantLock writeLock, AuditLogService auditLog,
+                          SecurityAuditFilter securityAudit,
+                          ApiTokenVerifier tokenVerifier,
+                          PermissionService permissionService) {
         this.zoneManager = zoneManager;
         this.configManager = Objects.requireNonNull(configManager, "configManager");
         this.writeLock = Objects.requireNonNull(writeLock, "writeLock");
         this.auditLog = auditLog;
         this.securityAudit = securityAudit;
+        this.tokenVerifier = tokenVerifier;
+        this.permissionService = permissionService;
     }
 
-    /** 注册路由（Basic 鉴权在本 Controller 内处理，不走 HttpRouter 的 Bearer 会话）。 */
+    /** 注册路由（Bearer/Basic 双通道鉴权在本 Controller 内完成，不走 HttpRouter 会话与拦截器）。 */
     public void register(HttpRouter router) {
         router.anonymous("GET", "/api/v1/ddns/update", this::update);
     }
@@ -122,8 +168,9 @@ public final class DdnsController {
         if (!ensureEnabled(exchange)) {
             return;
         }
-        if (!checkBasicAuth(exchange)) {
-            return;
+        Principal principal = authenticate(exchange);
+        if (principal == null) {
+            return; // 401/403 响应已写出
         }
         String domain;
         try {
@@ -204,7 +251,7 @@ public final class DdnsController {
         }
         // 等保审计：DDNS 修改成功必须留痕（此前动态解析被篡改后 audit_logs 无任何记录，
         // 攻击者可无痕改写 A/AAAA——现在写 DDNS_UPDATE 到审计 VIP 通道，异步落库）
-        auditSuccess(exchange, domain, ipText, view, target.origin());
+        auditSuccess(exchange, principal, domain, ipText, view, target.origin());
         HttpRouter.respondJson(exchange, 200, Map.of(
                 "status", "success",
                 "domain", domain,
@@ -215,20 +262,23 @@ public final class DdnsController {
 
     /**
      * 记录 DDNS_UPDATE 审计（非阻塞 offer，绝不拖慢响应）：
-     * {@code user=管理员账号, clientIp=请求来源, action=DDNS_UPDATE,
-     * target=域名, detail="Domain: xxx, IP: x.x.x.x, View: default, Zone: xxx"}。
-     * 凭据与密码绝不写入任何字段。
+     * {@code user=鉴权主体（Bearer→Token 所属用户名；Basic→Web 管理员用户名）,
+     * clientIp=请求来源, action=DDNS_UPDATE, target=域名,
+     * detail="Domain: xxx, IP: x.x.x.x, View: default, Zone: xxx, Auth: Bearer, Token: 名称"}。
+     * 凭据（密码与 Token 明文）绝不写入任何字段；tokenName 为管理员自设标签，非敏感。
      */
-    private void auditSuccess(HttpExchange exchange, String domain,
+    private void auditSuccess(HttpExchange exchange, Principal principal, String domain,
                               String ipText, String view, String zoneOrigin) {
         if (auditLog == null) {
             return;
         }
-        String username = configManager.current().web().adminUsername();
         String clientIp = SecurityAuditFilter.clientIpOf(exchange);
-        auditLog.record(username, clientIp, "DDNS_UPDATE", domain,
+        String authTag = principal.bearer()
+                ? ", Auth: Bearer, Token: " + principal.tokenName()
+                : ", Auth: Basic(过渡)";
+        auditLog.record(principal.username(), clientIp, "DDNS_UPDATE", domain,
                 "Domain: " + domain + ", IP: " + ipText + ", View: " + view
-                        + ", Zone: " + zoneOrigin);
+                        + ", Zone: " + zoneOrigin + authTag);
     }
 
     /**
@@ -290,31 +340,99 @@ public final class DdnsController {
                 : IpAddress.parseLiteral(remote.getAddress().getHostAddress());
     }
 
+    /** 鉴权成功主体：审计 user 字段与 details 后缀的来源。 */
+    private record Principal(String username, boolean bearer, String tokenName) {
+    }
+
     /**
-     * 校验 {@code Authorization: Basic} 头（复用 Web 管理员凭据）。
-     * 失败时写 401 + {@code WWW-Authenticate: Basic realm="YiANDNS"} 并返回 false。
-     * 任何失败路径都不记录凭据内容（防密码泄露到日志）。
+     * 鉴权入口：<b>Bearer 优先</b>（API Token + ZONE 面 WRITE RBAC）；未携带 Bearer
+     * 时回落 Basic 过渡通道（下个大版本移除）。失败时对应 401/403 响应已写出，返回 null。
      */
-    private boolean checkBasicAuth(HttpExchange exchange) throws IOException {
+    private Principal authenticate(HttpExchange exchange) throws IOException {
+        String header = exchange.getRequestHeaders().getFirst("Authorization");
+        if (header != null && header.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return authenticateBearer(exchange, header.substring(7).trim());
+        }
+        return checkBasicAuth(exchange);
+    }
+
+    /**
+     * 校验 {@code Authorization: Bearer} API Token（{@link ApiTokenVerifier}，即
+     * {@code UserService.verify}：sys_tokens 按 SHA-256 哈希检索，usable 校验
+     * ACTIVE 状态 + 有效期 + 所属用户存在且 ACTIVE）。
+     * <p><b>统一 401：</b>Token 缺失上下文无法区分无效/已吊销/已过期/用户禁用——
+     * 一律走与 Basic 失败同文案的 401（{@link #unauthorized}），避免向匿名探测者
+     * 泄露「该 Token 曾有效但被吊销」这类状态 oracle。</p>
+     * <p><b>RBAC：</b>校验通过后按 {@link Resource#ZONE} 资源面取有效权限
+     * （用户覆盖 &gt; 角色默认，截断到角色上限），须满足 {@link Permission#WRITE}；
+     * 不足 → 403 {@code PERMISSION_DENIED}（FORBIDDEN_ACCESS 越权审计由
+     * {@code SecurityAuditFilter.afterHandler} 对 403 响应码自动补记）。
+     * permissionService 为 null 属装配残缺，fail-closed 直接 403。</p>
+     * <p>Token 原文在任何路径都不写入响应/审计/防刷记录（onLoginFailed 的 username
+     * 传 null）。409 强制改密闸门有意不适用：Token 生命周期与口令解耦，
+     * 无人值守机器面被 409 挡住即永久死锁（见类注释）。</p>
+     */
+    private Principal authenticateBearer(HttpExchange exchange, String rawToken) throws IOException {
+        ApiTokenVerifier.Resolved resolved =
+                tokenVerifier == null ? null : tokenVerifier.verify(rawToken);
+        if (resolved == null) {
+            if (securityAudit != null) {
+                // Bearer 失败用户名未知（库内只存哈希），审计记匿名尝试；Token 原文绝不入审计
+                securityAudit.onLoginFailed(exchange, null,
+                        "API Token 鉴权失败（无效/已吊销/已过期或用户被禁用）");
+            }
+            unauthorized(exchange);
+            return null;
+        }
+        Permission effective = permissionService == null
+                ? Permission.NONE
+                : permissionService.effective(resolved.username(),
+                        Role.parse(resolved.role()), Resource.ZONE);
+        if (!effective.satisfies(Permission.WRITE)) {
+            HttpRouter.respondJson(exchange, 403, ApiError.of("PERMISSION_DENIED",
+                    "当前用户无权更新该域名（" + Resource.ZONE.label()
+                            + " 需要" + Permission.WRITE.label() + "权限）"));
+            return null;
+        }
+        return new Principal(resolved.username(), true, resolved.tokenName());
+    }
+
+    /**
+     * 统一 401（Basic 与 Bearer 失败共用同一文案与状态语义）：携带
+     * {@code WWW-Authenticate: Basic} 挑战保留存量 Basic 客户端的重试兼容；
+     * 绝不区分失败具体原因，绝不回显凭据内容。
+     */
+    private void unauthorized(HttpExchange exchange) throws IOException {
+        exchange.getResponseHeaders().add("WWW-Authenticate", "Basic realm=\"YiANDNS\"");
+        HttpRouter.respondJson(exchange, 401,
+                ApiError.of("UNAUTHORIZED", "鉴权失败（凭据无效或已吊销）"));
+    }
+
+    /**
+     * 校验 {@code Authorization: Basic} 头（复用 Web 管理员凭据）——<b>过渡通道</b>：
+     * 为存量 Basic 客户端保留一个版本周期，新部署一律用 API Token；下个大版本本方法
+     * 入口将改为直接 401 + 升级提示。成功返回以管理员用户名为主体的 Principal。
+     * 失败时写统一 401。任何失败路径都不记录凭据内容（防密码泄露到日志）。
+     */
+    private Principal checkBasicAuth(HttpExchange exchange) throws IOException {
         String[] credentials = parseBasicCredentials(
                 exchange.getRequestHeaders().getFirst("Authorization"));
         if (credentials != null) {
             var web = configManager.current().web();
             if (constantTimeEquals(web.adminUsername(), credentials[0])
                     && verifyAdminPassword(web.adminPassword(), credentials[1])) {
-                return true;
+                return new Principal(web.adminUsername(), false, null);
             }
         }
         if (securityAudit != null) {
-            // 等保审计：Basic 401 写入 LOGIN_FAILED（只记尝试的用户名，绝不记密码），
+            // 等保审计：401 写入 LOGIN_FAILED（只记尝试的用户名，绝不记密码），
             // 并累计同 IP 失败次数——DDNS 端点是暴力破解的经典目标
             securityAudit.onLoginFailed(exchange,
                     credentials == null ? null : credentials[0],
                     "Basic 鉴权失败（凭据缺失或密码错误）");
         }
-        exchange.getResponseHeaders().add("WWW-Authenticate", "Basic realm=\"YiANDNS\"");
-        HttpRouter.respondJson(exchange, 401, ApiError.of("UNAUTHORIZED", "Basic 鉴权失败"));
-        return false;
+        unauthorized(exchange);
+        return null;
     }
 
     /**

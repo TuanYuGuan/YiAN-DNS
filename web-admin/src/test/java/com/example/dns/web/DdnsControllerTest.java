@@ -18,6 +18,7 @@ import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.ConnectionsTracker;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import com.example.dns.metrics.performance.PerformanceMetrics;
+import com.example.dns.storage.SqlitePersistenceService;
 import com.example.dns.web.http.JsonSupport;
 import com.example.dns.zone.ReloadableZoneManager;
 import com.example.dns.zone.ZoneData;
@@ -68,6 +69,10 @@ class DdnsControllerTest {
 
     private WebAdminServer server;
     private ReloadableZoneManager zoneManager;
+    /** 真实 SQLite：Bearer 用例的多用户体系（sys_users/sys_tokens/sys_user_permissions）。 */
+    private SqlitePersistenceService persistence;
+    /** 管理员登录会话缓存（发 Token/吊销接口用，惰性登录）。 */
+    private String adminSessionToken;
     private HttpClient client;
     private String baseUrl;
     private Path zoneFile;
@@ -82,6 +87,10 @@ class DdnsControllerTest {
         zoneManager = new ReloadableZoneManager(zones);
         zoneManager.reload();
 
+        persistence = SqlitePersistenceService.builder()
+                .dbFile(tempDir.resolve("yiandns.db"))
+                .cleanupOnStartup(false)
+                .open();
         DnsConfigManager configManager = DnsConfigManager.fromFiles();
         configManager.load();
         server = WebAdminServer.builder(new InetSocketAddress("127.0.0.1", 0))
@@ -92,6 +101,7 @@ class DdnsControllerTest {
                 .plugins(List.of())
                 .ruleService(new RuleService(tempDir.resolve("user-rules.tsv")))
                 .connectionTracker(new ConnectionsTracker())
+                .sqlitePersistence(persistence)
                 .zoneManager(zoneManager)
                 .build();
         server.start();
@@ -106,6 +116,9 @@ class DdnsControllerTest {
         }
         if (zoneManager != null) {
             zoneManager.close();
+        }
+        if (persistence != null) {
+            persistence.close();
         }
     }
 
@@ -269,6 +282,128 @@ class DdnsControllerTest {
                 BASIC_ADMIN, Map.of());
         assertEquals(404, response.statusCode());
         assertEquals("DOMAIN_NOT_FOUND", ((Map<?, ?>) json(response)).get("code"));
+    }
+
+    // ===================== API Token（Bearer）鉴权用例 =====================
+
+    @Test
+    void 有效BearerToken更新成功并写盘() throws Exception {
+        long adminId = userIdOf("admin");
+        Map<?, ?> issued = json(issueApiToken(adminId, "ddns-ci"));
+        String apiToken = String.valueOf(issued.get("token"));
+        assertTrue(apiToken.length() >= 40, "签发 Token 应为高熵长串");
+
+        HttpResponse<String> response = ddns(
+                "?domain=home.example.com&ip=203.0.113.60&view=default",
+                "Bearer " + apiToken, Map.of());
+        assertEquals(200, response.statusCode(), "有效 Token + ZONE WRITE 应成功: " + response.body());
+        assertEquals("success", ((Map<?, ?>) json(response)).get("status"));
+        assertTrue(Files.readString(zoneFile).contains("203.0.113.60"));
+        assertFalse(response.body().contains(apiToken), "响应绝不回显 Token");
+    }
+
+    @Test
+    void 无效BearerToken返回401不回显凭据() throws Exception {
+        String bogus = "yian0000000000000000000000000000000000NOTAKEY";
+        HttpResponse<String> response = ddns(
+                "?domain=home.example.com&ip=203.0.113.61", "Bearer " + bogus, Map.of());
+        assertEquals(401, response.statusCode());
+        assertEquals("UNAUTHORIZED", ((Map<?, ?>) json(response)).get("code"));
+        assertFalse(response.body().contains(bogus), "401 响应绝不回显 Token 原文");
+        assertFalse(Files.readString(zoneFile).contains("203.0.113.61"), "鉴权失败绝不写盘");
+        // 存量 Basic 客户端重试兼容：401 仍携带 Basic 挑战头
+        assertEquals(List.of("Basic realm=\"YiANDNS\""),
+                response.headers().allValues("WWW-Authenticate"));
+    }
+
+    @Test
+    void 已吊销Token返回401且与无效Token同文案无状态oracle() throws Exception {
+        long adminId = userIdOf("admin");
+        Map<?, ?> issued = json(issueApiToken(adminId, "to-revoke"));
+        String apiToken = String.valueOf(issued.get("token"));
+        long tokenId = ((Number) issued.get("id")).longValue();
+
+        assertEquals(200, ddns("?domain=home.example.com&ip=203.0.113.62",
+                "Bearer " + apiToken, Map.of()).statusCode(), "吊销前应可用");
+        HttpResponse<String> revoke = call("DELETE",
+                "/api/v1/admin/users/" + adminId + "/tokens/" + tokenId, null, adminSession());
+        assertEquals(200, revoke.statusCode());
+        assertEquals(Boolean.TRUE, json(revoke).get("revoked"));
+
+        HttpResponse<String> afterRevoke = ddns("?domain=home.example.com&ip=203.0.113.63",
+                "Bearer " + apiToken, Map.of());
+        HttpResponse<String> bogus = ddns("?domain=home.example.com&ip=203.0.113.63",
+                "Bearer totally-bogus-token-value", Map.of());
+        assertEquals(401, afterRevoke.statusCode(), "吊销后必须 401");
+        // 统一 401：吊销与无效原因的文案完全一致，绝不泄露「曾有效但被吊销」状态
+        assertEquals(json(bogus).get("message"), json(afterRevoke).get("message"));
+        assertFalse(Files.readString(zoneFile).contains("203.0.113.63"));
+    }
+
+    @Test
+    void VIEWER用户的Token被403拒绝且不改写Zone() throws Exception {
+        long viewerId = createUser("ddns-viewer", "viewer-pass-123", "VIEWER");
+        String viewerToken = String.valueOf(json(issueApiToken(viewerId, "viewer-ci")).get("token"));
+
+        HttpResponse<String> response = ddns(
+                "?domain=home.example.com&ip=203.0.113.64", "Bearer " + viewerToken, Map.of());
+        assertEquals(403, response.statusCode(), "VIEWER 的 ZONE 默认只读，DDNS 写必须 403");
+        Map<?, ?> body = json(response);
+        assertEquals("PERMISSION_DENIED", body.get("code"));
+        assertFalse(String.valueOf(body.get("message")).contains(viewerToken), "403 绝不回显 Token");
+        assertFalse(Files.readString(zoneFile).contains("203.0.113.64"), "越权拒绝不得触碰 Zone");
+    }
+
+    // ===================== Bearer 用例辅助（真实多用户体系 REST） =====================
+
+    /** 默认管理员会话 Token（签发/吊销入口要求 SUPER_ADMIN 会话）。 */
+    private String adminSession() throws Exception {
+        if (adminSessionToken == null) {
+            HttpResponse<String> login = call("POST", "/api/auth/login",
+                    JsonSupport.write(Map.of("username", "admin", "password", "admin")), null);
+            assertEquals(200, login.statusCode(), "默认管理员应可登录: " + login.body());
+            adminSessionToken = String.valueOf(json(login).get("token"));
+        }
+        return adminSessionToken;
+    }
+
+    @SuppressWarnings("unchecked")
+    private long userIdOf(String username) throws Exception {
+        HttpResponse<String> users = call("GET", "/api/v1/admin/users", null, adminSession());
+        assertEquals(200, users.statusCode());
+        for (Map<?, ?> user : (List<Map<?, ?>>) json(users).get("users")) {
+            if (username.equals(user.get("username"))) {
+                return ((Number) user.get("id")).longValue();
+            }
+        }
+        throw new AssertionError("未找到用户: " + username);
+    }
+
+    private long createUser(String username, String password, String role) throws Exception {
+        HttpResponse<String> created = call("POST", "/api/v1/admin/users",
+                JsonSupport.write(Map.of("username", username, "password", password, "role", role)),
+                adminSession());
+        assertEquals(201, created.statusCode(), "创建用户应成功: " + created.body());
+        return ((Number) json(created).get("id")).longValue();
+    }
+
+    /** 签发 API Token：响应 {id, token}，明文仅此一次。 */
+    private HttpResponse<String> issueApiToken(long userId, String name) throws Exception {
+        HttpResponse<String> created = call("POST", "/api/v1/admin/users/" + userId + "/tokens",
+                JsonSupport.write(Map.of("tokenName", name)), adminSession());
+        assertEquals(201, created.statusCode(), "签发 Token 应成功: " + created.body());
+        return created;
+    }
+
+    private HttpResponse<String> call(String method, String path, String jsonBody, String bearer)
+            throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .method(method, HttpRequest.BodyPublishers.ofString(
+                        jsonBody == null ? "" : jsonBody, StandardCharsets.UTF_8));
+        if (bearer != null) {
+            builder.header("Authorization", "Bearer " + bearer);
+        }
+        return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private ZoneRecord lookup(String owner, RecordType type) {

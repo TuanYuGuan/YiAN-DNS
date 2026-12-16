@@ -196,7 +196,7 @@ public final class WebAdminServer implements AdminServer {
                 ? this.zoneWriteLock : new ReentrantLock();
         new ZoneController(zoneManager, zoneWriteLock, auditLog, auth).register(router);
         new DdnsController(zoneManager, configManager, zoneWriteLock,
-                auditLog, securityAudit).register(router);
+                auditLog, securityAudit, userService, permissionService).register(router);
         // 综合日志：操作/错误/运行/慢日志查询 + 运行时阈值设置（持久化未启用时 503）
         new LogQueryController(sqlitePersistence, auth).register(router);
         router.anonymous("GET", "/", this::dashboard);
