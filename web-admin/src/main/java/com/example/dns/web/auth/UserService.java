@@ -65,7 +65,7 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
                 return null;
             }
             return new CredentialVerifier.Verified(name, Role.SUPER_ADMIN.name(),
-                    adminMustChangePassword());
+                    adminMustChangePassword(provided));
         }
         // 其他用户走 sys_users
         SysUserRecord user;
@@ -81,7 +81,8 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
             return null;
         }
         return new CredentialVerifier.Verified(user.username(), user.role(),
-                user.mustChangePassword());
+                PasswordPolicy.needsChange(user.username(), provided, user.lastPasswordChange(),
+                        user.mustChangePassword(), System.currentTimeMillis(), level2Enabled()));
     }
 
     /** 是否为 config 权威的管理员账号。 */
@@ -117,11 +118,16 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
         return plainMatches;
     }
 
-    /** 管理员是否需强制改密（以 sys_users.admin 行标志为准；行缺失保守视为需改）。 */
-    private boolean adminMustChangePassword() {
+    /** 管理员是否需强制改密（以 sys_users.admin 行标志 + 等保二端口令策略为准；行缺失保守视为需改）。 */
+    private boolean adminMustChangePassword(String provided) {
         try {
             SysUserRecord admin = store.findByUsername(configAdminUsername());
-            return admin == null || admin.mustChangePassword();
+            if (admin == null) {
+                return true;
+            }
+            return PasswordPolicy.needsChange(admin.username(), provided,
+                    admin.lastPasswordChange(), admin.mustChangePassword(),
+                    System.currentTimeMillis(), level2Enabled());
         } catch (SQLException e) {
             return false; // 读失败不阻断登录，按无需改密降级
         }
@@ -189,7 +195,7 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
         if (!name.matches("[A-Za-z0-9_.-]{2,32}")) {
             throw new IllegalArgumentException("用户名仅允许字母、数字、_ . -，长度 2-32");
         }
-        validatePassword(password);
+        validatePassword(name, password);
         String normalizedRole = role == null ? "" : role.trim().toUpperCase();
         if (!Role.isValid(normalizedRole)) {
             throw new IllegalArgumentException("角色非法（SUPER_ADMIN / ADMIN / VIEWER）");
@@ -260,7 +266,7 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
             if (user == null) {
                 throw new IllegalArgumentException("用户不存在");
             }
-            validatePassword(newPassword);
+            validatePassword(user.username(), newPassword);
             store.updatePassword(userId, PasswordHasher.hash(newPassword), false);
             audit(operator, "PASSWORD_RESET", user.username(), "");
         } catch (SQLException e) {
@@ -300,6 +306,10 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
                 throw new IllegalArgumentException("原密码不正确");
             }
             validateChangePassword(oldPassword, newPassword, null);
+            if (level2Enabled()) {
+                // 既有 12-128 四类规则保留（更严），此处补等保二级的用户名/弱口令红线
+                PasswordPolicy.validate(user.username(), newPassword, true);
+            }
             String newHash = PasswordHasher.hash(newPassword);
             if (isConfigAdmin(user.username())) {
                 persistAdminPassword(newHash); // 权威写回 config.yaml（失败即中止，不动 sys_users）
@@ -428,10 +438,13 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
         return count;
     }
 
-    private static void validatePassword(String password) {
-        if (password == null || password.length() < 6 || password.length() > 128) {
-            throw new IllegalArgumentException("密码长度必须为 6-128 字符");
-        }
+    private void validatePassword(String username, String password) {
+        PasswordPolicy.validate(username, password, level2Enabled());
+    }
+
+    /** 等保二级合规开关（缺失配置/旧装配时按关闭处理，行为与历史版本一致）。 */
+    private boolean level2Enabled() {
+        return configManager != null && configManager.current().compliance().level2Enabled();
     }
 
     private void audit(String operator, String action, String target, String details) {

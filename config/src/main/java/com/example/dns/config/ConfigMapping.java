@@ -157,8 +157,14 @@ final class ConfigMapping {
             pluginSection = defaults.plugins();
         }
 
+        ConfigNode compliance = tree.node("compliance");
+        DnsConfig.ComplianceConfig complianceConfig = new DnsConfig.ComplianceConfig(
+                compliance.getBoolean("level2Enabled",
+                        defaults.compliance().level2Enabled()));
+
         return new DnsConfig(serverConfig, storageConfig, upstreams, upstreamPolicy, filterConfig,
-                cacheConfig, loggingConfig, webConfig, yianLinkConfig, pluginSection, domainRouting);
+                cacheConfig, loggingConfig, webConfig, yianLinkConfig, pluginSection, domainRouting,
+                complianceConfig);
     }
 
     /**

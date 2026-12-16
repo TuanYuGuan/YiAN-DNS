@@ -34,10 +34,12 @@ public record DnsConfig(
         WebConfig web,
         YiANLinkConfig yianlink,
         Map<String, Object> plugins,
-        List<DomainRoutingEntry> domainRouting
+        List<DomainRoutingEntry> domainRouting,
+        ComplianceConfig compliance
 ) {
     public DnsConfig {
         Objects.requireNonNull(server, "server");
+        compliance = compliance == null ? ComplianceConfig.defaults() : compliance;
         storage = storage == null ? StorageConfig.defaults() : storage;
         upstreams = upstreams == null ? List.of() : List.copyOf(upstreams);
         upstream = upstream == null ? UpstreamPolicy.defaults() : upstream;
@@ -49,6 +51,18 @@ public record DnsConfig(
         plugins = plugins == null ? Map.of() : Map.copyOf(plugins);
         domainRouting = domainRouting == null ? List.of() : List.copyOf(domainRouting);
 
+    }
+
+    /**
+     * 兼容 v1.2.0-Beta.3 及之前的 11 参构造器：
+     * 等保二级合规开关默认关闭（行为与此前完全一致）。
+     */
+    public DnsConfig(ServerConfig server, StorageConfig storage, List<UpstreamEntry> upstreams,
+                     UpstreamPolicy upstream, FilterConfig filter, CacheConfig cache,
+                     LoggingConfig logging, WebConfig web, YiANLinkConfig yianlink,
+                     Map<String, Object> plugins, List<DomainRoutingEntry> domainRouting) {
+        this(server, storage, upstreams, upstream, filter, cache, logging, web,
+                yianlink, plugins, domainRouting, ComplianceConfig.defaults());
     }
 
     /** 旧 10 参构造器：domainRouting 默认为空列表。 */
@@ -749,6 +763,27 @@ public record DnsConfig(
         }
         tree.put("domainRouting", routingNodes);
         tree.put("plugins", new LinkedHashMap<>(plugins));
+        Map<String, Object> complianceNode = new LinkedHashMap<>();
+        complianceNode.put("level2Enabled", compliance.level2Enabled());
+        tree.put("compliance", complianceNode);
         return tree;
+    }
+
+    /**
+     * 等保二级合规统一开关。
+     *
+     * <p><b>默认关闭</b>：关闭时全部合规能力不启用，行为与历史版本完全一致；
+     * 开启后由各组件按本开关切换为等保二级基线（口令策略、登录锁定、管理面
+     * TLS 校验、审计留存/防删改、递归 ACL、日志留存等）。</p>
+     *
+     * <p>开关经 {@code GET/PUT /api/config} 读写，落盘到 config.yaml 的
+     * {@code compliance} 段；热更新链路在每次判定时读取当前配置快照，
+     * 切换无需重启、不影响在途查询。</p>
+     */
+    public record ComplianceConfig(boolean level2Enabled) {
+
+        public static ComplianceConfig defaults() {
+            return new ComplianceConfig(false);
+        }
     }
 }

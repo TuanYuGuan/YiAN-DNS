@@ -102,6 +102,25 @@
 
           <section class="settings-section">
 
+            <div class="section-title">等保二级合规</div>
+            <el-form-item label="启用等保二级合规">
+              <el-switch v-model="basic.complianceLevel2" />
+              <div class="form-tip">
+                开启后启用口令复杂度（≥8 位，大写/小写/数字/特殊四类中至少三类）、弱口令与用户名相同拦截、90 天口令过期引导改密；
+                切换即时生效，无需重启。关闭时完全恢复原有策略。
+              </div>
+            </el-form-item>
+            <el-form-item>
+              <el-button type="primary" :loading="saving.system" :disabled="!canWrite('config')"
+                         @click="saveSystem">保存合规设置</el-button>
+              <el-button @click="loadAll">重置</el-button>
+            </el-form-item>
+          </section>
+
+          <div class="section-divider"></div>
+
+          <section class="settings-section">
+
             <div class="section-title">系统操作</div>
             <el-form-item label="服务控制">
               <el-button type="warning" :loading="restarting" @click="confirmRestart">重启服务</el-button>
@@ -555,6 +574,7 @@ const shuttingDown = ref(false)
 
 const basic = reactive({
   dataDir: 'data',
+  complianceLevel2: false,
 
   statsChoice: 24,
   customStatsHours: 24,
@@ -830,6 +850,7 @@ async function loadAll() {
   try {
     const cfg = await fetchConfig()
     basic.dataDir = cfg.storage?.dataDir ?? 'data'
+    basic.complianceLevel2 = cfg.compliance?.level2Enabled === true
 
     applyStorageRetention(cfg.storage?.statisticsRetention ?? '30d',
       'statisticsRetentionChoice', 'customStatisticsHours')
@@ -905,6 +926,9 @@ async function saveSystem() {
         statisticsRetention: storageRetentionOf('statistics'),
         queryLogRetention: storageRetentionOf('queryLog'),
         auditLogRetention: storageRetentionOf('auditLog')
+      },
+      compliance: {
+        level2Enabled: basic.complianceLevel2
       }
     })
     ElMessage.success('系统设置已保存到配置文件')

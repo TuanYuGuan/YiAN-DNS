@@ -197,7 +197,8 @@ public final class SqliteStorage implements AutoCloseable {
                 status TEXT NOT NULL DEFAULT 'ACTIVE',
                 must_change_password INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                last_password_change INTEGER NOT NULL DEFAULT 0
             )""";
 
     /**
@@ -328,6 +329,10 @@ public final class SqliteStorage implements AutoCloseable {
             // 旧版本迁移尚未设置该标记 → 默认视为需强制改密（需求 1.3）
             ensureColumn(st, "sys_users", "must_change_password",
                     "INTEGER NOT NULL DEFAULT 1");
+            // 等保二级口令 90 天过期基准：旧库缺列时补列（默认 0 = 迁移前未知，
+            // 不因时间为 0 立即过期；登录成功后按口令复杂度策略引导改密）
+            ensureColumn(st, "sys_users", "last_password_change",
+                    "INTEGER NOT NULL DEFAULT 0");
             // v1.1.0-Beta3 旧库迁移：audit_logs 缺少 client_ip 时补列（幂等）
             ensureColumn(st, "audit_logs", "client_ip", "TEXT NOT NULL DEFAULT ''");
             // 查询日志原因来源判别列 cause_type：旧库 query_logs 缺该列时补列（幂等）。

@@ -4,7 +4,7 @@
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
  *          http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * THIS SOFTWARE IS PROVIDED ON "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
  * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
@@ -23,10 +23,22 @@ package com.example.dns.storage;
  * @param mustChangePassword  是否需要强制修改密码（初始默认管理员为 true）
  * @param createdAt           创建时间（epoch 毫秒）
  * @param updatedAt           更新时间（epoch 毫秒）
+ * @param lastPasswordChange  最近一次口令修改时间（epoch 毫秒；0 = 迁移前未知）
  */
 public record SysUserRecord(long id, String username, String passwordHash, String role,
                             String status, boolean mustChangePassword,
-                            long createdAt, long updatedAt) {
+                            long createdAt, long updatedAt, long lastPasswordChange) {
+
+    /**
+     * 兼容旧 8 参构造器：口令修改时间未知（0），等保二端口令过期判定不命中
+     * （旧用户不会被立即锁定，登录成功后按复杂度策略引导改密）。
+     */
+    public SysUserRecord(long id, String username, String passwordHash, String role,
+                         String status, boolean mustChangePassword,
+                         long createdAt, long updatedAt) {
+        this(id, username, passwordHash, role, status, mustChangePassword,
+                createdAt, updatedAt, 0L);
+    }
 
     /** 账户是否可登录（仅 ACTIVE）。 */
     public boolean active() {

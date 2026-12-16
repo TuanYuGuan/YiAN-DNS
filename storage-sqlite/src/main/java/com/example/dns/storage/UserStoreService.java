@@ -48,7 +48,7 @@ public final class UserStoreService {
             }
             long now = System.currentTimeMillis();
             userDao.insert(connection, new SysUserRecord(0L, username, passwordHash,
-                    role, "ACTIVE", true, now, now));
+                    role, "ACTIVE", true, now, now, now));
             return true;
         });
     }
@@ -75,7 +75,7 @@ public final class UserStoreService {
         return storage.executeWrite(connection -> {
             long now = System.currentTimeMillis();
             return userDao.insert(connection, new SysUserRecord(0L, username, passwordHash,
-                    role, "ACTIVE", mustChangePassword, now, now));
+                    role, "ACTIVE", mustChangePassword, now, now, now));
         });
     }
 

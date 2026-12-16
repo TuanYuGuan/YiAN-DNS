@@ -25,7 +25,8 @@ import java.util.List;
 public final class SysUserDao {
 
     private static final String COLUMNS =
-            "id, username, password_hash, role, status, must_change_password, created_at, updated_at";
+            "id, username, password_hash, role, status, must_change_password,"
+                    + " created_at, updated_at, last_password_change";
 
     SysUserDao() {
     }
@@ -69,8 +70,8 @@ public final class SysUserDao {
     public long insert(Connection connection, SysUserRecord user) throws SQLException {
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO sys_users (username, password_hash, role, status,"
-                        + " must_change_password, created_at, updated_at)"
-                        + " VALUES (?,?,?,?,?,?,?)",
+                        + " must_change_password, created_at, updated_at, last_password_change)"
+                        + " VALUES (?,?,?,?,?,?,?,?)",
                 PreparedStatement.RETURN_GENERATED_KEYS)) {
             ps.setString(1, user.username());
             ps.setString(2, user.passwordHash());
@@ -79,6 +80,7 @@ public final class SysUserDao {
             ps.setInt(5, user.mustChangePassword() ? 1 : 0);
             ps.setLong(6, user.createdAt());
             ps.setLong(7, user.updatedAt());
+            ps.setLong(8, user.lastPasswordChange());
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
                 return keys.next() ? keys.getLong(1) : -1L;
@@ -99,16 +101,17 @@ public final class SysUserDao {
         }
     }
 
-    /** 更新密码哈希并清除强制改密标志。 */
+    /** 更新密码哈希并清除强制改密标志；同时刷新口令修改时间（等保 90 天过期基准）。 */
     public int updatePassword(Connection connection, long id, String passwordHash,
                               boolean mustChangePassword, long updatedAt) throws SQLException {
         try (PreparedStatement ps = connection.prepareStatement(
                 "UPDATE sys_users SET password_hash = ?, must_change_password = ?,"
-                        + " updated_at = ? WHERE id = ?")) {
+                        + " updated_at = ?, last_password_change = ? WHERE id = ?")) {
             ps.setString(1, passwordHash);
             ps.setInt(2, mustChangePassword ? 1 : 0);
             ps.setLong(3, updatedAt);
-            ps.setLong(4, id);
+            ps.setLong(4, updatedAt);
+            ps.setLong(5, id);
             return ps.executeUpdate();
         }
     }
@@ -139,6 +142,7 @@ public final class SysUserDao {
                 rs.getString("status"),
                 rs.getInt("must_change_password") != 0,
                 rs.getLong("created_at"),
-                rs.getLong("updated_at"));
+                rs.getLong("updated_at"),
+                rs.getLong("last_password_change"));
     }
 }
