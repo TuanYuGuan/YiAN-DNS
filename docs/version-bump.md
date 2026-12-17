@@ -738,4 +738,13 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
 - **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1172/0/2**
   （1137 基线 + Zone 导出 13 + 本轮净增 22 负例；2 skip 为既有 `CnnModelLoaderTest`）；
   `npm run build` 通过；升版后代号断言复验 25/25 全绿。独立 commit `f7a85d7` 已推 AtomGit。
-  根发布位 `dns-proxy-1.2.0-Beta.5.jar` SHA256 与入包取证、实跑横幅断言 **待打包轮回填**。
+  打包轮 `build.ps1 clean package` BUILD SUCCESS（测试同口径 434/0 + 235/0/2）；
+  根发布位 `dns-proxy-1.2.0-Beta.5.jar`（34,014,752B，SHA256
+  **`1ec1bb38be0279f735de9bca2e3be54ab4cd136be312b8196bd00e43f8ce1496`**，根=target 逐字节一致；
+  Beta.3 `59ea4083…` 跨版本共存留档）；manifest `Implementation-Version: 1.2.0-Beta.5`；
+  入包取证 12/12 [KEEP]（B1 recursionAllowed、B2 LISTENER_NOT_SECURE/trustedProxies、
+  B3 APPROVER_UNVERIFIED/MISMATCH/reconcile 路由、B4 fallbackCutoffMs/chainBroken、
+  B6 无前驱记录/锚点缺失、B7 DDNS_BASIC_DISABLED/Basic 过渡通道），XFP `getFirst` 已消灭
+  （残留仅 Authorization 单值头，非 XFP）；实跑冒烟（`TestServer/diag/pack-dns-20261217-beta5/`
+  dataDir 绝对路径隔离，server.udpPort=15353/web=18080）横幅断言
+  `当前版本：v1.2.0-Beta.5 Marhaba` + `GET / => 200` + DNS `rcode=0 an=2` 全过，优雅停止正常。
