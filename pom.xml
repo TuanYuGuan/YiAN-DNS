@@ -6,7 +6,7 @@
 
     <groupId>com.example.dns</groupId>
     <artifactId>dns-parent</artifactId>
-    <version>1.2.0-Beta.3</version>
+    <version>1.2.0-Beta.5</version>
     <packaging>pom</packaging>
     <name>易安云网联DNS网关系统(YiANDNS) Parent</name>
     <description>类 AdGuard Home 的企业级 DNS 服务系统 - 多模块父工程</description>

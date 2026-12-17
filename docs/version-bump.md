@@ -711,5 +711,31 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   **`8fe89a817d4facd5475fd526595d08bf431929e0b8700819a3cbae80f5b516bf`**，根=target 逐字节一致）；
   manifest `Implementation-Version: 1.2.0-Beta.3`；入包取证（新类字节码/javap equalsIgnoreCase/
   DDL/bundle/robots）与本地实跑 **32/0**（`TestServer/diag/pack-dns-20261215-b3/` 25563/28294
-  dataDir 隔离，横幅断言 `v1.2.0-Beta.3 Marhaba`）。测试机 .128 **本轮未同步**（仍运行 Beta.2 `866a2c0d`）；
-  Beta.2 根包保留为历史包，跨版本共存无作废关系。上线无 schema 手工变更（三 sys_* 表启动自动幂等建）。
+   dataDir 隔离，横幅断言 `v1.2.0-Beta.3 Marhaba`）。测试机 .128 **本轮未同步**（仍运行 Beta.2 `866a2c0d`）；
+   Beta.2 根包保留为历史包，跨版本共存无作废关系。上线无 schema 手工变更（三 sys_* 表启动自动幂等建）。
+### v1.2.0-Beta.5（2026-12-17，等保 P0 七阻塞项修复轮：ACL/XFP/审计链/双人审批/DDNS Basic；API-Server 本轮无涉及）
+
+- **升版口径**：`1.2.0-Beta.3` → `1.2.0-Beta.5`（14 个 `pom.xml` + `package.json` 版本字段；
+  `package-lock.json` 经 `npm install --package-lock-only` 合规更新——diff 仅根 `version` 两处，
+  第三方依赖零误伤）+ `README.md`/`README_en.md` 各 8 处版本行与 jar 名引用
+  + `PredictiveVirtualThreadGuardCalibrationTest` 追加两行 Beta.5 断言（Beta.3 行注释改「历史版本」）
+  + `SystemInfoSamplerTest` 追加一行。代号区间 1.0.0→1.2.20 自动覆盖 **Marhaba**；主代码零版本字面量
+  （版本展示仅 manifest `Implementation-Version`），横幅逻辑零改动。
+  `DnsConfig` 中「兼容 v1.2.0-Beta.3 及之前构造器」注释为历史兼容语义，保留不改。
+- **固化范围**（Beta.3 之后至本轮的等保审核修复随升版固化）：独立审核 7 阻塞项全部修复——
+  ① **B1** `completeCname` 复用 `recursionAllowed`（唯一新增判定 <1µs），CUSTOM_CNAME 不得绕过
+  递归 ACL/全局关闭；② **B2** 管理面双闸门 fail-closed（裸明文禁开合规 400 / 合规开且裸明文
+  全请求 403）+ XFP 可信来源（回环/`trustedProxies` CIDR）与末跳语义；③ **B3** 审计高危清空
+  `approverToken` 真实双人审批 + SUPER_ADMIN 专属路由 + 服务端 `approvalTime` + 清空前强制
+  `verifyChain` 且断裂状态随事件留痕；④ **B4** 清空物理截断 `audit_fallback.log` +
+  `fallbackCutoffMs` 截断线，旧 fallback 记录三消费路径不可复活；⑤ **B5** 落库失败回落降级文件
+  （计数/ERROR/指标）+ journal 语义（先确认落库再截断）+ epoch poll 后捕获与 cutoff 分层；
+  ⑥ **B6** `verifyChain` 全量扫描检测 NULL-prev 伪造行 + 强制 `audit_chain_state` 锚点 +
+  新增 DB↔append-only 对账端点 `GET /api/v1/logs/audit/reconcile`；⑦ **B7** 合规开启即禁用
+  DDNS Basic 过渡通道（401 + `DDNS_BASIC_DISABLED` 审计），Bearer 机器面保留。
+  高优先级随修：H2 PSK 脱敏（掩码保值回写）、H3 关合规需 SUPER_ADMIN + old→new 审计、
+  H4 合规开强制 `logging.queryLogEnabled=true`；H1/H5(XFF)/H6/H7/H8 留待下一轮（逐条理由见交付报告）。
+- **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1172/0/2**
+  （1137 基线 + Zone 导出 13 + 本轮净增 22 负例；2 skip 为既有 `CnnModelLoaderTest`）；
+  `npm run build` 通过；升版后代号断言复验 25/25 全绿。独立 commit `f7a85d7` 已推 AtomGit。
+  根发布位 `dns-proxy-1.2.0-Beta.5.jar` SHA256 与入包取证、实跑横幅断言 **待打包轮回填**。

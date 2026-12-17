@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example.dns</groupId>
         <artifactId>dns-parent</artifactId>
-        <version>1.2.0-Beta.3</version>
+        <version>1.2.0-Beta.5</version>
     </parent>
     <artifactId>filter-engine</artifactId>
     <name>DNS Filter Engine</name>
