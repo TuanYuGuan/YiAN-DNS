@@ -945,6 +945,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     .auditLogRetentionMillisSupplier(() -> com.example.dns.config.RetentionMillis
                             .parseOrDefault(configManager.current().storage().auditLogRetention(),
                                     DnsConfig.StorageConfig.DEFAULT_AUDIT_LOG_RETENTION))
+                    // P0-5 审计防删改：合规开关与 syslog 配置均按当前配置快照读取，热切换无需重启
+                    .complianceEnabledSupplier(
+                            () -> configManager.current().compliance().level2Enabled())
+                    .loggingConfigSupplier(() -> configManager.current().logging())
                     .statsCollector(this::collectStatsSnapshot)
                     .statsRestorer(this::applyStatsSnapshot)
                     // 审计 VIP 通道丢弃回调 → 指标注册表 dns.audit.dropped_total：

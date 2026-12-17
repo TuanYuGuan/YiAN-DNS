@@ -26,6 +26,11 @@
                     @keyup.enter="search" />
           <el-button type="primary" :loading="loading" @click="search">查询</el-button>
           <span class="toolbar-hint">共 {{ total }} 条 · 每页 {{ PAGE_SIZE }} 条</span>
+          <template v-if="complianceEnabled">
+            <el-button size="small" :loading="verifyingAudit" @click="verifyAudit">校验审计链</el-button>
+            <el-button type="danger" plain size="small" :loading="clearingAudit"
+                       @click="clearAudit">清空操作日志（高危）</el-button>
+          </template>
         </div>
         <el-table v-loading="loading" :data="rows" size="small" border stripe
                   class="log-table" empty-text="该时间范围内暂无操作日志">
@@ -163,8 +168,9 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { fetchLogs, fetchLogSettings, saveLogSettings } from '../api/logs.js'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { clearAuditLog, fetchLogs, fetchLogSettings, saveLogSettings, verifyAuditChain } from '../api/logs.js'
+import { fetchConfig } from '../api/settings.js'
 
 /** 每页固定 50 条：后端分页，禁止一次性加载整表。 */
 const PAGE_SIZE = 50
@@ -187,6 +193,9 @@ const rows = ref([])
 const total = ref(0)
 const loading = ref(false)
 const savingSettings = ref(false)
+const complianceEnabled = ref(false)
+const clearingAudit = ref(false)
+const verifyingAudit = ref(false)
 const errorThreshold = ref('WARN')
 const slowThresholdMs = ref(500)
 const settings = reactive({
@@ -265,6 +274,69 @@ async function loadSettings() {
     }
   } catch (e) {
     console.error('[DNS控制台] 日志设置加载失败:', e)
+  }
+}
+
+/** 读取当前合规开关（仅合规开启时展示高危审计操作入口）。 */
+async function loadCompliance() {
+  try {
+    const cfg = await fetchConfig()
+    complianceEnabled.value = cfg?.compliance?.level2Enabled === true
+  } catch (e) {
+    console.warn('[DNS控制台] 合规开关读取失败:', e)
+  }
+}
+
+/** 校验审计哈希链：断裂时展示首个断裂点，按运维告警处理。 */
+async function verifyAudit() {
+  verifyingAudit.value = true
+  try {
+    const data = await verifyAuditChain()
+    if (data?.intact) {
+      ElMessage.success(`审计哈希链完整（已校验 ${data.checked || 0} 条）`)
+    } else {
+      ElMessage.error(`审计哈希链断裂${data?.brokenRecordId ? '（记录 id=' + data.brokenRecordId + '）' : ''}：${data?.message || '未知原因'}`)
+    }
+  } catch (e) {
+    console.error('[DNS控制台] 审计链校验失败:', e)
+    ElMessage.error('审计链校验失败')
+  } finally {
+    verifyingAudit.value = false
+  }
+}
+
+/** 高危清空：二次确认 + 双人审批（审批人不得与操作人相同）。 */
+async function clearAudit() {
+  try {
+    await ElMessageBox.confirm(
+      '清空操作日志是不可逆的高危动作：除清空事件本身外，audit_logs 历史记录将被删除。必须提供审批人完成双人审批。确定继续？',
+      '二次确认 · 审计日志高危清空',
+      { type: 'error', confirmButtonText: '继续', cancelButtonText: '取消' }
+    )
+    const { value } = await ElMessageBox.prompt(
+      '请输入审批人（必须与当前操作人不同，审批时间由服务端记录）',
+      '双人审批',
+      {
+        confirmButtonText: '执行清空',
+        cancelButtonText: '取消',
+        inputValidator: val => (val && val.trim() ? true : '审批人不能为空')
+      }
+    )
+    clearingAudit.value = true
+    const data = await clearAuditLog({
+      confirm: true,
+      approver: String(value || '').trim(),
+      reason: '综合日志-操作日志-高危清空'
+    })
+    ElMessage.success(`已清空 ${data?.deleted || 0} 条审计记录，清空事件已保留`)
+    await loadLogs()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') {
+      console.error('[DNS控制台] 审计高危清空失败:', e)
+      ElMessage.error('审计清空失败：' + (e?.message || e))
+    }
+  } finally {
+    clearingAudit.value = false
   }
 }
 
@@ -365,6 +437,7 @@ function scheduleLoad() {
 watch(keyword, scheduleLoad)
 
 onMounted(() => {
+  loadCompliance()
   loadSettings()
   loadLogs()
 })

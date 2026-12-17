@@ -16,6 +16,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -30,13 +31,29 @@ import java.util.List;
 public final class AuditLogDao {
 
     private static final String INSERT_SQL =
-            "INSERT INTO audit_logs (timestamp, username, client_ip, action, target, details)"
-                    + " VALUES (?,?,?,?,?,?)";
+            "INSERT INTO audit_logs (timestamp, username, client_ip, action, target, details,"
+                    + " prev_hash, hash) VALUES (?,?,?,?,?,?,?,?)";
 
     private static final String SELECT_COLUMNS =
-            "SELECT timestamp, username, client_ip, action, target, details FROM audit_logs";
+            "SELECT timestamp, username, client_ip, action, target, details, prev_hash, hash"
+                    + " FROM audit_logs";
+
+    private static final String CHAIN_COLUMNS =
+            "SELECT id, timestamp, username, client_ip, action, target, details, prev_hash, hash"
+                    + " FROM audit_logs";
 
     AuditLogDao() {
+    }
+
+    /** 审计链行：数据库自增 id + 完整记录（id 用于断裂点定位）。 */
+    public record ChainRow(long id, AuditLogRecord record) {
+    }
+
+    /** 审计链锚点：first_id/first_hash 为当前可校验链起点，last_hash 为链尾哈希。 */
+    public record ChainState(long firstId, String firstHash, String lastHash) {
+        public boolean empty() {
+            return firstId <= 0 || firstHash == null || firstHash.isBlank();
+        }
     }
 
     /**
@@ -58,12 +75,7 @@ public final class AuditLogDao {
                 if (record == null) {
                     continue;
                 }
-                ps.setLong(1, record.timestampEpochMs());
-                ps.setString(2, record.username());
-                ps.setString(3, record.clientIp());
-                ps.setString(4, record.action());
-                ps.setString(5, record.target());
-                ps.setString(6, record.details());
+                bindRecord(ps, record);
                 ps.addBatch();
                 bound++;
             }
@@ -73,6 +85,35 @@ public final class AuditLogDao {
             ps.executeBatch();
             return bound;
         }
+    }
+
+    /**
+     * 单条插入并返回 SQLite 自增 id（清空操作的自保留记录使用）。
+     *
+     * @param connection 事务内连接
+     * @param record     审计记录
+     * @return 新行 id；驱动未返回时返回 -1
+     */
+    public long insertReturningId(Connection connection, AuditLogRecord record) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(INSERT_SQL,
+                Statement.RETURN_GENERATED_KEYS)) {
+            bindRecord(ps, record);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                return keys.next() ? keys.getLong(1) : -1L;
+            }
+        }
+    }
+
+    private static void bindRecord(PreparedStatement ps, AuditLogRecord record) throws SQLException {
+        ps.setLong(1, record.timestampEpochMs());
+        ps.setString(2, record.username());
+        ps.setString(3, record.clientIp());
+        ps.setString(4, record.action());
+        ps.setString(5, record.target());
+        ps.setString(6, record.details());
+        ps.setString(7, record.prevHash());
+        ps.setString(8, record.hash());
     }
 
     /**
@@ -166,6 +207,87 @@ public final class AuditLogDao {
         }
     }
 
+    /** 清空操作日志表但保留指定 id 的清空事件记录（合规高危清空使用）。 */
+    public int clearExcept(Connection connection, long keepId) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "DELETE FROM audit_logs WHERE id <> ?")) {
+            ps.setLong(1, keepId);
+            return ps.executeUpdate();
+        }
+    }
+
+    /** 按 id 升序读取全部链记录（prev_hash 为空的旧记录不参与链校验）。 */
+    public List<ChainRow> selectChainAscending(Connection connection) throws SQLException {
+        List<ChainRow> rows = new ArrayList<>();
+        try (PreparedStatement ps = connection.prepareStatement(
+                CHAIN_COLUMNS + " WHERE prev_hash IS NOT NULL ORDER BY id ASC");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                rows.add(readChainRow(rs));
+            }
+        }
+        return rows;
+    }
+
+    /** 当前链最前一条链记录（保留期裁剪后用于更新 first_id/first_hash）。 */
+    public ChainRow selectFirstChainRow(Connection connection) throws SQLException {
+        return selectChainRow(connection, "ASC");
+    }
+
+    /** 当前链最后一条链记录（用于计算链尾哈希）。 */
+    public ChainRow selectLastChainRow(Connection connection) throws SQLException {
+        return selectChainRow(connection, "DESC");
+    }
+
+    private static ChainRow selectChainRow(Connection connection, String direction)
+            throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                CHAIN_COLUMNS + " WHERE prev_hash IS NOT NULL ORDER BY id " + direction
+                        + " LIMIT 1");
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? readChainRow(rs) : null;
+        }
+    }
+
+    /** 读取链锚点；表无记录时返回全空状态。 */
+    public ChainState selectChainState(Connection connection) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT first_id, first_hash, last_hash FROM audit_chain_state WHERE id = 1");
+             ResultSet rs = ps.executeQuery()) {
+            if (!rs.next()) {
+                return new ChainState(0L, "", "");
+            }
+            return new ChainState(rs.getLong(1), rs.getString(2), rs.getString(3));
+        }
+    }
+
+    /** 全量覆盖链锚点（清空/裁剪/首次建链时使用）。 */
+    public void upsertChainState(Connection connection, long firstId,
+                                 String firstHash, String lastHash) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "INSERT INTO audit_chain_state (id, first_id, first_hash, last_hash)"
+                        + " VALUES (1,?,?,?)"
+                        + " ON CONFLICT(id) DO UPDATE SET"
+                        + " first_id=excluded.first_id, first_hash=excluded.first_hash,"
+                        + " last_hash=excluded.last_hash")) {
+            ps.setLong(1, firstId);
+            ps.setString(2, firstHash == null ? "" : firstHash);
+            ps.setString(3, lastHash == null ? "" : lastHash);
+            ps.executeUpdate();
+        }
+    }
+
+    /** 删除链锚点（关闭合规或旧行为清空时使用）。 */
+    public void clearChainState(Connection connection) throws SQLException {
+        try (Statement st = connection.createStatement()) {
+            st.executeUpdate("DELETE FROM audit_chain_state");
+        }
+    }
+
+    private static ChainRow readChainRow(ResultSet rs) throws SQLException {
+        return new ChainRow(rs.getLong(1), readRecord(rs, 2));
+    }
+
     /** 表内总行数（测试/自检辅助）。 */
     public long count(Connection connection) throws SQLException {
         try (PreparedStatement ps = connection.prepareStatement("SELECT COUNT(*) FROM audit_logs");
@@ -175,8 +297,14 @@ public final class AuditLogDao {
     }
 
     private static AuditLogRecord readRecord(ResultSet rs) throws SQLException {
-        return new AuditLogRecord(rs.getLong(1), rs.getString(2), rs.getString(3),
-                rs.getString(4), rs.getString(5), rs.getString(6));
+        return readRecord(rs, 1);
+    }
+
+    private static AuditLogRecord readRecord(ResultSet rs, int start) throws SQLException {
+        return new AuditLogRecord(rs.getLong(start), rs.getString(start + 1),
+                rs.getString(start + 2), rs.getString(start + 3),
+                rs.getString(start + 4), rs.getString(start + 5),
+                rs.getString(start + 6), rs.getString(start + 7));
     }
 
     private static String whereClause(LogQuery query) {

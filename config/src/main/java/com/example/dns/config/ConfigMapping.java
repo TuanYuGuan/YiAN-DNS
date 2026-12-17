@@ -132,7 +132,9 @@ final class ConfigMapping {
                 logging.getString("level", defaults.logging().level()),
                 logging.getInt("maxEntries", defaults.logging().maxEntries()),
                 logging.getInt("bufferSize", defaults.logging().bufferSize()),
-                logging.getInt("statsRetentionHours", defaults.logging().statsRetentionHours()));
+                logging.getInt("statsRetentionHours", defaults.logging().statsRetentionHours()),
+                logging.getString("auditSyslogHost", defaults.logging().auditSyslogHost()),
+                logging.getInt("auditSyslogPort", defaults.logging().auditSyslogPort()));
 
         ConfigNode storage = tree.node("storage");
         ConfigNode explicitStorage = explicitTree == null

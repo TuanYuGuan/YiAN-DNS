@@ -15,6 +15,7 @@ package com.example.dns.web.controller;
 import com.example.dns.logging.QueryLogEntry;
 import com.example.dns.storage.AiDgaLogRecord;
 import com.example.dns.storage.AuditLogRecord;
+import com.example.dns.storage.AuditLogService;
 import com.example.dns.storage.ErrorLogRecord;
 import com.example.dns.storage.ErrorLogService;
 
@@ -131,6 +132,9 @@ public final class LogQueryController {
         router.get("/api/v1/logs/settings", this::settings);
         // 日志设置写入归「配置管理」资源面；日志查看为纯只读展示（保持角色级只读）
         router.res("PUT", "/api/v1/logs/settings", Resource.CONFIG, this::updateSettings);
+        // P0-5 审计防删改：链校验（只读）+ 高危清空（独立维护清理权限面）
+        router.res("GET", "/api/v1/logs/audit/verify", Resource.MAINTENANCE, this::verifyAuditChain);
+        router.res("POST", "/api/v1/logs/audit/clear", Resource.MAINTENANCE, this::clearAuditLogs);
         router.template("GET", "/api/v1/logs/{type}", this::list);
     }
 
@@ -636,6 +640,99 @@ public final class LogQueryController {
         persistence.auditLog().record(currentUsername(exchange), remoteIp(exchange),
                 "LOG_SETTINGS_UPDATE", "logs", details);
         HttpRouter.respondJson(exchange, 200, settingsBody(persistence));
+    }
+
+    /**
+     * GET /api/v1/logs/audit/verify：审计哈希链完整性校验。
+     * 返回 {@code intact/checked/brokenRecordId/message}，断裂时 HTTP 仍为 200，
+     * 由前端/运维按 intact=false 告警，避免只读探测被误判为接口故障。
+     */
+    private void verifyAuditChain(HttpExchange exchange, Map<String, String> query)
+            throws Exception {
+        if (persistence == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
+                    "SQLite 持久化未启用，无法校验审计链"));
+            return;
+        }
+        try {
+            AuditLogService.ChainVerification result = persistence.auditLog().verifyChain();
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("intact", result.intact());
+            body.put("checked", result.checked());
+            body.put("brokenRecordId", result.brokenRecordId());
+            body.put("message", result.message());
+            HttpRouter.respondJson(exchange, 200, body);
+        } catch (SQLException e) {
+            System.err.println("[ERROR] 审计哈希链完整性校验失败: " + e);
+            HttpRouter.respondJson(exchange, 500,
+                    ApiError.of("AUDIT_VERIFY_FAILED", "审计哈希链校验失败("
+                            + e.getClass().getSimpleName() + ")"));
+        }
+    }
+
+    /**
+     * POST /api/v1/logs/audit/clear：等保二级审计高危清空（合规关闭时拒绝）。
+     * 请求体：{@code {"confirm":true,"approver":"审批人","approvalTime":"...","reason":"..."}}。
+     * 清空事件先落库并保留，删除其余审计记录。
+     */
+    private void clearAuditLogs(HttpExchange exchange, Map<String, String> query) throws Exception {
+        if (persistence == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
+                    "SQLite 持久化未启用，无法清空审计日志"));
+            return;
+        }
+        if (!persistence.auditLog().isComplianceEnabled()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("COMPLIANCE_DISABLED",
+                    "合规未开启：审计日志无防删改模式，请使用原有「清除保存数据」入口"));
+            return;
+        }
+        Map<String, Object> body;
+        try {
+            body = JsonSupport.readMap(exchange.getRequestBody());
+        } catch (Exception e) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_JSON", "请求体不是合法 JSON 对象"));
+            return;
+        }
+        if (body == null || !Boolean.TRUE.equals(body.get("confirm"))) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("CONFIRM_REQUIRED",
+                    "高危操作必须提交 confirm=true 进行二次确认"));
+            return;
+        }
+        String operator = currentUsername(exchange);
+        String approver = textValue(body.get("approver"));
+        if (approver.isEmpty()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_REQUIRED",
+                    "必须提供审批人（双人审批）"));
+            return;
+        }
+        if (operator.equalsIgnoreCase(approver)) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_SELF",
+                    "审批人不能与操作人相同（必须双人审批）"));
+            return;
+        }
+        String approvalTime = textValue(body.get("approvalTime"));
+        String reason = textValue(body.get("reason"));
+        try {
+            AuditLogService.ClearResult result = persistence.clearAuditLogsWithApproval(
+                    operator, remoteIp(exchange), approver, approvalTime, reason);
+            Map<String, Object> bodyOut = new LinkedHashMap<>();
+            bodyOut.put("ok", result.cleared());
+            bodyOut.put("deleted", result.deleted());
+            bodyOut.put("clearEventId", result.clearEventId());
+            bodyOut.put("message", result.message());
+            HttpRouter.respondJson(exchange, 200, bodyOut);
+        } catch (IllegalArgumentException e) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_APPROVAL", e.getMessage()));
+        } catch (SQLException e) {
+            System.err.println("[ERROR] 审计高危清空失败: " + e);
+            HttpRouter.respondJson(exchange, 500,
+                    ApiError.of("AUDIT_CLEAR_FAILED", "审计清空失败("
+                            + e.getClass().getSimpleName() + ")"));
+        }
+    }
+
+    private static String textValue(Object value) {
+        return value == null ? "" : String.valueOf(value).trim();
     }
 
     private static Map<String, Object> settingsBody(SqlitePersistenceService persistence) {

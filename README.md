@@ -204,6 +204,8 @@ logging:                            # v1.1.0-Beta3：queryLogPath / retentionHou
   queryLogEnabled: true
   statsRetentionHours: 24           # 统计数据窗口（小时）
   maxEntries: 100000                # 内存环形缓冲最大条目
+  auditSyslogHost: ""               # 等保二级审计可选 syslog 转发目标（空=关闭）
+  auditSyslogPort: 514              # syslog UDP 端口（默认 514）
 web:                                # Web 管理面（与 DNS 数据面分离，不影响查询路径）
   enabled: true
   bindAddress: 127.0.0.1
@@ -220,6 +222,8 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 > **数据持久化（SQLite）**：统计数据（总查询量/拦截量/协议计数/峰值/失败累计）、解析日志、操作日志、错误日志、运行日志与慢日志统一持久化在 `<dataDir>/yiandns.db`（WAL 模式，首次启动自动建库建表建索引，5 张日志表均带时间戳索引），服务重启后累计值与历史日志自动恢复，不再丢失。Zone 区配置不受影响，仍按 BIND 文件目录结构持久化。日志写入全部走**有界内存队列 + 单虚拟线程批量落盘**（DNS 查询热路径零 SQLite I/O；队列满直接丢弃并累加丢弃计数，绝不背压 DNS 主线程），并按 `storage.statisticsRetention / queryLogRetention / auditLogRetention` 三档独立保留时长每小时自动清理（过期 DELETE + incremental_vacuum 空间回收）。三张扩展日志表沿用 `storage.queryLogRetention` 做时间清理，其中 `error_logs` 额外限制 20000 行、`slow_logs` 额外限制 50000 行（`ORDER BY timestamp DESC LIMIT 1 OFFSET N` 子查询定位边界后单条 DELETE），与时间清理构成**双重防膨胀**机制。综合日志通过 `GET /api/v1/logs/{audit|error|runtime|slow}?from=&to=&keyword=&limit=&offset=` 分页查询；错误等级阈值与慢日志耗时阈值在「综合日志」页动态调整（`PUT /api/v1/logs/settings`，后端 `AtomicReference` 立即生效并写入 `log-settings.properties`，不重载 Logback、不重启服务）。SQLite 打开失败时系统自动降级为纯内存模式（查询日志重启即清空），不影响 DNS 服务。
 >
 > **等保二级审计留存（P0-4）**：`compliance.level2Enabled=true` 时，`storage.auditLogRetention` 未显式配置默认取 **180d**；显式配置低于 180d 将被拒绝加载/保存（错误信息指向 `storage.auditLogRetention`，后端独立校验，不依赖前端置灰）。配置 180d、360d 或任意 ≥180d 的自定义值均可；关闭合规开关后恢复默认 90d 与原有校验行为。关闭时已按 180d 保留的历史记录不会立即回缩删除，仅在下一次保留期清理时按关闭态阈值执行。审计日志与查询日志（`storage.queryLogRetention`）保留时长相互独立。
+>
+> **等保二级审计防删改（P0-5）**：`compliance.level2Enabled=true` 时，`clear-query-log` 不再清除 `audit_logs`；审计清空必须调用独立高危端点 `POST /api/v1/logs/audit/clear`，请求体需 `confirm=true`、审批人 `approver`（不得与操作人相同）与可选 `approvalTime/reason`，清空事件自身（含操作人、审批人、审批时间）先落库并保留。`audit_logs` 新增 `prev_hash`（前驱哈希）与 `hash`（自身哈希）列，启动时自动幂等补列，旧记录保持 NULL；哈希使用 SHA-256，首条从固定 GENESIS 起链。合规开启时同步追加独立文件 `<dataDir>/audit_trail.log`（append-only，写失败只 WARN，不影响 SQLite/DNS），可选通过 `logging.auditSyslogHost` + `logging.auditSyslogPort`（默认 514）转发 syslog。链校验：`GET /api/v1/logs/audit/verify`，启动时自动全量校验一次；发现断裂输出 `[ERROR]` 并写入留痕文件。关闭合规后恢复旧行为：`clear-query-log` 可清 `audit_logs`，不写哈希链、不写独立文件。
 >
 > **JSONL 通道移除（v1.1.0-Beta3）**：查询日志不再写任何 JSONL 文件；
 > `logging.queryLogPath`、`logging.storageType`、`logging.retentionHours`（及 `retentionDays`）

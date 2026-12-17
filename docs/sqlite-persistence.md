@@ -62,6 +62,22 @@ storage:
   180d；显式 180d / 360d / 任意自定义 ≥180d 均允许；关闭开关后默认恢复 90d、校验行为
   恢复历史口径，已按 180d 保留的记录不立即回缩，仅在下一次清理时按当前生效阈值执行。
   `storage.queryLogRetention` 不在 P0-4 范围，默认值与校验保持不变。
+- 等保二级审计防删改（P0-5）：`audit_logs` 增加 `prev_hash`/`hash` 列（`ensureColumn`
+  幂等补列，旧记录为 NULL）；合规开启时审计写入路径计算 SHA-256 哈希链，并追加写入
+  `<dataDir>/audit_trail.log`（append-only，文件失败只 WARN，不影响 SQLite）；
+  可选 syslog 转发由 `logging.auditSyslogHost`（空=关闭）与 `logging.auditSyslogPort`
+  （默认 514）控制。链校验方法 `AuditLogService#verifyChain`，HTTP 入口
+  `GET /api/v1/logs/audit/verify`；启动时全量校验一次。保留期裁剪会刷新链锚点，
+  正常过期不会误报断裂。合规开启时 `clear-query-log` 不清 `audit_logs`，清空必须走
+  `POST /api/v1/logs/audit/clear`（二次确认 + 双人审批，清空事件自身保留）。
+- 审计防删改取证：
+  ```bash
+  # 校验链完整性（需 MAINTENANCE 权限的 Bearer Token）
+  curl -H "Authorization: Bearer <token>" \
+       http://127.0.0.1:8080/api/v1/logs/audit/verify
+  # 返回 {"intact":true/false,"checked":N,"brokenRecordId":M,"message":"..."}
+  # 独立 append-only 留痕文件：<dataDir>/audit_trail.log（每行含 prev_hash/hash）
+  ```
 - 前端：设置 → 日志设置 → 数据存储 区块三个下拉（含"自定义"小时输入），
   随「保存存储设置」经 `PUT /api/config` 落盘 config.yaml；合规开启时审计留存
   <180d 选项置灰，自定义值保存前强制核验 ≥180d。

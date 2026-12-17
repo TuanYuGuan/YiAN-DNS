@@ -603,9 +603,13 @@ public record DnsConfig(
             String level,
             int maxEntries,
             int bufferSize,
-            int statsRetentionHours
+            int statsRetentionHours,
+            String auditSyslogHost,
+            int auditSyslogPort
     ) {
         public static final int DEFAULT_STATS_RETENTION_HOURS = 24;
+        /** 审计日志可选 syslog 转发默认端口（RFC 5426 UDP）。 */
+        public static final int DEFAULT_AUDIT_SYSLOG_PORT = 514;
 
         public LoggingConfig {
             level = level == null || level.isBlank() ? "INFO" : level.trim().toUpperCase(Locale.ROOT);
@@ -618,10 +622,23 @@ public record DnsConfig(
             if (statsRetentionHours <= 0) {
                 statsRetentionHours = DEFAULT_STATS_RETENTION_HOURS;
             }
+            auditSyslogHost = auditSyslogHost == null ? "" : auditSyslogHost.trim();
+            // 未配置端口（<=0）回落默认 514；显式非法端口保留给 ConfigValidator 报错
+            if (auditSyslogPort <= 0) {
+                auditSyslogPort = DEFAULT_AUDIT_SYSLOG_PORT;
+            }
+        }
+
+        /** 兼容旧 5 参构造器：syslog 转发默认关闭。 */
+        public LoggingConfig(boolean queryLogEnabled, String level, int maxEntries,
+                             int bufferSize, int statsRetentionHours) {
+            this(queryLogEnabled, level, maxEntries, bufferSize, statsRetentionHours, "",
+                    DEFAULT_AUDIT_SYSLOG_PORT);
         }
 
         public static LoggingConfig defaults() {
-            return new LoggingConfig(true, "INFO", 100_000, 8_192, DEFAULT_STATS_RETENTION_HOURS);
+            return new LoggingConfig(true, "INFO", 100_000, 8_192,
+                    DEFAULT_STATS_RETENTION_HOURS);
         }
     }
 
@@ -797,6 +814,9 @@ public record DnsConfig(
         loggingNode.put("maxEntries", logging.maxEntries());
         loggingNode.put("bufferSize", logging.bufferSize());
         loggingNode.put("level", logging.level());
+        // 审计防删改：合规开启时可选 syslog 转发（host 为空表示关闭）
+        loggingNode.put("auditSyslogHost", logging.auditSyslogHost());
+        loggingNode.put("auditSyslogPort", logging.auditSyslogPort());
         tree.put("logging", loggingNode);
         Map<String, Object> webNode = new LinkedHashMap<>();
         webNode.put("enabled", web.enabled());

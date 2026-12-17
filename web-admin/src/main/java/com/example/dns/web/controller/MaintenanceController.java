@@ -30,10 +30,11 @@ import java.util.Map;
  * 维护控制器（六张 SQLite 日志/统计表的用户清理入口全覆盖）：
  * <ul>
  *   <li>POST /api/maintenance/clear-query-log ——「清除保存数据」：清空查询日志内存缓冲、
- *       删除 SQLite {@code query_logs} 表，并联动清空 {@code audit_logs} 表与待落盘
- *       审计队列，以及综合日志四表 {@code error_logs} / {@code runtime_logs} /
- *       {@code slow_logs} / {@code ai_dga_logs}（含各自待落盘队列）——综合日志
- *       页面全部 Tab 与「保存数据」语义对齐；</li>
+ *       删除 SQLite {@code query_logs} 表，并联动清空综合日志四表
+ *       {@code error_logs} / {@code runtime_logs} / {@code slow_logs} / {@code ai_dga_logs}
+ *       （含各自待落盘队列）——综合日志页面全部 Tab 与「保存数据」语义对齐；
+ *       合规关闭时同时清 {@code audit_logs}；合规开启时审计日志由
+ *       {@code AuditLogService} 保护，普通清空入口不会删除审计记录（须走独立高危端点）；</li>
  *   <li>POST /api/maintenance/clear-stats ——「清除统计数据」：清零查询统计（小时桶/累计/排行）、
  *       指标计数器与首页性能指标（QPS/峰值/分位/失败/小时折线/实时序列/lifetime 累计），
  *       并同步清空 SQLite {@code statistics} 表——否则重启 seed 会把已清除的累计值"复活"。</li>

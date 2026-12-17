@@ -247,7 +247,7 @@
               清除统计数据
             </el-button>
             <div class="form-tip">
-              清除保存数据 = 解析日志（query_logs）+ 操作日志（audit_logs）+ 综合日志四表（error_logs / runtime_logs / slow_logs / ai_dga_logs 即错误·运行·慢·AI 疑似威胁）；清除统计数据 = statistics 表与内存计数。六张 SQLite 日志/统计表均有对应清理入口。
+              清除保存数据 = 解析日志（query_logs）+ 综合日志四表（error_logs / runtime_logs / slow_logs / ai_dga_logs 即错误·运行·慢·AI 疑似威胁）；关闭等保二级时同时清除操作日志（audit_logs）。合规开启后 audit_logs 受防删改保护，清空须到「综合日志 → 操作日志 → 清空操作日志（高危）」完成二次确认与双人审批。清除统计数据 = statistics 表与内存计数。
             </div>
           </el-form-item>
           <div class="form-tip notes">
@@ -1270,7 +1270,9 @@ async function confirmClear(kind) {
   try {
     await ElMessageBox.confirm(
       isLog
-        ? '将清空内存中的查询记录，并删除 SQLite 中的解析日志（query_logs）、操作日志（audit_logs）与综合日志四表（错误 error_logs / 运行 runtime_logs / 慢日志 slow_logs / AI 疑似威胁 ai_dga_logs），且不可恢复。确定继续？'
+        ? (basic.complianceLevel2
+            ? '合规已开启：将清空内存查询记录、SQLite 解析日志（query_logs）与综合日志四表（error_logs / runtime_logs / slow_logs / ai_dga_logs）；操作日志（audit_logs）受审计防删改保护不会被清除。清空审计日志请到「综合日志 → 操作日志 → 清空操作日志（高危）」。确定继续？'
+            : '将清空内存中的查询记录，并删除 SQLite 中的解析日志（query_logs）、操作日志（audit_logs）与综合日志四表（错误 error_logs / 运行 runtime_logs / 慢日志 slow_logs / AI 疑似威胁 ai_dga_logs），且不可恢复。确定继续？')
         : '将清零统计小时桶、累计计数与排行，重置仪表盘指标计数器，并清空 SQLite 统计数据（statistics）。确定继续？',
       '确认清除',
       { type: 'warning', confirmButtonText: '确定清除', cancelButtonText: '取消' }

@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -153,7 +154,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
         // 队列满时的降级落盘文件默认为数据库同目录 audit_fallback.log（绝不丢审计）
         this.auditLog = new AuditLogService(storage, auditLogDao,
                 AuditLogService.DEFAULT_QUEUE_CAPACITY, builder.auditDropListener,
-                resolveAuditFallbackFile(builder));
+                resolveAuditFallbackFile(builder), builder.complianceEnabledSupplier,
+                builder.loggingConfigSupplier, resolveAuditTrailFile(builder));
         this.errorLog = new ErrorLogService(storage, errorLogDao, logSettings,
                 builder.errorLogQueueCapacity);
         this.runtimeLog = new RuntimeLogService(storage, runtimeLogDao,
@@ -210,6 +212,18 @@ public final class SqlitePersistenceService implements AutoCloseable {
                 : parent.resolve("audit_fallback.log");
     }
 
+    /**
+     * 审计 append-only 留痕文件：默认与 SQLite 数据库同目录的
+     * {@code audit_trail.log}；仅在合规开启时写入。
+     */
+    private static Path resolveAuditTrailFile(Builder builder) {
+        if (builder.auditTrailFile != null) {
+            return builder.auditTrailFile;
+        }
+        Path parent = builder.dbFile.toAbsolutePath().getParent();
+        return parent == null ? Path.of("audit_trail.log") : parent.resolve("audit_trail.log");
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -243,8 +257,9 @@ public final class SqlitePersistenceService implements AutoCloseable {
         long auditCutoff = now - effectiveAuditLogRetentionMillis();
         int queryDeleted = storage.executeWrite(
                 connection -> queryLogDao.deleteBefore(connection, now - queryLogRetentionMillis));
-        int auditDeleted = storage.executeWrite(
-                connection -> auditLogDao.deleteBefore(connection, auditCutoff));
+        // P0-5：审计保留期裁剪后同步刷新链锚点，避免正常过期删除被误判为链断裂。
+        // DELETE 语句与每小时清理频率保持 P0-4 不变。
+        int auditDeleted = auditLog.pruneBefore(auditCutoff);
         int statsDeleted = storage.executeWrite(
                 connection -> statisticsDao.deleteBefore(connection, now - statisticsRetentionMillis));
         // 三类扩展日志沿用「解析日志保留时长」作为时间清理口径
@@ -305,13 +320,41 @@ public final class SqlitePersistenceService implements AutoCloseable {
     }
 
     /**
+     * 绑定/替换合规开关供应器（Web 管理面可在启动时对齐当前配置快照，避免嵌入装配漏传）。
+     */
+    public void setComplianceEnabledSupplier(BooleanSupplier supplier) {
+        auditLog.setComplianceEnabledSupplier(supplier);
+    }
+
+    /**
      * 清空操作日志（audit_logs 表 + 内存待落盘队列），管理端「清除保存数据」联动——
      * 与 query_logs 一并清除，使三张 SQLite 表都有明确的用户清理入口。
+     * 合规开启时由 {@link AuditLogService} 拦截，不删除 audit_logs。
      *
      * @throws SQLException 删除失败
      */
     public void clearAuditLogs() throws SQLException {
         auditLog.clearAll();
+    }
+
+    /**
+     * 等保二级审计高危清空（独立入口）：先写清空事件再删除其余审计记录，
+     * 清空事件自身保留并写入哈希链/append-only 文件。
+     *
+     * @param operator     操作人
+     * @param clientIp     操作 IP
+     * @param approver     审批人（必须与操作人不同）
+     * @param approvalTime 审批时间
+     * @param reason       清空原因
+     * @return 清空结果
+     * @throws SQLException 删除失败
+     */
+    public AuditLogService.ClearResult clearAuditLogsWithApproval(String operator, String clientIp,
+                                                                  String approver,
+                                                                  String approvalTime,
+                                                                  String reason)
+            throws SQLException {
+        return auditLog.clearWithAudit(operator, clientIp, approver, approvalTime, reason);
     }
 
     /**
@@ -702,6 +745,12 @@ public final class SqlitePersistenceService implements AutoCloseable {
         private long queryLogRetentionMillis = 7L * 24 * 3_600_000L;
         private long auditLogRetentionMillis = 90L * 24 * 3_600_000L;
         private LongSupplier auditLogRetentionMillisSupplier;
+        /** 等保二级合规开关供应器（默认关闭：保持历史行为）。 */
+        private BooleanSupplier complianceEnabledSupplier = () -> false;
+        /** 日志配置供应器（可选 syslog 转发目标）。 */
+        private Supplier<com.example.dns.config.DnsConfig.LoggingConfig> loggingConfigSupplier;
+        /** append-only 审计留痕文件（默认数据库同目录 audit_trail.log）。 */
+        private Path auditTrailFile;
         private int errorLogQueueCapacity = ErrorLogService.DEFAULT_QUEUE_CAPACITY;
         private int runtimeLogQueueCapacity = RuntimeLogService.DEFAULT_QUEUE_CAPACITY;
         private int slowLogQueueCapacity = SlowLogService.DEFAULT_QUEUE_CAPACITY;
@@ -764,6 +813,28 @@ public final class SqlitePersistenceService implements AutoCloseable {
          */
         public Builder auditLogRetentionMillisSupplier(LongSupplier value) {
             this.auditLogRetentionMillisSupplier = value;
+            return this;
+        }
+
+        /**
+         * 等保二级合规开关供应器：仅在 true 时启用哈希链、append-only 文件双写、
+         * syslog 转发与高危审计清空语义。默认 false（回归历史行为）。
+         */
+        public Builder complianceEnabledSupplier(BooleanSupplier value) {
+            this.complianceEnabledSupplier = value == null ? () -> false : value;
+            return this;
+        }
+
+        /** 日志配置供应器（读取可选的 auditSyslogHost/auditSyslogPort）。 */
+        public Builder loggingConfigSupplier(
+                Supplier<com.example.dns.config.DnsConfig.LoggingConfig> value) {
+            this.loggingConfigSupplier = value;
+            return this;
+        }
+
+        /** 测试/嵌入场景可指定 append-only 审计留痕文件路径。 */
+        public Builder auditTrailFile(Path value) {
+            this.auditTrailFile = value;
             return this;
         }
 

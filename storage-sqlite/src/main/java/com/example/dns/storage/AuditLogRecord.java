@@ -23,13 +23,17 @@ package com.example.dns.storage;
  * @param action           动作标识（英文常量，如 {@code LOGIN_SUCCESS}、{@code CONFIG_UPDATE}）
  * @param target           作用对象（如 {@code config.yaml}、{@code maintenance/clear-stats}），可为空串
  * @param details          附加描述（截断至多 512 字符防大 payload 撑爆库），可为空串
+ * @param prevHash         等保二级审计哈希链：前一条记录的哈希（旧/非合规记录为 null）
+ * @param hash             本条记录自身的 SHA-256（用于直接定位被篡改记录；旧/非合规为 null）
  */
 public record AuditLogRecord(long timestampEpochMs,
                              String username,
                              String clientIp,
                              String action,
                              String target,
-                             String details) {
+                             String details,
+                             String prevHash,
+                             String hash) {
 
     /** details 落库长度上限（字符）。 */
     public static final int MAX_DETAILS_LENGTH = 512;
@@ -42,6 +46,14 @@ public record AuditLogRecord(long timestampEpochMs,
         action = action == null ? "" : action.trim();
         target = target == null ? "" : target.trim();
         details = details == null ? "" : truncate(details, MAX_DETAILS_LENGTH);
+        prevHash = prevHash == null || prevHash.isBlank() ? null : prevHash.trim();
+        hash = hash == null || hash.isBlank() ? null : hash.trim();
+    }
+
+    /** 兼容旧 6 参构造器：无哈希链前驱（关闭合规时的历史行为）。 */
+    public AuditLogRecord(long timestampEpochMs, String username, String clientIp,
+                          String action, String target, String details) {
+        this(timestampEpochMs, username, clientIp, action, target, details, null, null);
     }
 
     /**
@@ -55,7 +67,19 @@ public record AuditLogRecord(long timestampEpochMs,
      */
     public AuditLogRecord(long timestampEpochMs, String username, String action,
                           String target, String details) {
-        this(timestampEpochMs, username, "", action, target, details);
+        this(timestampEpochMs, username, "", action, target, details, null, null);
+    }
+
+    /** 返回带指定前驱哈希的新记录（哈希链写入路径使用）。 */
+    public AuditLogRecord withPrevHash(String prevHashValue) {
+        return new AuditLogRecord(timestampEpochMs, username, clientIp, action, target, details,
+                prevHashValue, hash);
+    }
+
+    /** 返回带自身哈希的新记录（写入路径使用）。 */
+    public AuditLogRecord withHash(String hashValue) {
+        return new AuditLogRecord(timestampEpochMs, username, clientIp, action, target, details,
+                prevHash, hashValue);
     }
 
     private static String normalizeClientIp(String value) {

@@ -69,7 +69,11 @@ public final class SqliteStorage implements AutoCloseable {
                 cause_type TEXT NOT NULL DEFAULT ''
             )""";
 
-    /** 操作日志表：记录谁在什么时间、从哪里修改了什么配置/登录行为。 */
+    /**
+     * 操作日志表：记录谁在什么时间、从哪里修改了什么配置/登录行为。
+     * {@code prev_hash} 为等保二级审计防删改哈希链字段（旧库由 ensureColumn 幂等补列；
+     * 旧记录保持 NULL，不参与链校验，首条链记录的前驱为固定 GENESIS）。
+     */
     static final String DDL_AUDIT_LOGS = """
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,7 +82,22 @@ public final class SqliteStorage implements AutoCloseable {
                 client_ip TEXT NOT NULL DEFAULT '',
                 action TEXT NOT NULL,
                 target TEXT NOT NULL DEFAULT '',
-                details TEXT NOT NULL DEFAULT ''
+                details TEXT NOT NULL DEFAULT '',
+                prev_hash TEXT,
+                hash TEXT
+            )""";
+
+    /**
+     * 审计哈希链锚点（单行表）：first_id/first_hash 固定当前可校验链的起点，
+     * last_hash 固定链尾哈希。用于检测「修改/删除任意一条记录」（含尾条删除）与
+     * 保留期正常裁剪后的链起点迁移；仅在 compliance.level2Enabled=true 时更新。
+     */
+    static final String DDL_AUDIT_CHAIN_STATE = """
+            CREATE TABLE IF NOT EXISTS audit_chain_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                first_id INTEGER NOT NULL DEFAULT 0,
+                first_hash TEXT NOT NULL DEFAULT '',
+                last_hash TEXT NOT NULL DEFAULT ''
             )""";
 
     /** 错误日志表：系统异常、上游连接失败、解析报错等。 */
@@ -312,6 +331,7 @@ public final class SqliteStorage implements AutoCloseable {
             st.execute(DDL_STATISTICS);
             st.execute(DDL_QUERY_LOGS);
             st.execute(DDL_AUDIT_LOGS);
+            st.execute(DDL_AUDIT_CHAIN_STATE);
             st.execute(DDL_ERROR_LOGS);
             st.execute(DDL_RUNTIME_LOGS);
             st.execute(DDL_SLOW_LOGS);
@@ -335,6 +355,9 @@ public final class SqliteStorage implements AutoCloseable {
                     "INTEGER NOT NULL DEFAULT 0");
             // v1.1.0-Beta3 旧库迁移：audit_logs 缺少 client_ip 时补列（幂等）
             ensureColumn(st, "audit_logs", "client_ip", "TEXT NOT NULL DEFAULT ''");
+            // P0-5 审计防删改：旧库 audit_logs 缺少 prev_hash/hash 时补列（幂等，旧行保持 NULL）
+            ensureColumn(st, "audit_logs", "prev_hash", "TEXT");
+            ensureColumn(st, "audit_logs", "hash", "TEXT");
             // 查询日志原因来源判别列 cause_type：旧库 query_logs 缺该列时补列（幂等）。
             // 上一发布轮只改了 DDL_QUERY_LOGS 建表定义，但 CREATE TABLE IF NOT EXISTS
             // 对已存在的旧库不生效，导致 QueryLogDao SELECT cause_type 抛

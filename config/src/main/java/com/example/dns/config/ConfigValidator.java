@@ -595,7 +595,10 @@ public final class ConfigValidator {
             errors.add(new ConfigError("logging.statsRetentionHours",
                     "统计保存时长（小时）必须在 1-8760 之间，如 24=1天、168=7天"));
         }
-
+        // 审计 syslog 可选转发：仅在配置了 host 时校验端口（默认 514）
+        if (!logging.auditSyslogHost().isBlank()) {
+            validatePort("logging.auditSyslogPort", logging.auditSyslogPort(), false, errors);
+        }
     }
 
     private static void validateWeb(DnsConfig.WebConfig web, List<ConfigError> errors) {

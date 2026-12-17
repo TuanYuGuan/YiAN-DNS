@@ -145,6 +145,11 @@ public final class WebAdminServer implements AdminServer {
     public void start() throws IOException {
         DnsConfig.WebConfig webConfig = configManager.current().web();
         boolean level2Startup = configManager.current().compliance().level2Enabled();
+        // P0-5：确保嵌入式测试/装配也按当前配置快照启用审计防删改语义（生产装配同源）
+        if (sqlitePersistence != null) {
+            sqlitePersistence.setComplianceEnabledSupplier(
+                    () -> configManager.current().compliance().level2Enabled());
+        }
         InetSocketAddress effectiveBind = bindAddress;
         boolean builtInHttps = false;
         boolean proxyTls = false;

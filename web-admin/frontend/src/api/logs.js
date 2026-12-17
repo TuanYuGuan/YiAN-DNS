@@ -132,6 +132,22 @@ export function fetchLogSettings() {
   return request('/api/v1/logs/settings')
 }
 
+/** 审计哈希链完整性校验（合规开启时返回 intact/checked/brokenRecordId/message）。 */
+export function verifyAuditChain() {
+  return request('/api/v1/logs/audit/verify')
+}
+
+/**
+ * 审计日志高危清空（合规开启时可用）。
+ * 必须有二次确认 confirm=true 与双人审批 approver（不得与当前操作人相同）。
+ */
+export function clearAuditLog(body) {
+  return request('/api/v1/logs/audit/clear', {
+    method: 'POST',
+    body: JSON.stringify(body)
+  })
+}
+
 /**
  * 动态保存日志阈值（后端 AtomicReference 立即生效并写入 log-settings.properties）。
  *
