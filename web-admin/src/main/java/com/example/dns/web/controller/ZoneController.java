@@ -45,12 +45,18 @@ import org.xbill.DNS.Record;
 import org.xbill.DNS.TextParseException;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.BufferedOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -62,6 +68,8 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * 本地 Zone 管理接口（状态 / 上传 / 增删改）。
@@ -78,8 +86,11 @@ import java.util.stream.Stream;
  *   <li>{@code DELETE /api/v1/zones/{view}/{zoneName}/records?name=&amp;type=}</li>
  *   <li>{@code PUT  /api/v1/zones/{view}/{zoneName}/move}（Zone 跨视图移动）</li>
  *   <li>{@code POST /api/v1/zones/views}（新建网段视图）</li>
- *   <li>{@code DELETE /api/v1/zones/views/{view}}（删除视图下所有 Zone）</li>
- * </ul>
+     *   <li>{@code DELETE /api/v1/zones/views/{view}}（删除视图下所有 Zone）</li>
+     *   <li>{@code GET /api/v1/zones/export/{view}/{zoneName}}（导出单 Zone .zone，只读）</li>
+     *   <li>{@code GET /api/v1/zones/export/{view}}（导出该视图全部 Zone zip，只读）</li>
+     *   <li>{@code GET /api/v1/zones/export}（导出全部视图 zip，只读；{@code ?view=} 与模板形式等价）</li>
+     * </ul>
  *
  * <p><b>并发防护：</b>所有写操作（上传、新建/删除区、增删记录、建/删视图）共用
  * 一个 {@link ReentrantLock}，锁只覆盖文件 IO 与 {@link ZoneManager#reload()}；
@@ -95,6 +106,9 @@ public final class ZoneController {
     public static final int OS_MAX_FILE_NAME_BYTES = 255;
     /** Zone 写锁超时秒数：持锁线程磁盘 I/O 卡死时快速失败降级 503，防管理面假死。 */
     private static final long WRITE_LOCK_TIMEOUT_SECONDS = 3;
+    /** zip 导出文件名时间戳段（本地时间）：{@code zones-<view|all>-<yyyyMMddHHmmss>.zip}。 */
+    private static final DateTimeFormatter EXPORT_STAMP_FORMAT =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
     private final ZoneManager zoneManager;
     private final ReentrantLock writeLock;
@@ -139,6 +153,14 @@ public final class ZoneController {
     public void register(HttpRouter router) {
         router.res("GET", "/api/v1/zones/status", Resource.ZONE, this::status);
         router.res("POST", "/api/v1/zones/upload", Resource.ZONE, this::upload);
+        // 导出（只读）：GET 自动落 ZONE/READ，无权限由路由层统一 403。
+        // 模板顺序关键：/zones/export/{...} 必须先于 /zones/{view}/{zoneName} 系列注册——
+        // 模板列表按注册顺序扫描，置后会先命中 {view}/{zoneName} 占位段。
+        router.resTemplate("GET", "/api/v1/zones/export/{view}/{zoneName}", Resource.ZONE,
+                this::exportZone);
+        router.resTemplate("GET", "/api/v1/zones/export/{view}", Resource.ZONE,
+                this::exportViewZones);
+        router.res("GET", "/api/v1/zones/export", Resource.ZONE, this::exportAllZones);
         router.res("POST", "/api/v1/zones", Resource.ZONE, this::createZone);
         router.res("POST", "/api/v1/zones/views", Resource.ZONE, this::createView);
         // 具体路径先注册，避免 /zones/{view}/{zoneName} 吞掉 /zones/views/{view}
@@ -226,6 +248,215 @@ public final class ZoneController {
         // 等保审计：Zone 文件导入是全量覆盖写，必须留痕
         audit(exchange, view + "/" + fileName,
                 "Zone: " + fileName + ", Action: upload, View: " + view);
+    }
+
+    // ==================== Zone 导出（只读） ====================
+
+    /**
+     * 导出单个 Zone：{@code GET /api/v1/zones/export/{view}/{zoneName}} → {@code <zoneName>.zone} 原始字节。
+     *
+     * <p><b>只读红线：</b>直接透读磁盘原文件——不写文件、不加写锁、不 {@code reload()}、不改快照；
+     * view/zoneName 走与导入完全相同的校验链（{@link #normalizeView} +
+     * {@link ZoneFileEditor#normalizeZoneName} + {@link #zoneFile} 白名单规范化），目录穿越在进入
+     * handler 前即被路由/校验拒绝，绝不把外部参数拼接成路径。</p>
+     *
+     * <p><b>格式一致性（金标准）：</b>导入端落盘的是 multipart 原始字节，本端点导出磁盘原始字节，
+     * 二者对同一文件互为恒等——导出的 {@code .zone} 可直接经
+     * {@code POST /api/v1/zones/upload} 无损回读还原（不做任何再序列化，避免格式漂移）。</p>
+     *
+     * <p><b>流式（审核④）：</b>{@code sendResponseHeaders(200, 0)} chunked 输出而非
+     * {@code Files.size} 预置 Content-Length——导出全程无并发写防护（只读不占锁），若表头声明长度后
+     * 文件被写方修改会造成失配，chunked 从根上规避；{@code transferTo} 分块拷贝，大 Zone 不整读驻内存。</p>
+     */
+    private void exportZone(HttpExchange exchange, Map<String, String> params) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        String zoneName;
+        Path file;
+        try {
+            view = normalizeView(params.get("view"));
+            zoneName = ZoneFileEditor.normalizeZoneName(params.get("zoneName"));
+            if (zoneName.length() + ZONE_SUFFIX.length() > OS_MAX_FILE_NAME_BYTES) {
+                throw new IllegalArgumentException("Zone 名称过长");
+            }
+            file = zoneFile(view, zoneName);
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_ZONE", e.getMessage());
+            return;
+        }
+        if (!Files.isRegularFile(file)) {
+            respondError(exchange, 404, "ZONE_NOT_FOUND", "Zone 不存在: " + zoneName);
+            return;
+        }
+        // 等保审计：先记录敏感读取意图（导出中途 IO 失败也已留痕），再流式写体
+        auditExport(exchange, view + "/" + zoneName, "Zone: " + zoneName
+                + ", Action: export, View: " + view + ", Scope: single");
+        exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+        exchange.getResponseHeaders().set("Content-Disposition",
+                "attachment; filename=\"" + zoneName + ZONE_SUFFIX + "\"");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        try {
+            exchange.sendResponseHeaders(200, 0);          // chunked：无长度失配窗口
+            try (InputStream in = Files.newInputStream(file);
+                 OutputStream out = exchange.getResponseBody()) {
+                in.transferTo(out);                        // 流式：不整读 Zone 进内存
+            }
+        } catch (IOException e) {
+            // 响应头已发出无法再改状态码：截断流即失败信号；
+            // 绝不把异常抛回 dispatch 触发 500 兜底重复发头
+            System.err.println("[WARN] Zone 导出流式输出失败: " + view + "/" + zoneName);
+        }
+    }
+
+    /**
+     * 导出指定视图全部 Zone：{@code GET /api/v1/zones/export/{view}} →
+     * {@code zones-<view>-<yyyyMMddHHmmss>.zip}。
+     *
+     * <p><b>双写法语义（审核②③）：</b>本模板形式与 {@code GET /api/v1/zones/export?view=<view>}
+     * 的 query 形式<b>语义完全一致</b>——都表示“按该视图导出全部 Zone”，内部共用
+     * {@link #exportScopedZip(String)}；query 形式只是精确路由
+     * {@code /api/v1/zones/export} 上 {@code view} 参数非空时的取值过滤入口，
+     * 两种写法结果一致（zip 时间戳除外），由 {@code ZoneExportTest.exportQuery形式与模板形式结果一致} 锁定，
+     * 勿在后续维护中给两者分叉出不同行为。</p>
+     */
+    private void exportViewZones(HttpExchange exchange, Map<String, String> params) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view;
+        try {
+            view = normalizeView(params.get("view"));
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_VIEW", e.getMessage());
+            return;
+        }
+        exportScopedZip(exchange, view);
+    }
+
+    /**
+     * 导出全部视图：{@code GET /api/v1/zones/export} → {@code zones-all-<yyyyMMddHHmmss>.zip}；
+     * 带非空 {@code ?view=} 时与 {@link #exportViewZones} 等价（双写法说明见其 Javadoc）。
+     */
+    private void exportAllZones(HttpExchange exchange, Map<String, String> query) throws IOException {
+        if (!ensureEnabled(exchange)) {
+            return;
+        }
+        String view = null;
+        try {
+            String raw = query.get("view");
+            if (raw != null && !raw.isBlank()) {
+                view = normalizeView(raw);
+            }
+        } catch (IllegalArgumentException e) {
+            respondError(exchange, 400, "INVALID_VIEW", e.getMessage());
+            return;
+        }
+        exportScopedZip(exchange, view);
+    }
+
+    /**
+     * 流式打包 zip：{@code onlyView==null} 打包全部合法视图，否则仅打包该视图。
+     * 条目固定两层 {@code <view>/<zoneName>.zone}，与磁盘 {@code data/zones/} 布局同构——
+     * 整包解压回 zones 根目录即原样还原，任一文件也可直接走 {@code upload} 导入。
+     *
+     * <p><b>安全与只读：</b>目录枚举白名单仅收录 {@code default} 与 {@code ViewDirectoryName.parse}
+     * 可解析的 v4_/v6_ 目录（杂目录、软链目录不进包）；条目名 100% 由磁盘路径拼接，不含任何
+     * 用户输入（无目录穿越面）；全程仅 {@code Files.newInputStream}——不写盘、不加写锁、
+     * 不 {@code reload()}、不改快照。文件清单驻留内存的只有路径（数量有限），内容逐条目
+     * 8 KiB 缓冲刷进响应流（chunked），整包不驻留内存。</p>
+     *
+     * @param onlyView 限定视图（{@code normalizeView} 已校验）；null 表示全部合法视图
+     */
+    private void exportScopedZip(HttpExchange exchange, String onlyView) throws IOException {
+        Path root = zonesRoot();
+        List<Path> viewDirs = new ArrayList<>();
+        // zones 根目录缺失（从未导入过 Zone 的部署，.128 实测暴露）：按“无可导出视图”处理——
+        // 全量导出返回 200 空 zip；指定视图走下方统一 404 VIEW_NOT_FOUND 分支。
+        // 目录缺失不是 IO 故障，绝不因缺目录 500 EXPORT_FAILED。
+        if (Files.isDirectory(root)) {
+            try (Stream<Path> stream = Files.list(root)) {
+                stream.filter(Files::isDirectory)
+                        .map(path -> path.getFileName().toString())
+                        .filter(name -> ViewDirectoryName.DEFAULT.equalsIgnoreCase(name)
+                                || ViewDirectoryName.parse(name) != null)
+                        .filter(name -> onlyView == null || name.equalsIgnoreCase(onlyView))
+                        .sorted()
+                        .map(root::resolve)
+                        .forEach(viewDirs::add);
+            } catch (IOException e) {
+                respondError(exchange, 500, "EXPORT_FAILED", ioFailure("读取视图目录", e));
+                return;
+            }
+        }
+        if (onlyView != null && viewDirs.isEmpty()) {
+            respondError(exchange, 404, "VIEW_NOT_FOUND", "视图不存在: " + onlyView);
+            return;
+        }
+        record Entry(String name, Path file) {
+        }
+        List<Entry> entries = new ArrayList<>();
+        for (Path dir : viewDirs) {
+            String viewName = dir.getFileName().toString();
+            try (Stream<Path> files = Files.list(dir)) {
+                files.filter(Files::isRegularFile)
+                        .filter(p -> p.getFileName().toString()
+                                .toLowerCase(Locale.ROOT).endsWith(ZONE_SUFFIX))
+                        .sorted()
+                        .forEach(p -> entries.add(
+                                new Entry(viewName + "/" + p.getFileName().toString(), p)));
+            } catch (IOException e) {
+                System.err.println("[WARN] 导出跳过视图目录: " + viewName);
+            }
+        }
+        String scope = onlyView == null ? "ALL" : onlyView;
+        String filename = (onlyView == null ? "zones-all" : "zones-" + onlyView)
+                + "-" + LocalDateTime.now().format(EXPORT_STAMP_FORMAT) + ".zip";
+        // 等保审计：批量导出是敏感数据读取，先记录操作人/范围/区数，再流式写包
+        auditExport(exchange, scope, "Zone: *, Action: export, View: " + scope
+                + ", Scope: " + (onlyView == null ? "all" : "view")
+                + ", ZoneCount: " + entries.size());
+        exchange.getResponseHeaders().set("Content-Type", "application/zip");
+        exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        try {
+            exchange.sendResponseHeaders(200, 0);          // chunked：打包完成前长度未知
+            try (OutputStream raw = exchange.getResponseBody();
+                 BufferedOutputStream buffered = new BufferedOutputStream(raw, 8192);
+                 ZipOutputStream zip = new ZipOutputStream(buffered, StandardCharsets.UTF_8)) {
+                byte[] buffer = new byte[8192];
+                for (Entry entry : entries) {
+                    zip.putNextEntry(new ZipEntry(entry.name()));
+                    try (InputStream in = Files.newInputStream(entry.file())) {
+                        int n;
+                        while ((n = in.read(buffer)) > 0) {   // 流式：单区不整读进内存
+                            zip.write(buffer, 0, n);
+                        }
+                    } catch (IOException e) {
+                        System.err.println("[WARN] 导出跳过条目: " + entry.name());
+                    }
+                    zip.closeEntry();
+                }
+            }   // ZipOutputStream 关闭时写中央目录并结束 chunked 响应
+        } catch (IOException e) {
+            System.err.println("[WARN] Zone zip 导出流式输出失败: " + scope);
+        }
+    }
+
+    /**
+     * ZONE_EXPORT 审计（区别于 ZONE_UPDATE：导出是只读敏感操作，单独 action 便于
+     * 追溯“谁导走了 Zone 数据”）：{@code user=Bearer 反解用户名, clientIp=来源 IP,
+     * target=视图或 view/zone, details=范围+区数}；时间戳由 {@code AuditLogService} 统一落。
+     * 合规未启用（{@code auditLog==null}，未接 SQLite 持久化）自然跳过，口径与
+     * {@link #audit} 一致；非阻塞 offer，绝不拖慢下载响应。
+     */
+    private void auditExport(HttpExchange exchange, String target, String details) {
+        if (auditLog == null) {
+            return;
+        }
+        auditLog.record(resolveUsername(exchange), SecurityAuditFilter.clientIpOf(exchange),
+                "ZONE_EXPORT", target, details);
     }
 
     private void createZone(HttpExchange exchange, Map<String, String> query) throws IOException {

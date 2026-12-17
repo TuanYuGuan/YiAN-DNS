@@ -6,6 +6,11 @@
         <el-tag :type="status.watcherActive ? 'success' : 'info'" size="small">
           {{ status.watcherActive ? '热更新已启用' : '热更新未启用' }}
         </el-tag>
+        <el-button size="small" :loading="exporting" :disabled="!canRead('zone')"
+                   @click="doExportAll">
+          <el-icon><Download /></el-icon>
+          导出全部
+        </el-button>
         <el-button size="small" :loading="loading" @click="load">
           <el-icon><Refresh /></el-icon>
           刷新
@@ -30,6 +35,11 @@
           </el-button>
           <el-button type="danger" plain :disabled="!selectedZone" @click="removeSelectedZone">
             删除当前 Zone
+          </el-button>
+          <el-button type="success" plain :loading="exporting"
+                     :disabled="!selectedZone || exporting || !canRead('zone')"
+                     @click="doExportCurrentZone">
+            导出当前 Zone
           </el-button>
         </div>
         <div class="zone-summary">所有视图中的正向权威区：{{ forwardZones.length }} 个</div>
@@ -74,6 +84,11 @@
           </el-button>
           <el-button type="danger" plain :disabled="!selectedZone" @click="removeSelectedZone">
             删除当前 Zone
+          </el-button>
+          <el-button type="success" plain :loading="exporting"
+                     :disabled="!selectedZone || exporting || !canRead('zone')"
+                     @click="doExportCurrentZone">
+            导出当前 Zone
           </el-button>
         </div>
         <div class="zone-summary">in-addr.arpa / ip6.arpa 反向权威区：{{ reverseZones.length }} 个</div>
@@ -132,12 +147,15 @@
             <template #default="{ row }">{{ row.zones.length }}</template>
           </el-table-column>
           <el-table-column prop="records" label="记录数" width="100" align="center" />
-          <el-table-column label="操作" width="480" align="center">
+          <el-table-column label="操作" width="590" align="center">
             <template #default="{ row }">
               <el-button link type="primary" @click="openCreateZone('FORWARD', row.id)">
                 新建 Zone
               </el-button>
               <el-button link type="primary" @click="renameView(row)">重命名</el-button>
+              <el-button link type="success" :loading="exporting"
+                         :disabled="exporting || !canRead('zone')"
+                         @click="doExportView(row.id)">导出此视图</el-button>
               <el-tooltip :disabled="row.id !== 'default'"
                           content="默认基线视图不可被整体删除" placement="top">
                 <span class="zone-action-wrap">
@@ -342,9 +360,9 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, inject, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, UploadFilled } from '@element-plus/icons-vue'
+import { Download, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import {
   addZoneRecord,
   createZone,
@@ -352,13 +370,29 @@ import {
   deleteZone,
   deleteZoneRecord,
   deleteZoneViewZones,
+  exportAllZones,
+  exportViewZones,
+  exportZoneFile,
   fetchZoneRecords,
   fetchZoneStatus,
   moveZone,
   renameZoneView,
+  saveBlob,
   updateZoneRecord,
   uploadZoneFile
 } from '../api/zones.js'
+
+/**
+ * Zone 资源面只读判定（与 SettingsPanel 同口径）：Dashboard provide 的
+ * permissions；未下发权限视为不拦截（向后兼容）。前端禁用仅是体验优化，
+ * 后端 GET 导出始终独立校验 ZONE/READ，越权 403。
+ */
+const permissions = inject('permissions', ref({}))
+function canRead(resource) {
+  const p = permissions.value && permissions.value[resource]
+  if (!p) return true
+  return p === 'READ' || p === 'WRITE' || p === 'EXECUTE'
+}
 
 const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'PTR', 'TXT', 'MX']
 
@@ -366,6 +400,8 @@ const activeTab = ref('forward')
 const loading = ref(false)
 const recordsLoading = ref(false)
 const uploading = ref(false)
+/** 导出并发锁：进行中禁用全部导出按钮，防重复点击下载（审核体验项）。 */
+const exporting = ref(false)
 const uploadView = ref('default')
 const fileList = ref([])
 const selectedFile = ref(null)
@@ -974,6 +1010,50 @@ async function submitUpload() {
   }
 }
 
+// ==================== Zone 导出（只读下载） ====================
+
+/**
+ * 统一导出封装：单并发防重复点击；无 ZONE 读权限先行拦截（后端独立 403 兜底）；
+ * filename 一律取后端 Content-Disposition（审核意见①统一口径，前端不拼时间戳）。
+ */
+async function withExport(task) {
+  if (exporting.value) return
+  if (!canRead('zone')) {
+    ElMessage.warning('无「本地 Zone 区」读权限')
+    return
+  }
+  exporting.value = true
+  try {
+    const { blob, filename } = await task()
+    saveBlob(blob, filename)
+    ElMessage.success('已导出 ' + filename)
+  } catch (e) {
+    ElMessage.error(e.message || '导出失败')
+  } finally {
+    exporting.value = false
+  }
+}
+
+/** 导出全部视图（zip，保留 `<view>/<zoneName>.zone` 目录结构）。 */
+function doExportAll() {
+  return withExport(() => exportAllZones())
+}
+
+/** 导出当前 Tab 选中的 Zone（单 `.zone` 文件，可直接回导入页还原）。 */
+function doExportCurrentZone() {
+  const zone = selectedZone.value
+  if (!zone) {
+    ElMessage.warning('请先选择 Zone')
+    return Promise.resolve()
+  }
+  return withExport(() => exportZoneFile(zone.view, zone.name))
+}
+
+/** 导出该视图全部 Zone（Tab3 行操作，zip）。 */
+function doExportView(viewId) {
+  return withExport(() => exportViewZones(viewId))
+}
+
 onMounted(load)
 </script>
 
@@ -1009,8 +1089,11 @@ onMounted(load)
 .zone-toolbar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
+  /* 首选平铺：不换行，宽度不够时由下拉框压缩让位（按钮永不压缩，与下拉同基线一行） */
+  flex-wrap: nowrap;
+  /* 极窄屏兜底：仍放不下时横向滚动，绝不折行导致工具栏高度翻倍 */
+  overflow-x: auto;
   margin-bottom: 12px;
   padding: 12px 14px;
   background: #f8fafc;
@@ -1022,7 +1105,20 @@ onMounted(load)
   margin-bottom: 0;
 }
 .zone-select {
+  /* 宽屏保持 320px；flex-shrink 允许在窄容器压缩至 min-width，给右侧 5 个按钮腾位 */
   width: 320px;
+  flex: 0 1 auto;
+  min-width: 140px;
+}
+/* 按钮固定不压缩不换行：文字不被挤扁，保证 5 个按钮始终与下拉同一水平线 */
+.zone-toolbar :deep(.el-button) {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+/* Element Plus 相邻按钮默认 margin-left:12px，会与 flex gap 叠加成「忽宽忽窄」；
+   归零后间距统一由 .zone-toolbar 的 gap:8px 控制（下拉↔首按钮、按钮↔按钮均 8px） */
+.zone-toolbar :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 .zone-summary {
   margin-bottom: 10px;

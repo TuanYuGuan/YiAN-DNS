@@ -1,4 +1,4 @@
-import { request } from './http.js'
+import { request, requestDownload } from './http.js'
 
 /** 本地 Zone 状态：视图、区列表与热更新状态。 */
 export function fetchZoneStatus() {
@@ -134,4 +134,45 @@ export function uploadZoneFile(file, view = 'default') {
     method: 'POST',
     body: form
   })
+}
+// ==================== Zone 导出（只读，blob 下载） ====================
+
+/**
+ * 导出单个 Zone（BIND .zone 原始字节，可直接回传 uploadZoneFile 无损还原）。
+ *
+ * @returns {Promise<{blob: Blob, filename: string}>} filename 取自后端
+ *          Content-Disposition（`<zoneName>.zone`），前端不本地拼名（审核意见①）
+ */
+export function exportZoneFile(view, zoneName) {
+  return requestDownload(
+    '/api/v1/zones/export/' + encodeURIComponent(view) + '/' + encodeURIComponent(zoneName),
+    zoneName + '.zone'
+  )
+}
+
+/**
+ * 导出某视图全部 Zone（zip，条目 `<view>/<zoneName>.zone`）。
+ *
+ * @param {string} view default 或 v4_/v6_ 视图目录名，例如 192.168.1.0/24 对应 v4_192.168.1.0_24
+ */
+export function exportViewZones(view) {
+  return requestDownload('/api/v1/zones/export/' + encodeURIComponent(view),
+    'zones-' + view + '.zip')
+}
+
+/** 导出全部视图（zip，保留 `<view>/<zoneName>.zone` 分层，解压回 zones 根即还原）。 */
+export function exportAllZones() {
+  return requestDownload('/api/v1/zones/export', 'zones-all.zip')
+}
+
+/** 触发浏览器保存 Blob（用完立即 revokeObjectURL，防内存泄漏）。 */
+export function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }
