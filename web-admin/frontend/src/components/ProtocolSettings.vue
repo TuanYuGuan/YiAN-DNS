@@ -4,6 +4,13 @@
       <el-switch v-model="protocol.recursionEnabled" />
       <span class="time-hint">关闭后仅响应本地 Zone 权威解析，外部域名查询返回 REFUSED（RA=0）</span>
     </el-form-item>
+    <el-form-item v-if="complianceEnabled" label="递归 ACL">
+      <el-input v-model="protocol.allowRecursionText" type="textarea" :rows="3"
+                placeholder="192.168.0.0/16&#10;10.0.0.0/8&#10;127.0.0.0/8" />
+      <div class="time-hint">
+        等保二级开启时仅允许这些来源递归；留空=全部拒绝（未授权即拒绝）。每行一个 CIDR，也支持逗号分隔。
+      </div>
+    </el-form-item>
     <el-form-item label="UDP-DNS">
       <el-switch v-model="protocol.udpEnabled" />
       <span class="protocol-port">端口</span>
@@ -80,7 +87,8 @@
 <script setup>
 const props = defineProps({
   protocol: { type: Object, required: true },
-  saving: { type: Boolean, default: false }
+  saving: { type: Boolean, default: false },
+  complianceEnabled: { type: Boolean, default: false }
 })
 const emit = defineEmits(['save', 'reset', 'generate-psk'])
 </script>

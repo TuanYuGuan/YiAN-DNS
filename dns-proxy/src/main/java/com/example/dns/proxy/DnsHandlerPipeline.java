@@ -27,6 +27,7 @@ import com.example.dns.filter.FilterActionType;
 import com.example.dns.filter.FilterEngine;
 import com.example.dns.filter.FilterResult;
 import com.example.dns.filter.FilterStage;
+import com.example.dns.filter.client.ClientMatcher;
 import com.example.dns.logging.QueryLogEntry;
 import com.example.dns.logging.QueryLogWriter;
 import com.example.dns.metrics.MetricsRegistry;
@@ -63,6 +64,8 @@ public final class DnsHandlerPipeline {
     static final String ATTR_FILTER_BLOCKED = "querylog.filterBlocked";
     /** 标记本轮已跟随过 CNAME 重写目标，防止目标再次命中重写规则造成递归。 */
     static final String ATTR_CNAME_FOLLOWED = "querylog.cnameFollowed";
+    /** P0-6：本轮递归 ACL 拒绝标记，{@link #finish} 据此把 RA 校准为 0。 */
+    static final String ATTR_RECURSION_ACL_DENIED = "querylog.recursionAclDenied";
 
     private final FilterEngine filterEngine;
     private volatile DnsCache cache;
@@ -100,6 +103,10 @@ public final class DnsHandlerPipeline {
      * volatile 保证 Web 管理端热更新后的立即可见性。
      */
     private volatile boolean recursionEnabled = true;
+    /** P0-6：合规递归 ACL 是否启用（仅 level2Enabled=true 时由网关置 true）。 */
+    private volatile boolean recursionAclEnabled;
+    /** P0-6：allowRecursion CIDR 匹配器；空配置时为 null（合规开启时按全部拒绝）。 */
+    private volatile ClientMatcher recursionAcl;
 
     public DnsHandlerPipeline(
             FilterEngine filterEngine,
@@ -185,6 +192,33 @@ public final class DnsHandlerPipeline {
     }
 
     /**
+     * P0-6 等保二级递归 ACL：由网关在启动/合规或 server 配置热更新时调用。
+     *
+     * @param enabled 仅 {@code compliance.level2Enabled=true} 时为 true
+     * @param acl     allowRecursion 的 CIDR 匹配器；null 表示白名单为空（合规开启时全部拒绝）
+     */
+    public void setRecursionAcl(boolean enabled, ClientMatcher acl) {
+        this.recursionAclEnabled = enabled;
+        this.recursionAcl = acl;
+    }
+
+    /**
+     * 判断当前查询是否允许递归。调用位置为 {@link #resolveTrusted} 的递归判定之前，
+     * 每次非 Zone 查询最多执行一次 CIDR 匹配；{@code recursionEnabled=false} 时短路，
+     * 不进行任何 ACL 匹配（全局关闭优先）。
+     */
+    private boolean recursionAllowed(DnsRequest request) {
+        if (!recursionEnabled) {
+            return false;
+        }
+        if (!recursionAclEnabled) {
+            return true;
+        }
+        ClientMatcher acl = recursionAcl;
+        return acl != null && acl.matches(request.clientAddress());
+    }
+
+    /**
      * 注入域名分流匹配树供应器（阶段二受信路由短路）：命中分流的未知流量直连指定上游、
      * 跳过 AI 检测。传 null 表示不做分流预判（仍由转发器内部完成实际分流）。
      */
@@ -224,8 +258,11 @@ public final class DnsHandlerPipeline {
             }
             metrics.incrementCounter("dns.query.zone.miss");
         }
-        // 递归关闭时缓存内容全部来自上游转发，不属于权威数据，不再对外服务
-        DnsResponse cached = cache != null && recursionEnabled ? cache.get(cacheKey) : null;
+        // P0-6 唯一热路径插入点：递归判定前至多一次 CIDR 匹配（合规关闭时短路，不匹配）。
+        // 必须在缓存读取前判定，否则未授权客户端可能通过缓存命中绕过 ACL。
+        boolean recursionAllowed = recursionAllowed(request);
+        // 递归关闭/ACL 未授权时，缓存内容全部来自上游转发，不属于权威数据，不再对外服务
+        DnsResponse cached = cache != null && recursionAllowed ? cache.get(cacheKey) : null;
         if (cached != null) {
             metrics.incrementCounter("dns.query.cache.hit");
             DnsResponse hit = new DnsResponse(request.id(), cached.rcode(), cached.answers(),
@@ -234,6 +271,13 @@ public final class DnsHandlerPipeline {
             return CompletableFuture.completedFuture(finish(exchange, request, hit, start));
         }
         if (!recursionEnabled) {
+            return CompletableFuture.completedFuture(
+                    finish(exchange, request,
+                            DnsResponse.error(request.id(), DnsErrorCode.REFUSED), start));
+        }
+        if (!recursionAllowed) {
+            metrics.incrementCounter("dns.query.recursion.refused");
+            exchange.attribute(ATTR_RECURSION_ACL_DENIED, true);
             return CompletableFuture.completedFuture(
                     finish(exchange, request,
                             DnsResponse.error(request.id(), DnsErrorCode.REFUSED), start));
@@ -523,7 +567,8 @@ public final class DnsHandlerPipeline {
             metrics.incrementCounter("dns.protocol", name);
         }
         boolean authoritative = response.authoritative();
-        boolean recursionAvailable = !authoritative && recursionEnabled;
+        boolean aclDenied = Boolean.TRUE.equals(exchange.attribute(ATTR_RECURSION_ACL_DENIED));
+        boolean recursionAvailable = !authoritative && recursionEnabled && !aclDenied;
         DnsResponse enriched = new DnsResponse(
                 response.requestId(), response.rcode(), response.answers(),
                 response.fromCache(), response.upstreamAddress(), elapsed,

@@ -21,6 +21,7 @@ import com.example.dns.core.codec.DnsjavaCodec;
 import com.example.dns.core.codec.DnsQueryBuilder;
 import com.example.dns.core.exchange.DnsExchange;
 import com.example.dns.core.response.ResponseFactory;
+import com.example.dns.filter.client.ClientMatcher;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import org.junit.jupiter.api.Test;
 import org.xbill.DNS.Flags;
@@ -52,13 +53,17 @@ class DnsHandlerPipelineRecursionTest {
     private static final String EXTERNAL_QNAME = "www.google.com";
 
     private static DnsRequest request(String qname) {
+        return request(qname, "192.168.1.5");
+    }
+
+    private static DnsRequest request(String qname, String clientAddress) {
         byte[] query = DnsQueryBuilder.build(qname, RecordType.A);
-        return new DnsRequest("7", "192.168.1.5", qname + ".",
+        return new DnsRequest("7", clientAddress, qname + ".",
                 RecordType.A, true, System.currentTimeMillis(), query);
     }
 
     private static DnsExchange exchange(DnsRequest request) {
-        return new DnsExchange(request, new InetSocketAddress("192.168.1.5", 5353));
+        return new DnsExchange(request, new InetSocketAddress(request.clientAddress(), 5353));
     }
 
     private static DnsHandlerPipeline pipeline(DnsResponse upstreamResponse,
@@ -243,5 +248,147 @@ class DnsHandlerPipelineRecursionTest {
         assertEquals(DnsErrorCode.REFUSED, after.rcode(),
                 "缓存中的上游数据不属于权威数据，关闭递归后必须拒绝");
         assertFalse(after.recursionAvailable());
+    }
+
+    // P0-6：合规开启且源 IP 命中 allowRecursion → 允许正常递归
+    @Test
+    void aclAllowsAuthorizedSource() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(null, null,
+                request -> {
+                    upstreamCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(
+                            ResponseFactory.noerror("7",
+                                    ResponseFactory.a(EXTERNAL_QNAME, 60, "8.8.8.8")));
+                },
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+        pipeline.setRecursionEnabled(true);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(true, ClientMatcher.of("192.168.0.0/16"));
+
+        DnsResponse response = pipeline.handle(
+                        exchange(request(EXTERNAL_QNAME, "192.168.1.5")))
+                .toCompletableFuture().join();
+
+        assertEquals(1, upstreamCalls.get(), "命中 ACL 必须允许递归");
+        assertEquals(DnsErrorCode.NOERROR, response.rcode());
+        assertTrue(response.recursionAvailable());
+    }
+
+    // P0-6：合规开启且源 IP 未命中 allowRecursion → REFUSED，上游零调用
+    @Test
+    void aclDeniesUnauthorizedSource() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(null, null,
+                request -> {
+                    upstreamCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(
+                            ResponseFactory.noerror("7",
+                                    ResponseFactory.a(EXTERNAL_QNAME, 60, "8.8.8.8")));
+                },
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+        pipeline.setRecursionEnabled(true);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(true, ClientMatcher.of("192.168.0.0/16"));
+
+        DnsResponse response = pipeline.handle(
+                        exchange(request(EXTERNAL_QNAME, "10.0.0.1")))
+                .toCompletableFuture().join();
+
+        assertEquals(0, upstreamCalls.get(), "未命中 ACL 不得进入上游");
+        assertEquals(DnsErrorCode.REFUSED, response.rcode());
+        assertFalse(response.recursionAvailable());
+    }
+
+    // P0-6：合规开启但 allowRecursion 为空 → 全部拒绝
+    @Test
+    void emptyAclDeniesAllWhenCompliant() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(null, null,
+                request -> {
+                    upstreamCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(
+                            ResponseFactory.noerror("7",
+                                    ResponseFactory.a(EXTERNAL_QNAME, 60, "8.8.8.8")));
+                },
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+        pipeline.setRecursionEnabled(true);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(true, null);
+
+        DnsResponse response = pipeline.handle(exchange(request(EXTERNAL_QNAME)))
+                .toCompletableFuture().join();
+
+        assertEquals(0, upstreamCalls.get(), "空 ACL 必须全部拒绝");
+        assertEquals(DnsErrorCode.REFUSED, response.rcode());
+    }
+
+    // P0-6：合规关闭时 ACL 不生效，即使配置了不匹配网段也允许所有源 IP 递归
+    @Test
+    void aclIgnoredWhenComplianceOff() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(null, null,
+                request -> {
+                    upstreamCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(
+                            ResponseFactory.noerror("7",
+                                    ResponseFactory.a(EXTERNAL_QNAME, 60, "8.8.8.8")));
+                },
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+        pipeline.setRecursionEnabled(true);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(false, ClientMatcher.of("192.168.0.0/16"));
+
+        DnsResponse response = pipeline.handle(
+                        exchange(request(EXTERNAL_QNAME, "10.0.0.1")))
+                .toCompletableFuture().join();
+
+        assertEquals(1, upstreamCalls.get(), "合规关闭时 ACL 不得生效");
+        assertEquals(DnsErrorCode.NOERROR, response.rcode());
+        assertTrue(response.recursionAvailable());
+    }
+
+    // P0-6：recursionEnabled=false 优先于 ACL，即使命中 allowRecursion 也拒绝
+    @Test
+    void globalRecursionDisabledWinsOverAcl() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = new DnsHandlerPipeline(null, null,
+                request -> {
+                    upstreamCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(
+                            ResponseFactory.noerror("7",
+                                    ResponseFactory.a(EXTERNAL_QNAME, 60, "8.8.8.8")));
+                },
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+        pipeline.setRecursionEnabled(false);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(true, ClientMatcher.of("192.168.0.0/16"));
+
+        DnsResponse response = pipeline.handle(exchange(request(EXTERNAL_QNAME)))
+                .toCompletableFuture().join();
+
+        assertEquals(0, upstreamCalls.get(), "全局关闭必须优先于 ACL");
+        assertEquals(DnsErrorCode.REFUSED, response.rcode());
+        assertFalse(response.recursionAvailable());
+    }
+
+    // P0-6：ACL 不影响本地 Zone 权威解析
+    @Test
+    void aclDoesNotAffectZoneAuthoritative() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = pipeline(
+                ResponseFactory.noerror("7", ResponseFactory.a(LOCAL_QNAME, 60, "8.8.8.8")),
+                upstreamCalls);
+        pipeline.setRecursionEnabled(true);
+        pipeline.setZoneResolver(this::zoneHitTarget);
+        pipeline.setRecursionAcl(true, ClientMatcher.of("10.0.0.0/8"));
+
+        DnsResponse response = pipeline.handle(
+                        exchange(request(LOCAL_QNAME, "192.168.1.5")))
+                .toCompletableFuture().join();
+
+        assertEquals(0, upstreamCalls.get(), "Zone 权威解析不得受 ACL 影响");
+        assertEquals(DnsErrorCode.NOERROR, response.rcode());
+        assertTrue(response.authoritative());
     }
 }

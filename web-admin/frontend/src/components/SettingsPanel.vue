@@ -286,6 +286,7 @@
           <ProtocolSettings
             :protocol="protocol"
             :saving="saving.protocol"
+            :compliance-enabled="basic.complianceLevel2"
             @save="saveProtocol"
             @reset="loadAll"
             @generate-psk="generateYianLinkPsk"
@@ -811,6 +812,7 @@ const service = reactive({
 
 const protocol = reactive({
   recursionEnabled: true,
+  allowRecursionText: '',
   udpEnabled: true,
   udpPort: 53,
   tcpEnabled: true,
@@ -960,6 +962,8 @@ async function loadAll() {
 
     const server = cfg.server || {}
     protocol.recursionEnabled = server.recursionEnabled !== false
+    protocol.allowRecursionText = Array.isArray(server.allowRecursion)
+      ? server.allowRecursion.join('\n') : ''
     protocol.udpEnabled = server.udpEnabled !== false
     protocol.udpPort = Number(server.udpPort ?? 53)
     const tcpPort = Number(server.tcpPort ?? 0)
@@ -1207,6 +1211,10 @@ async function saveProtocol() {
   const patch = {
     server: {
       recursionEnabled: protocol.recursionEnabled,
+      allowRecursion: String(protocol.allowRecursionText || '')
+        .split(/[\n,]+/)
+        .map(value => value.trim())
+        .filter(Boolean),
       udpEnabled: protocol.udpEnabled,
       udpPort: Number(protocol.udpPort) || 53,
       tcpPort: protocol.tcpEnabled ? (Number(protocol.tcpPort) || 53) : 0,

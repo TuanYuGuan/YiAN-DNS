@@ -154,7 +154,7 @@ public record DnsConfig(
     public record ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
                                String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
                                boolean udpEnabled, boolean ipv6Enabled, boolean recursionEnabled,
-                               int maxRequestTime) {
+                               int maxRequestTime, List<String> allowRecursion) {
         /** server.maxRequestTime 缺省值（秒）：连接建立到读完完整报文的绝对时限。 */
         public static final int DEFAULT_MAX_REQUEST_TIME_SECONDS = 10;
 
@@ -171,6 +171,20 @@ public record DnsConfig(
             // 绝对超时钳制：非正数回退默认 10 秒（防误配 0 关闭防御）
             maxRequestTime = maxRequestTime <= 0
                     ? DEFAULT_MAX_REQUEST_TIME_SECONDS : maxRequestTime;
+            allowRecursion = allowRecursion == null ? List.of() : allowRecursion.stream()
+                    .filter(Objects::nonNull)
+                    .map(String::trim)
+                    .filter(value -> !value.isEmpty())
+                    .toList();
+        }
+
+        /** 兼容旧 13 参构造器：递归 ACL 默认空列表。 */
+        public ServerConfig(String bindAddress, int udpPort, int tcpPort, int threads,
+                            String hostname, TlsConfig tls, DotConfig dot, DohConfig doh, DoqConfig doq,
+                            boolean udpEnabled, boolean ipv6Enabled, boolean recursionEnabled,
+                            int maxRequestTime) {
+            this(bindAddress, udpPort, tcpPort, threads, hostname, tls, dot, doh, doq,
+                    udpEnabled, ipv6Enabled, recursionEnabled, maxRequestTime, List.of());
         }
 
         /** 旧 10 参构造器：默认关闭 IPv6（保持 v1.0.x 行为）、开启全局递归。 */
@@ -755,6 +769,8 @@ public record DnsConfig(
                 "enabled", server.doq().enabled(),
                 "port", server.doq().port())));
         serverNode.put("recursionEnabled", server.recursionEnabled());
+        // 等保二级递归 ACL：空列表在合规开启时表示全部拒绝（前端回显空数组）
+        serverNode.put("allowRecursion", new ArrayList<>(server.allowRecursion()));
         tree.put("server", serverNode);
         Map<String, Object> storageNode = new LinkedHashMap<>();
         storageNode.put("dataDir", storage.dataDir());

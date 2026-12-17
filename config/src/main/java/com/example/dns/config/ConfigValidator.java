@@ -34,6 +34,10 @@ public final class ConfigValidator {
 
     public static void validate(DnsConfig config, List<ConfigError> errors) {
         validateServer(config.server(), errors);
+        if (config.compliance().level2Enabled() && config.server().allowRecursion().isEmpty()) {
+            System.err.println("[WARN] 等保二级递归 ACL 已启用，但 server.allowRecursion 为空："
+                    + "所有非本地 Zone 的递归查询将返回 REFUSED（未授权即拒绝）");
+        }
         validateStorage(config, errors);
         validateSecureTransports(config.server(), errors);
         validateYiANLink(config, errors);
@@ -147,6 +151,54 @@ public final class ConfigValidator {
             errors.add(new ConfigError("server.hostname",
                     "非法的对外服务域名格式: " + server.hostname()
                             + "（应为纯域名如 dns.example.com，不含协议头/端口/路径/空格）"));
+        }
+        validateAllowRecursion(server.allowRecursion(), errors);
+    }
+
+    /** 等保二级递归 ACL：逐项校验 IPv4/IPv6 地址或 CIDR，非法格式启动失败。 */
+    private static void validateAllowRecursion(List<String> allowRecursion,
+                                               List<ConfigError> errors) {
+        if (allowRecursion == null) {
+            return;
+        }
+        for (int i = 0; i < allowRecursion.size(); i++) {
+            if (!isValidCidr(allowRecursion.get(i))) {
+                errors.add(new ConfigError("server.allowRecursion[" + i + "]",
+                        "递归 ACL 必须是合法的 IPv4/IPv6 地址或 CIDR，如 192.168.0.0/16"));
+            }
+        }
+    }
+
+    /** 严格地址/CIDR 语法：不接受通配符、逗号组合或主机名解析。 */
+    static boolean isValidCidr(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        String text = value.trim();
+        if (text.equals("*") || text.equalsIgnoreCase("all") || text.contains(",")) {
+            return false;
+        }
+        String address = text;
+        int prefix = -1;
+        int slash = text.indexOf('/');
+        if (slash >= 0) {
+            address = text.substring(0, slash).trim();
+            try {
+                prefix = Integer.parseInt(text.substring(slash + 1).trim());
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        // 只接受数字 IPv4 或含冒号的 IPv6 字面量，避免 InetAddress 把主机名解析成地址
+        if (!address.matches("[0-9A-Fa-f:.]+")
+                || (!address.contains(".") && !address.contains(":"))) {
+            return false;
+        }
+        try {
+            int max = InetAddress.getByName(address).getAddress().length * 8;
+            return prefix < 0 ? true : prefix >= 0 && prefix <= max;
+        } catch (Exception e) {
+            return false;
         }
     }
 

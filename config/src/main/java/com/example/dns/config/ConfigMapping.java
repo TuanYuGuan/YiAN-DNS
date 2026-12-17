@@ -64,7 +64,10 @@ final class ConfigMapping {
                 server.getBoolean("udpEnabled", defaults.server().udpEnabled()),
                 server.getBoolean("ipv6Enabled", defaults.server().ipv6Enabled()),
                 server.getBoolean("recursionEnabled", defaults.server().recursionEnabled()),
-                server.getInt("maxRequestTime", defaults.server().maxRequestTime()));
+                server.getInt("maxRequestTime", defaults.server().maxRequestTime()),
+                server.has("allowRecursion")
+                        ? server.getStringList("allowRecursion")
+                        : defaults.server().allowRecursion());
 
         List<DnsConfig.UpstreamEntry> upstreams = new ArrayList<>();
         if (!tree.has("upstreams")) {

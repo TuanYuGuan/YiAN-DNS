@@ -23,6 +23,9 @@ server:
                             # false：未命中本地 Zone 的查询直接返回 REFUSED（标准 DNS 行为），RA=0，
                             #   缓存中的上游数据不再对外服务；命中本地 Zone 的权威应答不受本开关
                             #   影响，RA 恒为 0（AA=1）。RA 在响应出口统一校准，缓存复用不会携带过期标志。
+  allowRecursion: []        # 等保二级递归 ACL（仅 compliance.level2Enabled=true 时生效）：
+                            # 来源 IP 命中任一 CIDR 才允许外部递归；空列表=全部拒绝。
+                            # 支持 IPv4/IPv6 CIDR，如 192.168.0.0/16、10.0.0.0/8、127.0.0.0/8、2001:db8::/32。
   hostname: ""              # 对外服务域名（如 dns.example.com，可选）：启动时校验证书覆盖该域名，
                             # 并在横幅输出客户端连接提示（DoH: https://dns.example.com/dns-query）
   tls:                      # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）

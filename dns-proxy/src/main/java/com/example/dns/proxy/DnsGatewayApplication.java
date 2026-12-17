@@ -24,6 +24,7 @@ import com.example.dns.core.codec.DnsjavaCodec;
 import com.example.dns.filter.FilterEngine;
 import com.example.dns.filter.ReloadableFilterEngine;
 import com.example.dns.filter.UserAwareFilterEngine;
+import com.example.dns.filter.client.ClientMatcher;
 import com.example.dns.filter.client.ClientProfile;
 import com.example.dns.filter.parse.RuleParser;
 import com.example.dns.filter.rule.FilterRule;
@@ -405,6 +406,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // 全局递归开关：未命中本地 Zone 时是否作为递归服务器对外提供外部解析；
             // RA 位最终在 pipeline.finish() 出口按本开关与 Zone 命中情况统一校准
             pipeline.setRecursionEnabled(config.server().recursionEnabled());
+            // P0-6 递归 ACL：仅合规开启时启用；空 allowRecursion 在合规下按全部拒绝
+            applyRecursionAcl(config);
             if (aiDgaFilterHandler != null) {
                 pipeline.setAiDgaHandler(aiDgaFilterHandler);
             }
@@ -456,6 +459,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
             configManager.addListener("domainRouting", (section, cfg) -> applyDomainRouting(cfg));
             configManager.addListener("cache", (section, cfg) -> applyCache(cfg));
             configManager.addListener("server", (section, cfg) -> applyServer(cfg));
+            // P0-6：合规开关热切换立即启用/关闭递归 ACL，无需重启
+            configManager.addListener("compliance", (section, cfg) -> applyRecursionAcl(cfg));
             configManager.addListener("filter", (section, cfg) -> {
                 if (filterReload != null) {
                     filterReload.requestRebuild("config.filter");
@@ -1577,6 +1582,33 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 ? "已关闭" : "启用[" + cacheEngineLabel() + "](" + config.cache().maxEntries() + " 条)"));
     }
 
+    /**
+     * P0-6 递归 ACL 热更新：合规关闭时关闭 ACL（允许所有源 IP）；合规开启时按
+     * {@code server.allowRecursion} 构建 CIDR 匹配器，空列表表示全部拒绝。
+     * 该方法只在启动/配置变更时调用，不进入逐查询路径。
+     */
+    private void applyRecursionAcl(DnsConfig config) {
+        if (pipeline == null) {
+            return;
+        }
+        boolean level2 = config.compliance().level2Enabled();
+        List<String> allowRecursion = config.server().allowRecursion();
+        ClientMatcher matcher = null;
+        if (level2 && allowRecursion != null && !allowRecursion.isEmpty()) {
+            try {
+                matcher = ClientMatcher.of(String.join(",", allowRecursion));
+            } catch (IllegalArgumentException e) {
+                // ConfigValidator 已拒绝非法 CIDR；此处防御性降级为全部拒绝
+                System.err.println("[WARN] 递归 ACL 配置无效，按全部拒绝处理: " + e.getMessage());
+            }
+        }
+        pipeline.setRecursionAcl(level2, matcher);
+        if (level2) {
+            System.out.println("[INFO] 递归 ACL 已启用，允许网段："
+                    + (matcher == null ? "无（全部拒绝）" : String.join(", ", allowRecursion)));
+        }
+    }
+
     /** 协议变更：热启停 UDP/TCP/DoT/DoH/DoQ 监听；失败时回滚到上一套已应用配置。 */
     private synchronized void applyServer(DnsConfig config) {
         DnsConfig fallback = appliedConfig;
@@ -1587,6 +1619,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // 全局递归开关随 server 段热更新：RA 出口校准立即采用新值
             if (pipeline != null) {
                 pipeline.setRecursionEnabled(config.server().recursionEnabled());
+                applyRecursionAcl(config);
             }
             System.out.println("[HOT] DNS 协议配置已热更新（递归解析: "
                     + (config.server().recursionEnabled() ? "开启" : "关闭") + "）");
@@ -1595,9 +1628,10 @@ public final class DnsGatewayApplication implements AutoCloseable {
             if (fallback != null) {
                 try {
                     rebuildTransportServers(fallback);
-                    // 回滚传输监听的同时回滚递归开关，保证配置整体一致
+                    // 回滚传输监听的同时回滚递归开关/ACL，保证配置整体一致
                     if (pipeline != null) {
                         pipeline.setRecursionEnabled(fallback.server().recursionEnabled());
+                        applyRecursionAcl(fallback);
                     }
                     System.out.println("[HOT] 已回滚到上一套协议监听配置");
                 } catch (RuntimeException rollbackError) {
