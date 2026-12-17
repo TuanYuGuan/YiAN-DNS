@@ -940,6 +940,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     .auditLogRetentionMillis(com.example.dns.config.RetentionMillis
                             .parseOrDefault(storage.auditLogRetention(),
                                     DnsConfig.StorageConfig.DEFAULT_AUDIT_LOG_RETENTION))
+                    // 审计留存动态阈值：每次清理读取当前配置（合规开关热切换无需重启；
+                    // 仅在 sqlite-retention-cleaner 每小时任务上调用，不触碰 DNS 查询热路径）
+                    .auditLogRetentionMillisSupplier(() -> com.example.dns.config.RetentionMillis
+                            .parseOrDefault(configManager.current().storage().auditLogRetention(),
+                                    DnsConfig.StorageConfig.DEFAULT_AUDIT_LOG_RETENTION))
                     .statsCollector(this::collectStatsSnapshot)
                     .statsRestorer(this::applyStatsSnapshot)
                     // 审计 VIP 通道丢弃回调 → 指标注册表 dns.audit.dropped_total：
@@ -2192,6 +2197,12 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     ? "SQLite <dataDir>/yiandns.db:query_logs，保留 "
                         + config.storage().queryLogRetention()
                     : "纯内存（SQLite 不可用，重启即清空）"));
+        System.out.println("  审计日志 : " + (sqliteStorage == null
+                ? "未持久化" : "SQLite <dataDir>/yiandns.db:audit_logs，保留 "
+                        + config.storage().auditLogRetention()));
+        if (config.compliance().level2Enabled()) {
+            System.out.println("            审计日志保留已切换为 180 天（等保二级）");
+        }
     }
 
     /** 启动横幅：本地 Zone 加载概况与热更新状态。 */

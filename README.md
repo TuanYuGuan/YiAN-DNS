@@ -198,7 +198,7 @@ storage:                            # 数据存储根目录（查询日志/SQLit
   dataDir: data
   statisticsRetention: 30d          # 统计数据保留：1h/6h/12h/1d/7d/30d/90d/180d 或自定义（如 36h）
   queryLogRetention: 7d             # 解析日志（SQLite query_logs 表）保留时长
-  auditLogRetention: 90d            # 操作日志（SQLite audit_logs 表）保留时长
+  auditLogRetention: 90d            # 操作日志（SQLite audit_logs 表）保留时长；等保二级开启时默认/下限均为 180d
 logging:                            # v1.1.0-Beta3：queryLogPath / retentionHours / storageType
                                     # 已随 JSONL 通道移除，旧值残留时静默忽略（不报错）
   queryLogEnabled: true
@@ -218,6 +218,8 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 > **配置持久化**：Web 管理端保存的设置先做整体校验，通过后按扩展名（YAML/JSON）原子写回启动时使用的配置文件，再切换运行期配置；写盘失败则本次保存整体不生效，不会出现"重启后设置丢失"。多配置文件合并启动时，写回第一个源文件。
 
 > **数据持久化（SQLite）**：统计数据（总查询量/拦截量/协议计数/峰值/失败累计）、解析日志、操作日志、错误日志、运行日志与慢日志统一持久化在 `<dataDir>/yiandns.db`（WAL 模式，首次启动自动建库建表建索引，5 张日志表均带时间戳索引），服务重启后累计值与历史日志自动恢复，不再丢失。Zone 区配置不受影响，仍按 BIND 文件目录结构持久化。日志写入全部走**有界内存队列 + 单虚拟线程批量落盘**（DNS 查询热路径零 SQLite I/O；队列满直接丢弃并累加丢弃计数，绝不背压 DNS 主线程），并按 `storage.statisticsRetention / queryLogRetention / auditLogRetention` 三档独立保留时长每小时自动清理（过期 DELETE + incremental_vacuum 空间回收）。三张扩展日志表沿用 `storage.queryLogRetention` 做时间清理，其中 `error_logs` 额外限制 20000 行、`slow_logs` 额外限制 50000 行（`ORDER BY timestamp DESC LIMIT 1 OFFSET N` 子查询定位边界后单条 DELETE），与时间清理构成**双重防膨胀**机制。综合日志通过 `GET /api/v1/logs/{audit|error|runtime|slow}?from=&to=&keyword=&limit=&offset=` 分页查询；错误等级阈值与慢日志耗时阈值在「综合日志」页动态调整（`PUT /api/v1/logs/settings`，后端 `AtomicReference` 立即生效并写入 `log-settings.properties`，不重载 Logback、不重启服务）。SQLite 打开失败时系统自动降级为纯内存模式（查询日志重启即清空），不影响 DNS 服务。
+>
+> **等保二级审计留存（P0-4）**：`compliance.level2Enabled=true` 时，`storage.auditLogRetention` 未显式配置默认取 **180d**；显式配置低于 180d 将被拒绝加载/保存（错误信息指向 `storage.auditLogRetention`，后端独立校验，不依赖前端置灰）。配置 180d、360d 或任意 ≥180d 的自定义值均可；关闭合规开关后恢复默认 90d 与原有校验行为。关闭时已按 180d 保留的历史记录不会立即回缩删除，仅在下一次保留期清理时按关闭态阈值执行。审计日志与查询日志（`storage.queryLogRetention`）保留时长相互独立。
 >
 > **JSONL 通道移除（v1.1.0-Beta3）**：查询日志不再写任何 JSONL 文件；
 > `logging.queryLogPath`、`logging.storageType`、`logging.retentionHours`（及 `retentionDays`）

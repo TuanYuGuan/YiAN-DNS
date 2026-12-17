@@ -194,22 +194,26 @@
             </el-form-item>
             <el-form-item label="操作日志保留">
               <el-select v-model="basic.auditLogRetentionChoice" class="time-select">
-                <el-option v-for="o in STORAGE_RETENTION_OPTIONS" :key="'au:' + o.value" :label="o.label" :value="o.value" />
+                <el-option v-for="o in auditRetentionOptions" :key="'au:' + o.value"
+                           :label="o.label" :value="o.value" :disabled="o.disabled === true" />
                 <el-option label="自定义" value="custom" />
               </el-select>
               <el-input-number
                 v-if="basic.auditLogRetentionChoice === 'custom'"
                 v-model="basic.customAuditLogHours"
-                :min="1" :max="8760" controls-position="right" class="time-input"
+                :min="auditCustomMinHours" :max="8760" controls-position="right" class="time-input"
               />
               <span class="time-hint">{{ storageRetentionLabel(storageRetentionOf('auditLog')) }}</span>
+              <div v-if="basic.complianceLevel2" class="form-tip">
+                等保二级要求审计日志留存不少于 180 天：低于 180 天的选项已置灰，自定义值保存前强制核验 ≥180 天。
+              </div>
             </el-form-item>
             <div class="form-tip">
               统计/解析/操作日志持久化于 SQLite（dataDir/yiandns.db），重启不丢失；三项保留时长独立生效，每小时自动清理过期数据。
             </div>
             <el-form-item>
-              <el-button type="primary" :loading="saving.system" :disabled="!canWrite('config')"
-                         @click="saveSystem">保存存储设置</el-button>
+              <el-button type="primary" :loading="saving.storage" :disabled="!canWrite('config')"
+                         @click="saveStorage">保存存储设置</el-button>
               <el-button @click="loadAll">重置</el-button>
             </el-form-item>
           </section>
@@ -550,6 +554,9 @@ const STORAGE_RETENTION_OPTIONS = [
   { label: '180 天', value: '180d' }
 ]
 
+/** 等保二级审计日志最低留存：180 天 = 4320 小时。 */
+const LEVEL2_AUDIT_MIN_HOURS = 180 * 24
+
 const STATS_RETENTION_OPTIONS = [
   { label: '1 天（24 小时）', value: 24 },
   { label: '7 天（168 小时）', value: 168 },
@@ -592,7 +599,7 @@ const sectionDesc = computed(() => SECTION_DESCS[section.value] || '')
 const basicTab = ref('system')
 // DNS 服务合并页页签（纯 UI 状态，表单数据仍由 service/protocol 持有）
 const dnsServiceTab = ref('upstream')
-const saving = reactive({ system: false, log: false, service: false, protocol: false })
+const saving = reactive({ system: false, storage: false, log: false, service: false, protocol: false })
 const clearing = ref(false)
 const restarting = ref(false)
 const shuttingDown = ref(false)
@@ -614,6 +621,35 @@ const basic = reactive({
   auditLogRetentionChoice: '90d',
   customAuditLogHours: 24
 })
+
+/**
+ * 审计留存下拉：合规开启时 <180d 选项置灰不可选，可选集合仅 180d / 360d / 自定义；
+ * 关闭合规后恢复原全量选项（不显示 360d）。
+ */
+const auditRetentionOptions = computed(() => {
+  const options = STORAGE_RETENTION_OPTIONS.map(o => ({
+    ...o,
+    disabled: basic.complianceLevel2 && retentionToHours(o.value) < LEVEL2_AUDIT_MIN_HOURS
+  }))
+  // 360d 仅作为合规场景快捷项；关闭合规时若配置本身为 360d 也保留显示
+  if (basic.complianceLevel2 || basic.auditLogRetentionChoice === '360d') {
+    return [...options, { label: '360 天', value: '360d', disabled: false }]
+  }
+  return options
+})
+
+/** 合规开启时自定义审计留存输入下限（小时）。 */
+const auditCustomMinHours = computed(() => basic.complianceLevel2 ? LEVEL2_AUDIT_MIN_HOURS : 1)
+
+/** 保留时长文本 → 小时数（仅供前端选项/核验使用，非法格式返回 0）。 */
+function retentionToHours(value) {
+  const text = String(value || '')
+  const days = /^(\d+)d$/.exec(text)
+  const hours = /^(\d+)h$/.exec(text)
+  if (days) return Number(days[1]) * 24
+  if (hours) return Number(hours[1])
+  return 0
+}
 
 /** 当前浏览器访问管理面的协议（HTTPS/HTTP）。 */
 const managementProtocol = computed(() => window.location.protocol === 'https:' ? 'HTTPS' : 'HTTP')
@@ -830,9 +866,9 @@ function storageRetentionOf(kind) {
 }
 
 /** 把配置值（'7d'/'36h' 等）同步进下拉与自定义小时数状态。 */
-function applyStorageRetention(raw, choiceKey, hoursKey) {
+function applyStorageRetention(raw, choiceKey, hoursKey, extraPresets = []) {
   const value = String(raw || '')
-  if (STORAGE_RETENTION_OPTIONS.some(o => o.value === value)) {
+  if (STORAGE_RETENTION_OPTIONS.some(o => o.value === value) || extraPresets.includes(value)) {
     basic[choiceKey] = value
   } else {
     basic[choiceKey] = 'custom'
@@ -893,7 +929,7 @@ async function loadAll() {
     applyStorageRetention(cfg.storage?.queryLogRetention ?? '7d',
       'queryLogRetentionChoice', 'customQueryLogHours')
     applyStorageRetention(cfg.storage?.auditLogRetention ?? '90d',
-      'auditLogRetentionChoice', 'customAuditLogHours')
+      'auditLogRetentionChoice', 'customAuditLogHours', ['360d'])
 
     const statsHours = Number(cfg.logging?.statsRetentionHours ?? 24)
     const statsPreset = STATS_RETENTION_OPTIONS.find(o => o.value === statsHours)
@@ -956,13 +992,9 @@ async function saveSystem() {
   }
   saving.system = true
   try {
+    // 合规设置只提交 compliance + web：审计留存未显式配置时由后端按合规开关取 180d 默认，
+    // 避免切换开关时把默认值固化进配置文件（关闭后仍可回归 90d 默认）。
     await saveConfig({
-      storage: {
-        dataDir: basic.dataDir.trim() || 'data',
-        statisticsRetention: storageRetentionOf('statistics'),
-        queryLogRetention: storageRetentionOf('queryLog'),
-        auditLogRetention: storageRetentionOf('auditLog')
-      },
       compliance: {
         level2Enabled: basic.complianceLevel2
       },
@@ -981,6 +1013,35 @@ async function saveSystem() {
     ElMessage.error('保存失败：' + e.message)
   } finally {
     saving.system = false
+  }
+}
+
+async function saveStorage() {
+  if (!canWrite('config')) {
+    ElMessage.warning('无「配置管理」写权限')
+    return
+  }
+  const auditHours = retentionToHours(storageRetentionOf('auditLog'))
+  if (basic.complianceLevel2 && auditHours < LEVEL2_AUDIT_MIN_HOURS) {
+    ElMessage.error('等保二级要求审计日志留存不少于 180 天，请选择 180 天或以上')
+    return
+  }
+  saving.storage = true
+  try {
+    await saveConfig({
+      storage: {
+        dataDir: basic.dataDir.trim() || 'data',
+        statisticsRetention: storageRetentionOf('statistics'),
+        queryLogRetention: storageRetentionOf('queryLog'),
+        auditLogRetention: storageRetentionOf('auditLog')
+      }
+    })
+    ElMessage.success('存储设置已保存到配置文件')
+  } catch (e) {
+    console.error('[DNS控制台] 保存存储设置失败:', e)
+    ElMessage.error('保存失败：' + e.message)
+  } finally {
+    saving.storage = false
   }
 }
 
@@ -1593,6 +1654,13 @@ async function updateRuleList(group) {
     list.updating = false
   }
 }
+
+// 打开合规开关时若审计留存仍低于 180 天，自动采用合规默认 180d（随后可改 360d/自定义）
+watch(() => basic.complianceLevel2, enabled => {
+  if (enabled && retentionToHours(storageRetentionOf('auditLog')) < LEVEL2_AUDIT_MIN_HOURS) {
+    basic.auditLogRetentionChoice = '180d'
+  }
+})
 
 watch(section, value => {
   if (value === 'rules') {

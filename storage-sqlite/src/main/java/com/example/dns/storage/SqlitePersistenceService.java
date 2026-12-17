@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -97,6 +98,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final long statisticsRetentionMillis;
     private final long queryLogRetentionMillis;
     private final long auditLogRetentionMillis;
+    /** 审计留存动态供应器（合规开关切换后无需重启；null 时回退固定值）。 */
+    private final LongSupplier auditLogRetentionMillisSupplier;
     private final boolean cleanupOnStartup;
     private final int errorLogMaxRows;
     private final int slowLogMaxRows;
@@ -133,6 +136,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.statisticsRetentionMillis = builder.statisticsRetentionMillis;
         this.queryLogRetentionMillis = builder.queryLogRetentionMillis;
         this.auditLogRetentionMillis = builder.auditLogRetentionMillis;
+        this.auditLogRetentionMillisSupplier = builder.auditLogRetentionMillisSupplier;
         this.cleanupOnStartup = builder.cleanupOnStartup;
         this.errorLogMaxRows = builder.errorLogMaxRows;
         this.slowLogMaxRows = builder.slowLogMaxRows;
@@ -234,10 +238,13 @@ public final class SqlitePersistenceService implements AutoCloseable {
     public Map<String, Object> cleanupOnce() throws SQLException {
         long now = System.currentTimeMillis();
         long logCutoff = now - queryLogRetentionMillis;
+        // 审计阈值每次清理时读取：合规开关切换无需重启，下一次清理即按新阈值执行
+        //（仅阈值来源变化，DELETE 语句与每小时清理频率保持不变）。
+        long auditCutoff = now - effectiveAuditLogRetentionMillis();
         int queryDeleted = storage.executeWrite(
                 connection -> queryLogDao.deleteBefore(connection, now - queryLogRetentionMillis));
         int auditDeleted = storage.executeWrite(
-                connection -> auditLogDao.deleteBefore(connection, now - auditLogRetentionMillis));
+                connection -> auditLogDao.deleteBefore(connection, auditCutoff));
         int statsDeleted = storage.executeWrite(
                 connection -> statisticsDao.deleteBefore(connection, now - statisticsRetentionMillis));
         // 三类扩展日志沿用「解析日志保留时长」作为时间清理口径
@@ -486,9 +493,26 @@ public final class SqlitePersistenceService implements AutoCloseable {
         Map<String, Long> map = new LinkedHashMap<>();
         map.put("statistics", statisticsRetentionMillis);
         map.put("queryLogs", queryLogRetentionMillis);
-        map.put("auditLogs", auditLogRetentionMillis);
+        map.put("auditLogs", effectiveAuditLogRetentionMillis());
         map.put("aiDgaLogs", queryLogRetentionMillis);
         return Map.copyOf(map);
+    }
+
+    /**
+     * 当前生效的审计日志保留时长（毫秒）：优先动态供应器，异常或非正值回退构造期固定值。
+     * 仅被每小时清理任务与状态快照调用，不在 DNS 查询热路径上。
+     */
+    private long effectiveAuditLogRetentionMillis() {
+        LongSupplier supplier = auditLogRetentionMillisSupplier;
+        if (supplier == null) {
+            return auditLogRetentionMillis;
+        }
+        try {
+            long value = supplier.getAsLong();
+            return value > 0 ? value : auditLogRetentionMillis;
+        } catch (RuntimeException e) {
+            return auditLogRetentionMillis;
+        }
     }
 
     /**
@@ -677,6 +701,7 @@ public final class SqlitePersistenceService implements AutoCloseable {
         private long statisticsRetentionMillis = 30L * 24 * 3_600_000L;
         private long queryLogRetentionMillis = 7L * 24 * 3_600_000L;
         private long auditLogRetentionMillis = 90L * 24 * 3_600_000L;
+        private LongSupplier auditLogRetentionMillisSupplier;
         private int errorLogQueueCapacity = ErrorLogService.DEFAULT_QUEUE_CAPACITY;
         private int runtimeLogQueueCapacity = RuntimeLogService.DEFAULT_QUEUE_CAPACITY;
         private int slowLogQueueCapacity = SlowLogService.DEFAULT_QUEUE_CAPACITY;
@@ -727,9 +752,18 @@ public final class SqlitePersistenceService implements AutoCloseable {
             return this;
         }
 
-        /** audit_logs 表保留时长（毫秒）。 */
+        /** audit_logs 表保留时长（毫秒）；未配置供应器时的固定回退值。 */
         public Builder auditLogRetentionMillis(long value) {
             this.auditLogRetentionMillis = Math.max(1L, value);
+            return this;
+        }
+
+        /**
+         * audit_logs 表保留时长动态供应器（毫秒）：每次清理时读取当前生效阈值，
+         * 支持等保合规开关热切换而无需重启。null（默认）时使用固定值。
+         */
+        public Builder auditLogRetentionMillisSupplier(LongSupplier value) {
+            this.auditLogRetentionMillisSupplier = value;
             return this;
         }
 

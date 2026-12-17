@@ -34,7 +34,7 @@ public final class ConfigValidator {
 
     public static void validate(DnsConfig config, List<ConfigError> errors) {
         validateServer(config.server(), errors);
-        validateStorage(config.storage(), errors);
+        validateStorage(config, errors);
         validateSecureTransports(config.server(), errors);
         validateYiANLink(config, errors);
         validateUpstreams(config.upstreams(), errors);
@@ -91,13 +91,34 @@ public final class ConfigValidator {
         }
     }
 
-    private static void validateStorage(DnsConfig.StorageConfig storage, List<ConfigError> errors) {
+    /** 等保二级审计日志最低留存：180 天（毫秒）。 */
+    private static final long LEVEL2_AUDIT_MIN_RETENTION_MILLIS = 180L * 24 * 3_600_000L;
+
+    private static void validateStorage(DnsConfig config, List<ConfigError> errors) {
+        DnsConfig.StorageConfig storage = config.storage();
         if (storage.dataDir().isBlank()) {
             errors.add(new ConfigError("storage.dataDir", "数据存储目录不能为空"));
         }
         validateRetention("storage.statisticsRetention", storage.statisticsRetention(), errors);
         validateRetention("storage.queryLogRetention", storage.queryLogRetention(), errors);
         validateRetention("storage.auditLogRetention", storage.auditLogRetention(), errors);
+        validateLevel2AuditRetention(config, errors);
+    }
+
+    /**
+     * 等保二级审计留存下限校验（后端独立执行，不依赖前端置灰）：
+     * 合规开启时 {@code storage.auditLogRetention} 必须 ≥ 180 天。
+     * 错误信息只说明字段与最小值，不回显其他配置内容。
+     */
+    private static void validateLevel2AuditRetention(DnsConfig config, List<ConfigError> errors) {
+        if (!config.compliance().level2Enabled()) {
+            return;
+        }
+        long millis = RetentionMillis.parseToMillis(config.storage().auditLogRetention());
+        if (millis != RetentionMillis.INVALID && millis < LEVEL2_AUDIT_MIN_RETENTION_MILLIS) {
+            errors.add(new ConfigError("storage.auditLogRetention",
+                    "等保二级要求审计日志留存不少于 180 天（storage.auditLogRetention 最小值为 180d）"));
+        }
     }
 
     /** 保留时长语法校验：仅接受 {@link RetentionMillis} 可解析的正数时长文本（如 36h、7d）。 */

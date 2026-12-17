@@ -184,6 +184,43 @@ class SqlitePersistenceServiceTest {
     }
 
     @Test
+    @DisplayName("审计留存动态供应器：开关切换后下一次清理按新阈值执行，不即时回缩历史")
+    void auditRetentionSupplierFollowsSwitch() throws Exception {
+        long now = System.currentTimeMillis();
+        java.util.concurrent.atomic.AtomicLong threshold =
+                new java.util.concurrent.atomic.AtomicLong(DAY_MS * 180);
+        service = SqlitePersistenceService.builder()
+                .dbFile(tempDir.resolve("yiandns.db"))
+                .statisticsRetentionMillis(DAY_MS * 30)
+                .queryLogRetentionMillis(DAY_MS * 7)
+                .auditLogRetentionMillis(DAY_MS * 90)
+                .auditLogRetentionMillisSupplier(threshold::get)
+                .cleanupOnStartup(false)
+                .open();
+
+        service.storage().executeWrite(conn -> new AuditLogDao().batchInsert(conn, List.of(
+                new AuditLogRecord(now - 200 * DAY_MS, "admin", "OLD_200D", "t", ""),
+                new AuditLogRecord(now - 100 * DAY_MS, "admin", "OLD_100D", "t", ""),
+                new AuditLogRecord(now, "admin", "FRESH", "t", ""))));
+
+        // 合规开启阈值 180d：仅删除 200 天前记录，100 天前保留
+        Map<String, Object> first = service.cleanupOnce();
+        assertEquals(1, first.get("auditLogsDeleted"));
+        assertEquals(2, service.auditCount());
+        assertEquals(DAY_MS * 180,
+                service.retentionMillisSnapshot().get("auditLogs").longValue());
+
+        // 关闭合规：切换瞬间不立即删除任何记录，下一次清理才按 90d 阈值删除 100 天前记录
+        threshold.set(DAY_MS * 90);
+        assertEquals(2, service.auditCount(), "开关切换不得即时回缩删除历史记录");
+        Map<String, Object> second = service.cleanupOnce();
+        assertEquals(1, second.get("auditLogsDeleted"));
+        assertEquals(1, service.auditCount());
+        assertEquals(DAY_MS * 90,
+                service.retentionMillisSnapshot().get("auditLogs").longValue());
+    }
+
+    @Test
     @DisplayName("close 排空全部通道：未 flush 的解析 buffer、审计队列与最终统计快照零丢失")
     void closeDrainsQueuesWithoutDataLoss() throws Exception {
         long now = System.currentTimeMillis();

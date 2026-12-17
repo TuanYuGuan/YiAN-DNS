@@ -25,6 +25,16 @@ final class ConfigMapping {
     }
 
     static DnsConfig toDnsConfig(ConfigNode tree, DnsConfig defaults) {
+        return toDnsConfig(tree, defaults, tree);
+    }
+
+    /**
+     * @param tree         完整合并树（内置默认 + 用户配置 + 运行时覆盖）
+     * @param defaults     内置默认配置
+     * @param explicitTree 用户显式配置 + 运行时覆盖层（不含内置默认），
+     *                     用于区分 auditLogRetention「未配置」与「显式配置」
+     */
+    static DnsConfig toDnsConfig(ConfigNode tree, DnsConfig defaults, ConfigNode explicitTree) {
         ConfigNode server = tree.node("server");
         ConfigNode tls = server.node("tls");
         DnsConfig.TlsConfig tlsConfig = new DnsConfig.TlsConfig(
@@ -125,11 +135,19 @@ final class ConfigMapping {
                 logging.getInt("statsRetentionHours", defaults.logging().statsRetentionHours()));
 
         ConfigNode storage = tree.node("storage");
+        ConfigNode explicitStorage = explicitTree == null
+                ? ConfigNode.empty() : explicitTree.node("storage");
+        // 仅当用户/运行时显式写了 auditLogRetention 才进入「显式校验」分支；
+        // 未配置时传 null，由 DnsConfig 构造器按合规开关注入 180d（开启）或保留 90d（关闭）。
+        String auditLogRetention = explicitStorage.has("auditLogRetention")
+                ? storage.getString("auditLogRetention", null)
+                : (defaults.storage().auditLogRetentionConfigured()
+                        ? defaults.storage().auditLogRetention() : null);
         DnsConfig.StorageConfig storageConfig = new DnsConfig.StorageConfig(
                 storage.getString("dataDir", defaults.storage().dataDir()),
                 storage.getString("statisticsRetention", defaults.storage().statisticsRetention()),
                 storage.getString("queryLogRetention", defaults.storage().queryLogRetention()),
-                storage.getString("auditLogRetention", defaults.storage().auditLogRetention()));
+                auditLogRetention);
 
         ConfigNode web = tree.node("web");
         DnsConfig.WebConfig webConfig = new DnsConfig.WebConfig(

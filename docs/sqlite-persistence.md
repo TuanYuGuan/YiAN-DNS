@@ -51,13 +51,20 @@ storage:
   dataDir: data
   statisticsRetention: 30d    # 支持 1h/6h/12h/1d/7d/30d/90d/180d 或自定义（如 36h）
   queryLogRetention: 7d
-  auditLogRetention: 90d
+  auditLogRetention: 90d    # 等保二级开启且未显式配置时默认 180d，且不得低于 180d
 ```
 
 - 解析器：`com.example.dns.config.RetentionMillis`（`parseToMillis`/`isValid`/`parseOrDefault`）。
-- 校验：`ConfigValidator.validateStorage` 对三项做格式校验，非法值启动保存即报错。
+- 校验：`ConfigValidator.validateStorage` 对三项做格式校验，非法值启动保存即报错；
+  另在 `compliance.level2Enabled=true` 时对 `auditLogRetention` 独立执行 ≥180d 校验
+  （后端不依赖前端置灰，直接改配置文件同样会被拒绝）。
+- 等保二级审计留存（P0-4）：开关开启且 `auditLogRetention` 未显式配置时生效默认值为
+  180d；显式 180d / 360d / 任意自定义 ≥180d 均允许；关闭开关后默认恢复 90d、校验行为
+  恢复历史口径，已按 180d 保留的记录不立即回缩，仅在下一次清理时按当前生效阈值执行。
+  `storage.queryLogRetention` 不在 P0-4 范围，默认值与校验保持不变。
 - 前端：设置 → 日志设置 → 数据存储 区块三个下拉（含"自定义"小时输入），
-  随「保存系统设置」经 `PUT /api/config` 落盘 config.yaml。
+  随「保存存储设置」经 `PUT /api/config` 落盘 config.yaml；合规开启时审计留存
+  <180d 选项置灰，自定义值保存前强制核验 ≥180d。
 - 错误等级阈值 / 慢日志耗时阈值不属于 config.yaml：由「综合日志」页经
   `PUT /api/v1/logs/settings` 修改，后端 `AtomicReference` 立即生效并写入
   `<dataDir>/log-settings.properties`（默认 WARN / 500ms）。

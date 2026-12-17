@@ -41,6 +41,12 @@ public record DnsConfig(
         Objects.requireNonNull(server, "server");
         compliance = compliance == null ? ComplianceConfig.defaults() : compliance;
         storage = storage == null ? StorageConfig.defaults() : storage;
+        // 等保二级：审计日志未显式配置时采用 180d 默认值；显式值保持原样，
+        // 由 ConfigValidator 独立执行 ≥180d 校验（90d 等低于下限会被拒绝保存/加载）。
+        if (compliance.level2Enabled() && !storage.auditLogRetentionConfigured()) {
+            storage = new StorageConfig(storage.dataDir(), storage.statisticsRetention(),
+                    storage.queryLogRetention(), StorageConfig.DEFAULT_AUDIT_LOG_RETENTION_LEVEL2);
+        }
         upstreams = upstreams == null ? List.of() : List.copyOf(upstreams);
         upstream = upstream == null ? UpstreamPolicy.defaults() : upstream;
         filter = filter == null ? FilterConfig.defaults() : filter;
@@ -349,7 +355,8 @@ public record DnsConfig(
      * <ul>
      *   <li>{@code statisticsRetention}：statistics 表聚合统计行的保留时长（默认 30d）；</li>
      *   <li>{@code queryLogRetention}：query_logs 表解析日志的保留时长（默认 7d）；</li>
-     *   <li>{@code auditLogRetention}：audit_logs 表操作日志的保留时长（默认 90d）。</li>
+     *   <li>{@code auditLogRetention}：audit_logs 表操作日志的保留时长（默认 90d；
+     *       等保二级合规开启且未显式配置时生效默认值为 180d）。</li>
      * </ul>
      * 取值语法见 {@link RetentionMillis}：{@code 1h/6h/12h/1d/7d/30d/90d/180d} 或自定义
      * （如 {@code 36h}）；空白或非法值回退对应默认值。
@@ -361,6 +368,8 @@ public record DnsConfig(
         public static final String DEFAULT_STATISTICS_RETENTION = "30d";
         public static final String DEFAULT_QUERY_LOG_RETENTION = "7d";
         public static final String DEFAULT_AUDIT_LOG_RETENTION = "90d";
+        /** 等保二级合规开启且 auditLogRetention 未显式配置时的默认保留时长。 */
+        public static final String DEFAULT_AUDIT_LOG_RETENTION_LEVEL2 = "180d";
 
         public StorageConfig {
             dataDir = dataDir == null || dataDir.isBlank() ? "data" : dataDir.trim();
@@ -368,14 +377,26 @@ public record DnsConfig(
                     ? DEFAULT_STATISTICS_RETENTION : statisticsRetention.trim();
             queryLogRetention = queryLogRetention == null || queryLogRetention.isBlank()
                     ? DEFAULT_QUERY_LOG_RETENTION : queryLogRetention.trim();
+            // null/空白保留「未显式配置」语义：有效值由访问器按历史口径返回 90d；
+            // 合规开启时由 DnsConfig 构造器注入 180d，关闭后重新加载可回到 90d（不固化）。
             auditLogRetention = auditLogRetention == null || auditLogRetention.isBlank()
-                    ? DEFAULT_AUDIT_LOG_RETENTION : auditLogRetention.trim();
+                    ? null : auditLogRetention.trim();
         }
 
-        /** 旧 1 参构造器：三个保留时长使用各自默认值。 */
+        /** 审计日志保留时长：未显式配置时返回历史默认 90d（合规开启场景由 DnsConfig 注入 180d）。 */
+        @Override
+        public String auditLogRetention() {
+            return auditLogRetention == null ? DEFAULT_AUDIT_LOG_RETENTION : auditLogRetention;
+        }
+
+        /** 是否显式配置了 auditLogRetention（用于区分「未配置→合规默认 180d」与「显式 90d→拒绝」）。 */
+        public boolean auditLogRetentionConfigured() {
+            return auditLogRetention != null;
+        }
+
+        /** 旧 1 参构造器：三个保留时长使用各自默认值（审计项保持「未显式配置」语义）。 */
         public StorageConfig(String dataDir) {
-            this(dataDir, DEFAULT_STATISTICS_RETENTION, DEFAULT_QUERY_LOG_RETENTION,
-                    DEFAULT_AUDIT_LOG_RETENTION);
+            this(dataDir, DEFAULT_STATISTICS_RETENTION, DEFAULT_QUERY_LOG_RETENTION, null);
         }
 
         public static StorageConfig defaults() {

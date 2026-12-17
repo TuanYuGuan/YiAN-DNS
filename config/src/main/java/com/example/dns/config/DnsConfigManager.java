@@ -88,7 +88,10 @@ public final class DnsConfigManager implements DnsConfigProvider {
         this.rawUserMerged = explicit;
         ConfigNode userMergedTree = ConfigNode.deepMerge(ConfigNode.of(defaults.toTree()), explicit);
         ConfigNode merged = ConfigNode.deepMerge(userMergedTree, runtimeOverlay);
-        DnsConfig config = ConfigMapping.toDnsConfig(merged, defaults);
+        // 显式树 = 用户配置文件 + 运行时覆盖层（均不含内置默认值），
+        // 供 ConfigMapping 区分 auditLogRetention「未配置」与「显式配置」。
+        ConfigNode explicitForMapping = ConfigNode.deepMerge(explicit, runtimeOverlay);
+        DnsConfig config = ConfigMapping.toDnsConfig(merged, defaults, explicitForMapping);
         List<ConfigError> errors = config.validate();
         if (!errors.isEmpty()) {
             throw new ConfigValidationException(errors);
@@ -208,7 +211,8 @@ public final class DnsConfigManager implements DnsConfigProvider {
         Objects.requireNonNull(patch, "patch");
         ConfigNode newOverlay = ConfigNode.deepMerge(runtimeOverlay, ConfigNode.of(patch));
         ConfigNode newMerged = ConfigNode.deepMerge(userMerged, newOverlay);
-        DnsConfig config = ConfigMapping.toDnsConfig(newMerged, defaults);
+        ConfigNode explicitForMapping = ConfigNode.deepMerge(rawUserMerged, newOverlay);
+        DnsConfig config = ConfigMapping.toDnsConfig(newMerged, defaults, explicitForMapping);
         List<ConfigError> errors = config.validate();
         if (!errors.isEmpty()) {
             throw new ConfigValidationException(errors);
