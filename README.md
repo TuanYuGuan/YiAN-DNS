@@ -40,6 +40,17 @@ YiANDNS 坚信，底层网络基础设施的演进离不开真实环境的数据
 > ⚠️ **安全警告**：Web 管理默认账号口令为 `admin` / `admin`（见示例配置 `web.adminPassword`）。
 > 将服务暴露到公网或非受信网络之前，**务必修改默认口令**，并将 `web.bindAddress` 限制为可信网段。
 
+### 等保二级管理面 HTTPS
+
+开启 `compliance.level2Enabled` 后，管理面强制仅监听 `127.0.0.1` 并要求 HTTPS，二者任选其一：
+
+- **内置 HTTPS**：配置 `web.tls.certFile` / `web.tls.keyFile`（X.509 PEM 证书链 + PKCS#8 未加密私钥），重启后由 `HttpsServer` 终结 TLS；
+- **前置反代**：设置 `web.tls.terminatedByProxy: true`，由 Nginx/Apache 终结 TLS 并转发到 `127.0.0.1:8080`，反代必须设置 `X-Forwarded-Proto: https`。
+
+未配置证书且未启用反代时**启动失败**（绝不静默降级为明文）。合规开启后所有响应注入
+`Strict-Transport-Security: max-age=31536000; includeSubDomains`；关闭合规开关并重启可恢复原 HTTP 明文监听。
+反代示例：`proxy_pass http://127.0.0.1:8080; proxy_set_header X-Forwarded-Proto https;`
+
 ### 1. 获取发行版
 
 - 已发布 Release 时：前往项目托管平台（AtomGit）的 **Releases（发行版）** 页面下载打包好的 `dns-proxy-1.2.0-Beta.3.jar`，无需本地构建。

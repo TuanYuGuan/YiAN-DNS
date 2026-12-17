@@ -605,11 +605,18 @@ public record DnsConfig(
     }
 
     public record WebConfig(boolean enabled, String bindAddress, int port,
-                            String adminUsername, String adminPassword) {
+                            String adminUsername, String adminPassword, WebTlsConfig tls) {
         public WebConfig {
             bindAddress = bindAddress == null || bindAddress.isBlank() ? "127.0.0.1" : bindAddress;
             adminUsername = adminUsername == null || adminUsername.isBlank() ? "admin" : adminUsername.trim();
             adminPassword = adminPassword == null || adminPassword.isBlank() ? "admin" : adminPassword;
+            tls = tls == null ? WebTlsConfig.defaults() : tls;
+        }
+
+        /** 兼容旧 5 参签名：未配置管理面 TLS（关闭合规时行为完全不变）。 */
+        public WebConfig(boolean enabled, String bindAddress, int port,
+                         String adminUsername, String adminPassword) {
+            this(enabled, bindAddress, port, adminUsername, adminPassword, WebTlsConfig.defaults());
         }
 
         public WebConfig(boolean enabled, String bindAddress, int port) {
@@ -618,6 +625,35 @@ public record DnsConfig(
 
         public static WebConfig defaults() {
             return new WebConfig(true, "127.0.0.1", 8080, "admin", "admin");
+        }
+    }
+
+    /**
+     * Web 管理面 TLS 配置（等保二级 A4）。
+     *
+     * <p>仅在 {@code compliance.level2Enabled=true} 时生效；关闭合规时完全忽略，
+     * 保持历史 HTTP 明文行为。</p>
+     *
+     * @param certFile         证书 PEM 路径（支持证书链，leaf 在前）
+     * @param keyFile          私钥 PEM 路径（PKCS#8，未加密）
+     * @param hstsEnabled      是否注入 HSTS（默认 true）
+     * @param terminatedByProxy 是否由前置反代终结 TLS（true 时程序只监听回环并校验
+     *                          {@code X-Forwarded-Proto: https}，不要求证书）
+     */
+    public record WebTlsConfig(String certFile, String keyFile, boolean hstsEnabled,
+                            boolean terminatedByProxy) {
+        public WebTlsConfig {
+            certFile = certFile == null ? "" : certFile.trim();
+            keyFile = keyFile == null ? "" : keyFile.trim();
+        }
+
+        public static WebTlsConfig defaults() {
+            return new WebTlsConfig("", "", true, false);
+        }
+
+        /** 证书与私钥是否都已配置。 */
+        public boolean configured() {
+            return !certFile.isBlank() && !keyFile.isBlank();
         }
     }
 
@@ -747,6 +783,12 @@ public record DnsConfig(
         webNode.put("port", web.port());
         webNode.put("adminUsername", web.adminUsername());
         webNode.put("adminPassword", web.adminPassword());
+        Map<String, Object> webTlsNode = new LinkedHashMap<>();
+        webTlsNode.put("certFile", web.tls().certFile());
+        webTlsNode.put("keyFile", web.tls().keyFile());
+        webTlsNode.put("hstsEnabled", web.tls().hstsEnabled());
+        webTlsNode.put("terminatedByProxy", web.tls().terminatedByProxy());
+        webNode.put("tls", webTlsNode);
         tree.put("web", webNode);
         Map<String, Object> yianLinkNode = new LinkedHashMap<>();
         yianLinkNode.put("enabled", yianlink.enabled());

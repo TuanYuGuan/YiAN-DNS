@@ -44,6 +44,24 @@ public final class ConfigValidator {
         validateCache(config.cache(), errors);
         validateLogging(config.logging(), errors);
         validateWeb(config.web(), errors);
+        validateCompliance(config, errors);
+    }
+
+    /**
+     * 等保二级合规校验：开启合规时管理面必须有 TLS 出口——
+     * 要么配置内置 HTTPS 证书（certFile + keyFile），要么显式启用前置反代模式。
+     * 缺失时拒绝加载/保存配置（启动期同样会失败），杜绝静默降级为明文。
+     */
+    private static void validateCompliance(DnsConfig config, List<ConfigError> errors) {
+        if (!config.compliance().level2Enabled()) {
+            return;
+        }
+        DnsConfig.WebTlsConfig tls = config.web().tls();
+        if (!tls.terminatedByProxy() && !tls.configured()) {
+            errors.add(new ConfigError("web.tls.certFile",
+                    "等保二级合规已开启：必须配置 web.tls.certFile 与 web.tls.keyFile，"
+                            + "或设置 web.tls.terminatedByProxy=true 使用前置反代终结 TLS"));
+        }
     }
 
     /**

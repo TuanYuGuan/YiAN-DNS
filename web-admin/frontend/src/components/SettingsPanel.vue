@@ -110,6 +110,31 @@
                 切换即时生效，无需重启。关闭时完全恢复原有策略。
               </div>
             </el-form-item>
+            <el-form-item label="当前管理面协议">
+              <el-tag :type="managementProtocol === 'HTTPS' ? 'success' : 'info'" size="small">
+                {{ managementProtocol }}
+              </el-tag>
+              <div class="form-tip">
+                开启合规后管理面强制仅监听 127.0.0.1；内置 HTTPS 或前置反代二选一。切换 HTTP/HTTPS 监听需重启服务。
+              </div>
+            </el-form-item>
+            <el-form-item label="证书文件（PEM）">
+              <el-input v-model="basic.tlsCertFile" placeholder="TLS/fullchain.pem" class="system-input" />
+              <div class="form-tip">X.509 证书链（leaf 在前）；前置反代模式下可留空</div>
+            </el-form-item>
+            <el-form-item label="私钥文件（PKCS#8 PEM）">
+              <el-input v-model="basic.tlsKeyFile" type="password" show-password
+                        placeholder="TLS/privkey.pem" class="system-input" />
+              <div class="form-tip">必须为 PKCS#8 未加密 PEM（BEGIN PRIVATE KEY）；旧 PKCS#1 请先转换</div>
+            </el-form-item>
+            <el-form-item label="前置反代终结 TLS">
+              <el-switch v-model="basic.tlsTerminatedByProxy" />
+              <div class="form-tip">开启后程序只监听回环 HTTP，要求请求头 X-Forwarded-Proto: https</div>
+            </el-form-item>
+            <el-form-item label="启用 HSTS">
+              <el-switch v-model="basic.tlsHstsEnabled" />
+              <div class="form-tip">仅在合规开启时注入 Strict-Transport-Security（一年，含子域）</div>
+            </el-form-item>
             <el-form-item>
               <el-button type="primary" :loading="saving.system" :disabled="!canWrite('config')"
                          @click="saveSystem">保存合规设置</el-button>
@@ -575,6 +600,10 @@ const shuttingDown = ref(false)
 const basic = reactive({
   dataDir: 'data',
   complianceLevel2: false,
+  tlsCertFile: '',
+  tlsKeyFile: '',
+  tlsHstsEnabled: true,
+  tlsTerminatedByProxy: false,
 
   statsChoice: 24,
   customStatsHours: 24,
@@ -585,6 +614,9 @@ const basic = reactive({
   auditLogRetentionChoice: '90d',
   customAuditLogHours: 24
 })
+
+/** 当前浏览器访问管理面的协议（HTTPS/HTTP）。 */
+const managementProtocol = computed(() => window.location.protocol === 'https:' ? 'HTTPS' : 'HTTP')
 
 const sysInfo = reactive({
   uptimeMillis: 0,
@@ -851,6 +883,10 @@ async function loadAll() {
     const cfg = await fetchConfig()
     basic.dataDir = cfg.storage?.dataDir ?? 'data'
     basic.complianceLevel2 = cfg.compliance?.level2Enabled === true
+    basic.tlsCertFile = cfg.web?.tls?.certFile ?? ''
+    basic.tlsKeyFile = cfg.web?.tls?.keyFile ?? ''
+    basic.tlsHstsEnabled = cfg.web?.tls?.hstsEnabled !== false
+    basic.tlsTerminatedByProxy = cfg.web?.tls?.terminatedByProxy === true
 
     applyStorageRetention(cfg.storage?.statisticsRetention ?? '30d',
       'statisticsRetentionChoice', 'customStatisticsHours')
@@ -929,6 +965,14 @@ async function saveSystem() {
       },
       compliance: {
         level2Enabled: basic.complianceLevel2
+      },
+      web: {
+        tls: {
+          certFile: (basic.tlsCertFile || '').trim(),
+          keyFile: (basic.tlsKeyFile || '').trim(),
+          hstsEnabled: basic.tlsHstsEnabled,
+          terminatedByProxy: basic.tlsTerminatedByProxy
+        }
       }
     })
     ElMessage.success('系统设置已保存到配置文件')

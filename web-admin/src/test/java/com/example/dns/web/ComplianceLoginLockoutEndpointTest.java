@@ -120,7 +120,8 @@ class ComplianceLoginLockoutEndpointTest {
 
         // 2) 打开合规开关（无需重启）
         assertEquals(200, send("PUT", "/api/config",
-                "{\"compliance\":{\"level2Enabled\":true}}", adminToken).statusCode());
+                "{\"compliance\":{\"level2Enabled\":true},"
+                + "\"web\":{\"tls\":{\"terminatedByProxy\":true}}}", adminToken).statusCode());
 
         // 3) (username, ip) 连续失败 5 次
         for (int i = 0; i < 5; i++) {
@@ -178,6 +179,7 @@ class ComplianceLoginLockoutEndpointTest {
     private HttpResponse<String> login(String username, String password) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/auth/login"))
                 .header("Content-Type", "application/json")
+                .header("X-Forwarded-Proto", "https")
                 .POST(HttpRequest.BodyPublishers.ofString(
                         JsonSupport.write(Map.of("username", username, "password", password)),
                         StandardCharsets.UTF_8))
@@ -188,6 +190,7 @@ class ComplianceLoginLockoutEndpointTest {
     private HttpResponse<String> get(String path, String token) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .header("Authorization", "Bearer " + token)
+                .header("X-Forwarded-Proto", "https")
                 .GET()
                 .build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());
@@ -197,6 +200,7 @@ class ComplianceLoginLockoutEndpointTest {
             throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .header("Authorization", "Bearer " + token)
+                .header("X-Forwarded-Proto", "https")
                 .method(method, HttpRequest.BodyPublishers.ofString(
                         jsonBody == null ? "" : jsonBody, StandardCharsets.UTF_8))
                 .build();

@@ -2167,7 +2167,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 : ListenBinding.describe(doqServer.localAddress()) + secureClientHint(config, "doq", config.server().doq().port())));
         System.out.println("  YiANLink : " + (yianLinkServer == null ? "已禁用"
                 : ListenBinding.describe(yianLinkServer.localAddress())));
-        System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用" : ListenBinding.describe(webAdmin.localAddress())));
+        System.out.println("  Web 管理 : " + (webAdmin == null ? "已禁用"
+                : (config.compliance().level2Enabled()
+                        && !config.web().tls().terminatedByProxy() ? "https" : "http")
+                        + "://" + (config.compliance().level2Enabled()
+                                ? "127.0.0.1" : config.web().bindAddress())
+                        + ":" + config.web().port()
+                        + (config.compliance().level2Enabled()
+                                ? "（等保二级 HTTPS）" : "（明文 HTTP）")));
         System.out.println("  预测闸门 : " + (queryGuard == null ? "未启用"
                 : PREDICTIVE_MAX_VIRTUAL_THREADS + " (最小安全 " + PREDICTIVE_MIN_SAFETY_THRESHOLD
                 + ", jerk上限 " + PREDICTIVE_MAX_JERK_LIMIT + ")"));

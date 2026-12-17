@@ -109,7 +109,8 @@ class ComplianceLevel2EndpointTest {
 
         // 2) 打开开关（PUT /api/config，无需重启）
         HttpResponse<String> enable = send("PUT", "/api/config",
-                "{\"compliance\":{\"level2Enabled\":true}}", adminToken);
+                "{\"compliance\":{\"level2Enabled\":true},"
+                + "\"web\":{\"tls\":{\"terminatedByProxy\":true}}}", adminToken);
         assertEquals(200, enable.statusCode(), "开启合规开关必须成功: " + enable.body());
         Map<?, ?> current = json(get("/api/config", adminToken));
         assertTrue(String.valueOf(current).contains("level2Enabled=true"),
@@ -156,6 +157,7 @@ class ComplianceLevel2EndpointTest {
     private Map<?, ?> loginBody(String username, String password) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/auth/login"))
                 .header("Content-Type", "application/json")
+                .header("X-Forwarded-Proto", "https")
                 .POST(HttpRequest.BodyPublishers.ofString(
                         JsonSupport.write(Map.of("username", username, "password", password)),
                         StandardCharsets.UTF_8))
@@ -173,6 +175,7 @@ class ComplianceLevel2EndpointTest {
     private HttpResponse<String> get(String path, String token) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .header("Authorization", "Bearer " + token)
+                .header("X-Forwarded-Proto", "https")
                 .GET()
                 .build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());
@@ -182,6 +185,7 @@ class ComplianceLevel2EndpointTest {
             throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .header("Authorization", "Bearer " + token)
+                .header("X-Forwarded-Proto", "https")
                 .method(method, HttpRequest.BodyPublishers.ofString(
                         jsonBody == null ? "" : jsonBody, StandardCharsets.UTF_8))
                 .build();

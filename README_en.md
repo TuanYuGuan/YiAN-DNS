@@ -39,6 +39,18 @@ We deeply understand that "trust" is the soul of network protocols. YiANDNS is c
 > ⚠️ **Security notice**: the Web admin ships with default credentials `admin` / `admin` (see `web.adminPassword` in the sample config).
 > Before exposing this service to the public internet or any untrusted network, **change the default password** and lock `web.bindAddress` down to a trusted subnet.
 
+### Level-2 Compliance Admin HTTPS
+
+When `compliance.level2Enabled` is enabled, the admin plane is forced to listen on `127.0.0.1` only and requires HTTPS. Choose one:
+
+- **Built-in HTTPS**: set `web.tls.certFile` / `web.tls.keyFile` (X.509 PEM chain + unencrypted PKCS#8 private key); `HttpsServer` terminates TLS after restart.
+- **Reverse proxy**: set `web.tls.terminatedByProxy: true`; Nginx/Apache terminates TLS and forwards to `127.0.0.1:8080`, and must set `X-Forwarded-Proto: https`.
+
+If neither a certificate nor proxy mode is configured, **startup fails** (never silently falls back to plaintext). All
+responses carry `Strict-Transport-Security: max-age=31536000; includeSubDomains` while compliance is on. Disable the
+compliance switch and restart to restore the original plaintext HTTP listener.
+Proxy example: `proxy_pass http://127.0.0.1:8080; proxy_set_header X-Forwarded-Proto https;`
+
 ### 1. Get the Release
 
 - If a Release is published: grab the prebuilt `dns-proxy-1.2.0-Beta.3.jar` from the **Releases** page on the project host (AtomGit) — no local build required.

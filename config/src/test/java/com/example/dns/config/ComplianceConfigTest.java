@@ -51,7 +51,10 @@ class ComplianceConfigTest {
                 + "  udpPort: 15353\n"
                 + "  tcpPort: 15353\n"
                 + "compliance:\n"
-                + "  level2Enabled: true\n");
+                + "  level2Enabled: true\n"
+                + "web:\n"
+                + "  tls:\n"
+                + "    terminatedByProxy: true\n");
         DnsConfig config = DnsConfigManager.fromFiles(on).load();
         assertTrue(config.compliance().level2Enabled());
     }

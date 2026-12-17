@@ -13,6 +13,7 @@
 package com.example.dns.web;
 
 import com.example.dns.cache.DnsCache;
+import com.example.dns.config.DnsConfig;
 import com.example.dns.config.DnsConfigManager;
 import com.example.dns.logging.QueryLogService;
 import com.example.dns.metrics.ConnectionsTracker;
@@ -44,18 +45,23 @@ import com.example.dns.web.controller.ZoneController;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
+import com.example.dns.web.http.WebTlsContext;
 import com.example.dns.web.license.ApiLicenseClient;
 import com.example.dns.web.license.ApiRuleSourceManager;
 import com.example.dns.web.license.LicenseSettingsStore;
 import com.example.dns.web.license.TelemetryReporter;
 import com.example.dns.zone.ZoneManager;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 
+import javax.net.ssl.SSLContext;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
@@ -137,7 +143,44 @@ public final class WebAdminServer implements AdminServer {
 
     @Override
     public void start() throws IOException {
-        server = HttpServer.create(bindAddress, 0);
+        DnsConfig.WebConfig webConfig = configManager.current().web();
+        boolean level2Startup = configManager.current().compliance().level2Enabled();
+        InetSocketAddress effectiveBind = bindAddress;
+        boolean builtInHttps = false;
+        boolean proxyTls = false;
+        if (level2Startup) {
+            // 等保二级：管理面仅监听回环，避免 TLS 之外的管理面直接暴露公网
+            if (!isLoopbackBind(bindAddress)) {
+                System.err.println("[WARN] 等保二级合规要求管理面仅监听回环：web.bindAddress="
+                        + bindAddress.getHostString() + " 已强制改为 127.0.0.1");
+                effectiveBind = new InetSocketAddress("127.0.0.1", bindAddress.getPort());
+            }
+            DnsConfig.WebTlsConfig tls = webConfig.tls();
+            if (tls.terminatedByProxy()) {
+                proxyTls = true;
+            } else {
+                if (!tls.configured()) {
+                    throw new IOException("等保二级合规已开启，但未配置管理面证书："
+                            + "请设置 web.tls.certFile 与 web.tls.keyFile，"
+                            + "或启用 web.tls.terminatedByProxy=true 使用前置反代终结 TLS");
+                }
+                SSLContext sslContext;
+                try {
+                    sslContext = WebTlsContext.create(Path.of(tls.certFile()),
+                            Path.of(tls.keyFile()));
+                } catch (WebTlsContext.TlsConfigException e) {
+                    // 异常消息已脱敏（不含私钥内容），可直接写启动日志
+                    throw new IOException("管理面 HTTPS 启动失败：" + e.getMessage());
+                }
+                HttpsServer httpsServer = HttpsServer.create(effectiveBind, 0);
+                httpsServer.setHttpsConfigurator(new HttpsConfigurator(sslContext));
+                server = httpsServer;
+                builtInHttps = true;
+            }
+        }
+        if (server == null) {
+            server = HttpServer.create(effectiveBind, 0);
+        }
         server.setExecutor(executor);
         // SQLite 持久化服务（可为 null：未启用时审计注入自动跳过、查询接口 503）
         final com.example.dns.storage.AuditLogService auditLog =
@@ -163,6 +206,12 @@ public final class WebAdminServer implements AdminServer {
                                 sqlitePersistence.userStore(), auditLog)
                         : null;
 router.permissionService(permissionService);
+        // 等保二级 Web 安全策略：每次请求读取当前配置快照（开关切换即时生效）
+        router.securityPolicy(
+                () -> configManager.current().compliance().level2Enabled()
+                        && configManager.current().web().tls().hstsEnabled(),
+                () -> configManager.current().compliance().level2Enabled()
+                        && configManager.current().web().tls().terminatedByProxy());
         // 等保二级开关：每次登录/会话校验读取当前配置快照，切换不重启、不影响在途查询
         final BooleanSupplier level2 = () -> configManager != null
                 && configManager.current().compliance().level2Enabled();
@@ -227,9 +276,40 @@ router.permissionService(permissionService);
         // 防搜索引擎抓取（双保险之一）：robots.txt 全量 Disallow，与全站
         // X-Robots-Tag 响应头互补（头的优先级更高，robots.txt 兜底老爬虫）
         router.anonymous("GET", "/robots.txt", this::robotsTxt);
-        server.createContext("/assets/", this::staticAsset);
-        server.createContext("/", router::dispatch);
+        server.createContext("/assets/", exchange -> {
+            if (!router.applySecurity(exchange)) {
+                return;
+            }
+            staticAsset(exchange);
+        });
+        server.createContext("/", exchange -> {
+            if (!router.applySecurity(exchange)) {
+                return;
+            }
+            router.dispatch(exchange);
+        });
         server.start();
+        if (builtInHttps) {
+            System.out.println("[INFO] 管理面已启用 HTTPS: https://"
+                    + effectiveBind.getHostString() + ":" + portOrNull()
+                    + "（HSTS " + (webConfig.tls().hstsEnabled() ? "on" : "off") + "）");
+        } else if (proxyTls) {
+            System.out.println("[INFO] 管理面已启用前置反代 TLS 模式：HTTP 仅监听 "
+                    + effectiveBind.getHostString() + ":" + portOrNull()
+                    + "，要求 X-Forwarded-Proto: https");
+        } else {
+            System.err.println("[WARN] 管理面当前为明文 HTTP（等保二级合规未开启）");
+        }
+    }
+
+    /** 绑定地址是否为回环（仅合规开启时用于强制回环判定）。 */
+    private static boolean isLoopbackBind(InetSocketAddress address) {
+        if (address.getAddress() != null) {
+            return address.getAddress().isLoopbackAddress();
+        }
+        String host = address.getHostString();
+        return "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
+                || "::1".equals(host);
     }
 
     private int portOrNull() {

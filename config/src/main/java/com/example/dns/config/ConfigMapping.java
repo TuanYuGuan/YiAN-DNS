@@ -137,7 +137,16 @@ final class ConfigMapping {
                 web.getString("bindAddress", defaults.web().bindAddress()),
                 web.getInt("port", defaults.web().port()),
                 web.getString("adminUsername", defaults.web().adminUsername()),
-                web.getString("adminPassword", defaults.web().adminPassword()));
+                web.getString("adminPassword", defaults.web().adminPassword()),
+new DnsConfig.WebTlsConfig(
+                        web.node("tls").getString("certFile",
+                                defaults.web().tls().certFile()),
+                        web.node("tls").getString("keyFile",
+                                defaults.web().tls().keyFile()),
+                        web.node("tls").getBoolean("hstsEnabled",
+                                defaults.web().tls().hstsEnabled()),
+                        web.node("tls").getBoolean("terminatedByProxy",
+                                defaults.web().tls().terminatedByProxy())));
 
         ConfigNode yianLink = tree.node("yianlink");
         YiANLinkConfig yianLinkConfig = new YiANLinkConfig(

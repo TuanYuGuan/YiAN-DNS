@@ -20,6 +20,7 @@ import com.example.dns.web.auth.Role;
 import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpsExchange;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BooleanSupplier;
 
 /**
  * 轻量路由：方法+路径精确匹配，统一处理 Bearer 鉴权、RBAC 权限、CORS、JSON 错误封装与异常兜底。
@@ -78,6 +80,10 @@ public final class HttpRouter {
     private boolean enforcePasswordChange;
     /** 细粒度权限服务（null 时资源面路由退化为角色等级判定）。 */
     private PermissionService permissionService;
+    /** 等保二级：是否注入 HSTS（默认关闭，关闭时零行为变化）。 */
+    private BooleanSupplier hstsEnabled = () -> false;
+    /** 等保二级：前置反代模式是否强制 X-Forwarded-Proto=https（默认关闭）。 */
+    private BooleanSupplier requireHttps = () -> false;
 
     public HttpRouter(AuthService auth) {
         this(auth, true);
@@ -110,6 +116,49 @@ public final class HttpRouter {
     public HttpRouter permissionService(PermissionService service) {
         this.permissionService = service;
         return this;
+    }
+
+    /**
+     * 注入等保二级 Web 安全策略（HSTS / 前置反代 X-Forwarded-Proto 校验）。
+     * 供应器每次请求读取当前配置快照，合规开关切换即时生效。
+     *
+     * @param hstsEnabled 是否注入 Strict-Transport-Security（null 视为关闭）
+     * @param requireHttps 是否要求请求为 HTTPS 或 X-Forwarded-Proto=https（null 视为关闭）
+     * @return this
+     */
+    public HttpRouter securityPolicy(BooleanSupplier hstsEnabled, BooleanSupplier requireHttps) {
+        this.hstsEnabled = hstsEnabled == null ? () -> false : hstsEnabled;
+        this.requireHttps = requireHttps == null ? () -> false : requireHttps;
+        return this;
+    }
+
+    /**
+     * 应用等保二级 Web 安全策略（由 WebAdminServer 在路由分发/静态资源前调用）。
+     *
+     * @param exchange 请求
+     * @return true 继续处理；false 已返回 400 HTTPS_REQUIRED
+     * @throws IOException 响应写出失败
+     */
+    public boolean applySecurity(HttpExchange exchange) throws IOException {
+        if (requireHttps.getAsBoolean() && !isSecureRequest(exchange)) {
+            respondJson(exchange, 400, ApiError.of("HTTPS_REQUIRED",
+                    "管理面已启用 HTTPS，请通过 HTTPS 访问"));
+            return false;
+        }
+        if (hstsEnabled.getAsBoolean()) {
+            exchange.getResponseHeaders().set("Strict-Transport-Security",
+                    "max-age=31536000; includeSubDomains");
+        }
+        return true;
+    }
+
+    /** 判断请求是否已加密：内置 HttpsServer 或反代透传 X-Forwarded-Proto=https。 */
+    private static boolean isSecureRequest(HttpExchange exchange) {
+        if (exchange instanceof HttpsExchange) {
+            return true;
+        }
+        String forwarded = exchange.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        return forwarded != null && "https".equalsIgnoreCase(forwarded.trim());
     }
 
     public HttpRouter get(String path, Handler handler) {
