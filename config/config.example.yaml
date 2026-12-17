@@ -101,6 +101,9 @@ cache:
 
 storage:                    # 数据存储根目录：查询日志等数据落盘基准
   dataDir: data             # 相对路径以 Jar 包所在目录为基准解析（默认 <jar目录>/data）；也可填绝对路径
+  statisticsRetention: 30d # 统计数据保留（1h/6h/12h/1d/7d/30d/90d/180d 或自定义）
+  queryLogRetention: 7d    # DNS 访问日志保留；等保二级开启时默认/下限均为 180d
+  auditLogRetention: 90d   # 操作审计日志保留；等保二级开启时默认/下限均为 180d
 
 logging:
   queryLogEnabled: true

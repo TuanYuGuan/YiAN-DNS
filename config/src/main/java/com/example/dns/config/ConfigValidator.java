@@ -97,6 +97,8 @@ public final class ConfigValidator {
 
     /** 等保二级审计日志最低留存：180 天（毫秒）。 */
     private static final long LEVEL2_AUDIT_MIN_RETENTION_MILLIS = 180L * 24 * 3_600_000L;
+    /** 等保二级 DNS 访问日志最低留存：180 天（毫秒）。 */
+    private static final long LEVEL2_QUERY_LOG_MIN_RETENTION_MILLIS = 180L * 24 * 3_600_000L;
 
     private static void validateStorage(DnsConfig config, List<ConfigError> errors) {
         DnsConfig.StorageConfig storage = config.storage();
@@ -106,7 +108,26 @@ public final class ConfigValidator {
         validateRetention("storage.statisticsRetention", storage.statisticsRetention(), errors);
         validateRetention("storage.queryLogRetention", storage.queryLogRetention(), errors);
         validateRetention("storage.auditLogRetention", storage.auditLogRetention(), errors);
+        validateLevel2QueryLogRetention(config, errors);
         validateLevel2AuditRetention(config, errors);
+    }
+
+    /**
+     * 等保二级 DNS 访问日志留存下限校验（后端独立执行，不依赖前端置灰）：
+     * 合规开启时 {@code storage.queryLogRetention} 必须 ≥ 180 天。
+     * 错误信息只说明字段与最小值，不回显其他配置内容。
+     */
+    private static void validateLevel2QueryLogRetention(DnsConfig config,
+                                                        List<ConfigError> errors) {
+        if (!config.compliance().level2Enabled()) {
+            return;
+        }
+        long millis = RetentionMillis.parseToMillis(config.storage().queryLogRetention());
+        if (millis != RetentionMillis.INVALID && millis < LEVEL2_QUERY_LOG_MIN_RETENTION_MILLIS) {
+            errors.add(new ConfigError("storage.queryLogRetention",
+                    "等保二级要求 DNS 访问日志留存不少于 180 天"
+                            + "（storage.queryLogRetention 最小值为 180d）"));
+        }
     }
 
     /**

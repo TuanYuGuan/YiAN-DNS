@@ -50,7 +50,7 @@
 storage:
   dataDir: data
   statisticsRetention: 30d    # 支持 1h/6h/12h/1d/7d/30d/90d/180d 或自定义（如 36h）
-  queryLogRetention: 7d
+  queryLogRetention: 7d     # 等保二级开启且未显式配置时默认 180d，且不得低于 180d
   auditLogRetention: 90d    # 等保二级开启且未显式配置时默认 180d，且不得低于 180d
 ```
 
@@ -62,6 +62,11 @@ storage:
   180d；显式 180d / 360d / 任意自定义 ≥180d 均允许；关闭开关后默认恢复 90d、校验行为
   恢复历史口径，已按 180d 保留的记录不立即回缩，仅在下一次清理时按当前生效阈值执行。
   `storage.queryLogRetention` 不在 P0-4 范围，默认值与校验保持不变。
+- 等保二级访问日志留存（P0-7）：`compliance.level2Enabled=true` 时，`queryLogRetention`
+  未显式配置默认 180d，显式 <180d 拒绝加载/保存（字段 `storage.queryLogRetention`）；
+  关闭合规后未显式配置恢复 7d，已按 180d 留存的记录不立即回缩，下一次清理按关闭态
+  阈值执行。`SqlitePersistenceService` 使用动态 `queryLogRetentionMillisSupplier` 与
+  `SqliteQueryLogStore.purge` 读取生效值；`auditLogRetention` 的 P0-4 逻辑不变。
 - 等保二级审计防删改（P0-5）：`audit_logs` 增加 `prev_hash`/`hash` 列（`ensureColumn`
   幂等补列，旧记录为 NULL）；合规开启时审计写入路径计算 SHA-256 哈希链，并追加写入
   `<dataDir>/audit_trail.log`（append-only，文件失败只 WARN，不影响 SQLite）；

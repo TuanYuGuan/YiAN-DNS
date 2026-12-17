@@ -182,15 +182,19 @@
             </el-form-item>
             <el-form-item label="解析日志保留">
               <el-select v-model="basic.queryLogRetentionChoice" class="time-select">
-                <el-option v-for="o in STORAGE_RETENTION_OPTIONS" :key="'ql:' + o.value" :label="o.label" :value="o.value" />
+                <el-option v-for="o in queryRetentionOptions" :key="'ql:' + o.value"
+                           :label="o.label" :value="o.value" :disabled="o.disabled === true" />
                 <el-option label="自定义" value="custom" />
               </el-select>
               <el-input-number
                 v-if="basic.queryLogRetentionChoice === 'custom'"
                 v-model="basic.customQueryLogHours"
-                :min="1" :max="8760" controls-position="right" class="time-input"
+                :min="queryCustomMinHours" :max="8760" controls-position="right" class="time-input"
               />
               <span class="time-hint">{{ storageRetentionLabel(storageRetentionOf('queryLog')) }}</span>
+              <div v-if="basic.complianceLevel2" class="form-tip">
+                等保二级要求 DNS 访问日志留存不少于 180 天：低于 180 天的选项已置灰，自定义值保存前强制核验 ≥180 天。
+              </div>
             </el-form-item>
             <el-form-item label="操作日志保留">
               <el-select v-model="basic.auditLogRetentionChoice" class="time-select">
@@ -557,6 +561,26 @@ const STORAGE_RETENTION_OPTIONS = [
 
 /** 等保二级审计日志最低留存：180 天 = 4320 小时。 */
 const LEVEL2_AUDIT_MIN_HOURS = 180 * 24
+/** 等保二级 DNS 访问日志最低留存：180 天 = 4320 小时。 */
+const LEVEL2_QUERY_MIN_HOURS = 180 * 24
+
+/**
+ * 访问日志留存下拉：合规开启时 <180d 选项置灰不可选，可选集合仅 180d / 360d / 自定义；
+ * 关闭合规后恢复原全量选项。
+ */
+const queryRetentionOptions = computed(() => {
+  const options = STORAGE_RETENTION_OPTIONS.map(o => ({
+    ...o,
+    disabled: basic.complianceLevel2 && retentionToHours(o.value) < LEVEL2_QUERY_MIN_HOURS
+  }))
+  if (basic.complianceLevel2 || basic.queryLogRetentionChoice === '360d') {
+    return [...options, { label: '360 天', value: '360d', disabled: false }]
+  }
+  return options
+})
+
+/** 合规开启时自定义访问日志留存输入下限（小时）。 */
+const queryCustomMinHours = computed(() => basic.complianceLevel2 ? LEVEL2_QUERY_MIN_HOURS : 1)
 
 const STATS_RETENTION_OPTIONS = [
   { label: '1 天（24 小时）', value: 24 },
@@ -929,7 +953,7 @@ async function loadAll() {
     applyStorageRetention(cfg.storage?.statisticsRetention ?? '30d',
       'statisticsRetentionChoice', 'customStatisticsHours')
     applyStorageRetention(cfg.storage?.queryLogRetention ?? '7d',
-      'queryLogRetentionChoice', 'customQueryLogHours')
+      'queryLogRetentionChoice', 'customQueryLogHours', ['360d'])
     applyStorageRetention(cfg.storage?.auditLogRetention ?? '90d',
       'auditLogRetentionChoice', 'customAuditLogHours', ['360d'])
 
@@ -1023,6 +1047,11 @@ async function saveSystem() {
 async function saveStorage() {
   if (!canWrite('config')) {
     ElMessage.warning('无「配置管理」写权限')
+    return
+  }
+  const queryHours = retentionToHours(storageRetentionOf('queryLog'))
+  if (basic.complianceLevel2 && queryHours < LEVEL2_QUERY_MIN_HOURS) {
+    ElMessage.error('等保二级要求 DNS 访问日志留存不少于 180 天，请选择 180 天或以上')
     return
   }
   const auditHours = retentionToHours(storageRetentionOf('auditLog'))
@@ -1665,9 +1694,15 @@ async function updateRuleList(group) {
   }
 }
 
-// 打开合规开关时若审计留存仍低于 180 天，自动采用合规默认 180d（随后可改 360d/自定义）
+// 打开合规开关时若访问/审计留存仍低于 180 天，自动采用合规默认 180d（随后可改 360d/自定义）
 watch(() => basic.complianceLevel2, enabled => {
-  if (enabled && retentionToHours(storageRetentionOf('auditLog')) < LEVEL2_AUDIT_MIN_HOURS) {
+  if (!enabled) {
+    return
+  }
+  if (retentionToHours(storageRetentionOf('queryLog')) < LEVEL2_QUERY_MIN_HOURS) {
+    basic.queryLogRetentionChoice = '180d'
+  }
+  if (retentionToHours(storageRetentionOf('auditLog')) < LEVEL2_AUDIT_MIN_HOURS) {
     basic.auditLogRetentionChoice = '180d'
   }
 })

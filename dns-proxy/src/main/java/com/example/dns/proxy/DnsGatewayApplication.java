@@ -942,6 +942,11 @@ public final class DnsGatewayApplication implements AutoCloseable {
                     .queryLogRetentionMillis(com.example.dns.config.RetentionMillis
                             .parseOrDefault(storage.queryLogRetention(),
                                     DnsConfig.StorageConfig.DEFAULT_QUERY_LOG_RETENTION))
+                    // 访问日志留存动态阈值：每次清理/querylog-writer purge 读取当前配置
+                    //（合规开关热切换无需重启；不触碰 DNS 查询热路径）
+                    .queryLogRetentionMillisSupplier(() -> com.example.dns.config.RetentionMillis
+                            .parseOrDefault(configManager.current().storage().queryLogRetention(),
+                                    DnsConfig.StorageConfig.DEFAULT_QUERY_LOG_RETENTION))
                     .auditLogRetentionMillis(com.example.dns.config.RetentionMillis
                             .parseOrDefault(storage.auditLogRetention(),
                                     DnsConfig.StorageConfig.DEFAULT_AUDIT_LOG_RETENTION))
@@ -2239,6 +2244,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 ? "未持久化" : "SQLite <dataDir>/yiandns.db:audit_logs，保留 "
                         + config.storage().auditLogRetention()));
         if (config.compliance().level2Enabled()) {
+            System.out.println("            访问日志保留已切换为 180 天（等保二级）");
             System.out.println("            审计日志保留已切换为 180 天（等保二级）");
         }
     }

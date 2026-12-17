@@ -142,8 +142,12 @@ final class ConfigMapping {
         ConfigNode storage = tree.node("storage");
         ConfigNode explicitStorage = explicitTree == null
                 ? ConfigNode.empty() : explicitTree.node("storage");
-        // 仅当用户/运行时显式写了 auditLogRetention 才进入「显式校验」分支；
-        // 未配置时传 null，由 DnsConfig 构造器按合规开关注入 180d（开启）或保留 90d（关闭）。
+        // 仅当用户/运行时显式写了 queryLogRetention/auditLogRetention 才进入「显式校验」分支；
+        // 未配置时传 null，由 DnsConfig 构造器按合规开关注入 180d（开启）或保留 7d/90d（关闭）。
+        String queryLogRetention = explicitStorage.has("queryLogRetention")
+                ? storage.getString("queryLogRetention", null)
+                : (defaults.storage().queryLogRetentionConfigured()
+                        ? defaults.storage().queryLogRetention() : null);
         String auditLogRetention = explicitStorage.has("auditLogRetention")
                 ? storage.getString("auditLogRetention", null)
                 : (defaults.storage().auditLogRetentionConfigured()
@@ -151,7 +155,7 @@ final class ConfigMapping {
         DnsConfig.StorageConfig storageConfig = new DnsConfig.StorageConfig(
                 storage.getString("dataDir", defaults.storage().dataDir()),
                 storage.getString("statisticsRetention", defaults.storage().statisticsRetention()),
-                storage.getString("queryLogRetention", defaults.storage().queryLogRetention()),
+                queryLogRetention,
                 auditLogRetention);
 
         ConfigNode web = tree.node("web");

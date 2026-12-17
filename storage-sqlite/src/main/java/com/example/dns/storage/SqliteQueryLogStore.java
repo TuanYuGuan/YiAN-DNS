@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.LongSupplier;
 
 /**
  * 解析日志的 SQLite 持久化 store（实现 logging 模块 {@link QueryLogStore} SPI）。
@@ -41,15 +42,22 @@ public final class SqliteQueryLogStore implements QueryLogStore {
     private final QueryLogDao dao;
     private final QueryHourAggregator queryHour;
     private final long retentionMillis;
+    private final LongSupplier retentionMillisSupplier;
     private final List<QueryLogEntry> buffer;
     private boolean closed;
 
     SqliteQueryLogStore(SqliteStorage storage, QueryLogDao dao, QueryHourAggregator queryHour,
                         long retentionMillis) {
+        this(storage, dao, queryHour, retentionMillis, null);
+    }
+
+    SqliteQueryLogStore(SqliteStorage storage, QueryLogDao dao, QueryHourAggregator queryHour,
+                        long retentionMillis, LongSupplier retentionMillisSupplier) {
         this.storage = storage;
         this.dao = dao;
         this.queryHour = queryHour;
         this.retentionMillis = retentionMillis;
+        this.retentionMillisSupplier = retentionMillisSupplier;
         this.buffer = new ArrayList<>(BATCH_THRESHOLD);
     }
 
@@ -88,11 +96,25 @@ public final class SqliteQueryLogStore implements QueryLogStore {
     /** 按 {@code storage.queryLogRetention} 删除过期行（querylog-writer 每小时触发）。 */
     @Override
     public synchronized void purge() throws IOException {
-        long threshold = System.currentTimeMillis() - retentionMillis;
+        long threshold = System.currentTimeMillis() - effectiveRetentionMillis();
         try {
             storage.executeWrite(connection -> dao.deleteBefore(connection, threshold));
         } catch (SQLException | RuntimeException e) {
             throw new IOException("SQLite 查询日志过期清理失败: " + e.getMessage(), e);
+        }
+    }
+
+    /** 当前生效保留时长：动态供应器优先，异常/非正值回退构造期固定值。 */
+    private long effectiveRetentionMillis() {
+        LongSupplier supplier = retentionMillisSupplier;
+        if (supplier == null) {
+            return retentionMillis;
+        }
+        try {
+            long value = supplier.getAsLong();
+            return value > 0 ? value : retentionMillis;
+        } catch (RuntimeException e) {
+            return retentionMillis;
         }
     }
 

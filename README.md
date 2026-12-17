@@ -199,7 +199,7 @@ cache:
 storage:                            # 数据存储根目录（查询日志/SQLite 库落盘基准；相对路径以 Jar 所在目录解析）
   dataDir: data
   statisticsRetention: 30d          # 统计数据保留：1h/6h/12h/1d/7d/30d/90d/180d 或自定义（如 36h）
-  queryLogRetention: 7d             # 解析日志（SQLite query_logs 表）保留时长
+  queryLogRetention: 7d             # 解析日志（SQLite query_logs 表）保留时长；等保二级开启时默认/下限均为 180d
   auditLogRetention: 90d            # 操作日志（SQLite audit_logs 表）保留时长；等保二级开启时默认/下限均为 180d
 logging:                            # v1.1.0-Beta3：queryLogPath / retentionHours / storageType
                                     # 已随 JSONL 通道移除，旧值残留时静默忽略（不报错）
@@ -228,6 +228,8 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 > **等保二级审计防删改（P0-5）**：`compliance.level2Enabled=true` 时，`clear-query-log` 不再清除 `audit_logs`；审计清空必须调用独立高危端点 `POST /api/v1/logs/audit/clear`，请求体需 `confirm=true`、审批人 `approver`（不得与操作人相同）与可选 `approvalTime/reason`，清空事件自身（含操作人、审批人、审批时间）先落库并保留。`audit_logs` 新增 `prev_hash`（前驱哈希）与 `hash`（自身哈希）列，启动时自动幂等补列，旧记录保持 NULL；哈希使用 SHA-256，首条从固定 GENESIS 起链。合规开启时同步追加独立文件 `<dataDir>/audit_trail.log`（append-only，写失败只 WARN，不影响 SQLite/DNS），可选通过 `logging.auditSyslogHost` + `logging.auditSyslogPort`（默认 514）转发 syslog。链校验：`GET /api/v1/logs/audit/verify`，启动时自动全量校验一次；发现断裂输出 `[ERROR]` 并写入留痕文件。关闭合规后恢复旧行为：`clear-query-log` 可清 `audit_logs`，不写哈希链、不写独立文件。
 >
 > **等保二级递归 ACL（P0-6）**：`compliance.level2Enabled=true` 时，`server.recursionEnabled=true` 还必须满足来源 IP 命中 `server.allowRecursion` 中的 CIDR 才允许递归；未命中、`allowRecursion` 为空或格式非法配置均按拒绝处理（空列表启动 WARN，非法 CIDR 启动失败）。`server.recursionEnabled=false` 全局关闭优先于 ACL，未命中本地 Zone 一律 REFUSED，不执行 CIDR 匹配。ACL 仅取 DNS 请求的 `clientAddress()`（不读取 `X-Forwarded-For`）；反代场景需由前置代理保留真实源地址或另行扩展。推荐至少配置内网网段（如 `192.168.0.0/16`、`10.0.0.0/8`、`172.16.0.0/12`、`127.0.0.0/8`）及实际客户端 IPv6 前缀。关闭合规后仅由 `recursionEnabled` 控制，无 ACL 检查，允许所有源 IP 递归。
+>
+> **等保二级访问日志留存（P0-7）**：`compliance.level2Enabled=true` 时，`storage.queryLogRetention` 未显式配置默认取 **180d**；显式低于 180d 拒绝加载/保存（错误信息指向 `storage.queryLogRetention` 并说明“等保二级要求 DNS 访问日志留存不少于 180 天”）。允许 180d、360d 或任意自定义 ≥180d；关闭合规后未显式配置恢复默认 7d，已按 180d 留存的记录不立即回缩，仅在下一次清理时按关闭态阈值执行。查询日志与审计日志保留策略相互独立。
 >
 > **JSONL 通道移除（v1.1.0-Beta3）**：查询日志不再写任何 JSONL 文件；
 > `logging.queryLogPath`、`logging.storageType`、`logging.retentionHours`（及 `retentionDays`）
