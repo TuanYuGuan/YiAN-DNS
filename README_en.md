@@ -263,6 +263,18 @@ Everything except login and static pages requires the header `Authorization: Bea
 | GET | /api/queries?q=&status=&reason=&limit=N | Most recent query logs (fuzzy search by domain/client + status/reason filters) |
 | GET | /api/queries/detail?id=<epochMillis> | Single query detail |
 | GET | /api/stats?topN=N | Query statistics and top domains |
+| GET | /api/v1/zones/status | Zone status: view list (default/v4_/v6_) with per-view zone and record counts |
+| POST | /api/v1/zones/upload?view= | Upload a BIND-format `.zone` file (multipart field `file`; full overwrite + hot reload, ZONE WRITE) |
+| GET | /api/v1/zones/export/{view}/{zoneName} | Export a single zone (`text/plain`, `filename="<zoneName>.zone"`; raw on-disk bytes, re-importable losslessly) |
+| GET | /api/v1/zones/export/{view} | Export every zone in a view (`application/zip`, entries `<view>/<zoneName>.zone`; `GET /api/v1/zones/export?view=` is the equivalent query form) |
+| GET | /api/v1/zones/export | Export all views (`application/zip`, `zones-all-<yyyyMMddHHmmss>.zip`, keeps the two-level view directory layout) |
+| POST | /api/v1/zones | Create an empty zone skeleton (body: zoneName + view + type) |
+| POST | /api/v1/zones/views | Create a subnet view (body: cidr, e.g. `10.0.0.0/16` → `v4_10.0.0.0_16`) |
+| PUT | /api/v1/zones/views/{view}/name | Rename a view's display name |
+| DELETE | /api/v1/zones/views/{view} | Delete a view and all its zones (`default` cannot be deleted) |
+| GET/POST/PUT/DELETE | /api/v1/zones/{view}/{zoneName}/records | Record CRUD |
+| PUT | /api/v1/zones/{view}/{zoneName}/move | Move a zone across views |
+| DELETE | /api/v1/zones/{view}/{zoneName} | Delete a single zone |
 | GET | /api/rules?group= | Read a list's local rule text, counts, and upstream source status (group=blocklist/allowlist/rewrite/custom) |
 | POST | /api/rules | Append rule text (body: content + group=blocklist/allowlist/rewrite/custom); persists to `data/filters/user-rules.tsv` and hot-rebuilds the filter engine asynchronously |
 | PUT | /api/rules | Replace an entire rule group with text (group=blocklist/allowlist/rewrite/custom) |
@@ -288,6 +300,15 @@ Everything except login and static pages requires the header `Authorization: Bea
 | GET | /api/metrics/performance | Home-page performance (refresh every ~5s): Peak QPS card = highest 60-second window average since startup (`peakQps.lifetime`, monotonically non-decreasing; `peakQps.value` is the last-1h window peak for diagnostics only), 60-second P50/P95/P99/P999, parse failures in three scopes (60s `total/rate`, current-hour `currentHour`, since-startup `lifetime` = card value) and a 5s × 60-point realtime series |
 | GET | /api/metrics/history | Home-page last-12h series (refresh every ~30s): per-second QPS (43200 points) + hourly queries/blocked/failures/peak QPS/cache hit rate (12 points each, single-hour metrics) |
 | GET | /index.html | Admin UI (anonymous) |
+
+### Zone & Export
+
+- **Import**: `POST /api/v1/zones/upload?view=<view>` accepts a BIND-format `.zone` file (multipart field `file`), fully overwriting `data/zones/<view>/<zoneName>.zone` and hot-reloading; `view` is `default` or a `v4_*` / `v6_*` directory derived from the subnet.
+- **Export (read-only)**: three granularities — single zone (`.zone` file), per-view zip, all-views zip. Zip entries are always the two-level `<view>/<zoneName>.zone`, mirroring the on-disk layout, so a whole archive can be extracted back into `data/zones/` or each file re-imported. Export only reads raw disk bytes: it never modifies zone data, never triggers a hot reload, and never takes the write lock.
+- **Format compatibility**: exported content is byte-identical to what import writes (SOA/NS skeleton records included), so an exported `.zone` round-trips losslessly through `POST /api/v1/zones/upload`.
+- **Path safety**: `view` / `zoneName` share the exact whitelist and normalization checks used by import — `../`, absolute paths and illegal characters are rejected; zip entry names are built solely from on-disk filenames, never from external input.
+- **Edge cases**: with no `data/zones` root (a deployment that never imported a zone) an all-views export returns 200 with an empty zip; an unknown view returns 404 `VIEW_NOT_FOUND`; an unknown zone returns 404 `ZONE_NOT_FOUND`.
+- **Permissions & audit**: export requires the ZONE resource READ permission (derived automatically for GET — `HttpRouter` defaults GET to READ when no explicit need is declared), otherwise 403; when the audit service is wired, every export records a `ZONE_EXPORT` audit event (operator, client IP, scope, zone count) to trace “who exported zone data”, distinct from the write-path `ZONE_UPDATE`.
 
 ### Home Monitoring Semantics
 

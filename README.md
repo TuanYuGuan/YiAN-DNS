@@ -258,6 +258,18 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | GET | /api/queries?q=&status=&reason=&limit=N | 最近查询日志（域名/客户端模糊搜索 + 状态/原因过滤） |
 | GET | /api/queries/detail?id=<时间戳毫秒> | 单条查询详情 |
 | GET | /api/stats?topN=N | 查询统计与 Top 域名 |
+| GET | /api/v1/zones/status | Zone 区状态：视图列表（default/v4_/v6_）与各视图 Zone、记录计数 |
+| POST | /api/v1/zones/upload?view= | 上传 BIND 格式 `.zone` 文件导入（multipart 字段 `file`，全量覆盖写并热重载，ZONE WRITE） |
+| GET | /api/v1/zones/export/{view}/{zoneName} | 导出单个 Zone（`text/plain`，`filename="<zoneName>.zone"`，磁盘原始字节，可直接回传导入接口无损还原） |
+| GET | /api/v1/zones/export/{view} | 导出某视图全部 Zone（`application/zip`，条目 `<view>/<zoneName>.zone`；`GET /api/v1/zones/export?view=` 为等价 query 写法） |
+| GET | /api/v1/zones/export | 导出全部视图（`application/zip`，`zones-all-<yyyyMMddHHmmss>.zip`，保留 view 两层目录结构） |
+| POST | /api/v1/zones | 新建空 Zone 骨架（body: zoneName + view + type） |
+| POST | /api/v1/zones/views | 新建网段视图（body: cidr，如 `10.0.0.0/16` → `v4_10.0.0.0_16`） |
+| PUT | /api/v1/zones/views/{view}/name | 重命名视图显示名 |
+| DELETE | /api/v1/zones/views/{view} | 删除视图及其全部 Zone（`default` 不可删） |
+| GET/POST/PUT/DELETE | /api/v1/zones/{view}/{zoneName}/records | 解析记录增删改查 |
+| PUT | /api/v1/zones/{view}/{zoneName}/move | 跨视图移动 Zone |
+| DELETE | /api/v1/zones/{view}/{zoneName} | 删除单个 Zone |
 | GET | /api/rules?group= | 读取某个列表的本地规则原文、计数与上游源状态（group=blocklist/allowlist/rewrite/custom） |
 | POST | /api/rules | 追加规则文本（body: content + group=blocklist/allowlist/rewrite/custom），持久化至 `data/filters/user-rules.tsv` 并异步热重建过滤引擎 |
 | PUT | /api/rules | 用文本整体替换某个规则组（group=blocklist/allowlist/rewrite/custom） |
@@ -283,6 +295,15 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 | GET | /api/metrics/performance | 首页性能指标（建议 5 秒刷新）：峰值 QPS 卡片 = 启动至今最高 60 秒窗口平均（`peakQps.lifetime`，单调不减；`peakQps.value` 为最近 1 小时窗口峰值，仅诊断用）、最近 60 秒 P50/P95/P99/P999、解析失败三口径（60 秒 `total/rate`、当前小时 `currentHour`、启动至今累计 `lifetime` = 卡片主值）与 5 秒 × 60 点实时序列 |
 | GET | /api/metrics/history | 首页最近 12 小时曲线（建议 30 秒刷新）：秒级 QPS（43200 点）+ 小时级查询量/拦截量/解析失败/峰值 QPS/缓存命中率（各 12 点，单小时指标） |
 | GET | /index.html | 管理页（匿名） |
+
+### Zone 区与导出
+
+- **导入**：`POST /api/v1/zones/upload?view=<view>` 接收 BIND 格式 `.zone` 文件（multipart 字段 `file`），全量覆盖写入 `data/zones/<view>/<zoneName>.zone` 并热重载；`view` 为 `default` 或由网段自动生成的 `v4_*` / `v6_*` 目录。
+- **导出（只读）**：三种粒度——单 Zone（`.zone` 文件）、单视图 zip、全部视图 zip。zip 条目固定两层 `<view>/<zoneName>.zone`，与磁盘目录同构，整包可解压回 `data/zones/` 还原，也可逐文件经导入接口回读。导出仅读磁盘原始字节，不修改任何 Zone 数据、不触发热重载、不占写锁。
+- **格式兼容**：导出内容与导入互为恒等（含 SOA/NS 骨架记录），导出的 `.zone` 可直接经 `POST /api/v1/zones/upload` 无损还原。
+- **路径安全**：`view` / `zoneName` 与导入共用同一白名单与规范化校验，拒绝 `../`、绝对路径与非法字符；zip 条目名 100% 由磁盘文件名拼接，不含任何外部输入。
+- **边界行为**：`data/zones` 根目录不存在（从未导入过 Zone 的部署）时全量导出返回 200 空 zip；指定不存在的视图返回 404 `VIEW_NOT_FOUND`；单 Zone 不存在返回 404 `ZONE_NOT_FOUND`。
+- **权限与审计**：导出走 ZONE 资源面 READ（GET 自动判定，`HttpRouter` 对无显式需求面的 GET 默认 READ），无权限返回 403；审计服务装配时每次导出写入 `ZONE_EXPORT` 审计事件（操作人、客户端 IP、导出范围、Zone 数量），用于追溯“谁导走了 Zone 数据”，区别于写操作的 `ZONE_UPDATE`。
 
 ### 首页监控口径
 
