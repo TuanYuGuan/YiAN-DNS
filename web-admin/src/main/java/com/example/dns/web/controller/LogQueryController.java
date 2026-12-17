@@ -132,9 +132,14 @@ public final class LogQueryController {
         router.get("/api/v1/logs/settings", this::settings);
         // 日志设置写入归「配置管理」资源面；日志查看为纯只读展示（保持角色级只读）
         router.res("PUT", "/api/v1/logs/settings", Resource.CONFIG, this::updateSettings);
-        // P0-5 审计防删改：链校验（只读）+ 高危清空（独立维护清理权限面）
+        // P0-5 审计防删改：链校验（只读）+ 高危清空。
+        // B3 权限提升：清空从 MAINTENANCE 面收敛为 SUPER_ADMIN 专属路由
+        // （不带 resource 面 → 不接受细粒度覆盖降权，ADMIN 默认 403）
         router.res("GET", "/api/v1/logs/audit/verify", Resource.MAINTENANCE, this::verifyAuditChain);
-        router.res("POST", "/api/v1/logs/audit/clear", Resource.MAINTENANCE, this::clearAuditLogs);
+        // B6-3：DB↔append-only 文件对账（防「有 DB 写权限者重算整链」绕过 verifyChain）
+        router.res("GET", "/api/v1/logs/audit/reconcile", Resource.MAINTENANCE,
+                this::reconcileAuditTrail);
+        router.superAdmin("POST", "/api/v1/logs/audit/clear", this::clearAuditLogs);
         router.template("GET", "/api/v1/logs/{type}", this::list);
     }
 
@@ -671,11 +676,49 @@ public final class LogQueryController {
     }
 
     /**
-     * POST /api/v1/logs/audit/clear：等保二级审计高危清空（合规关闭时拒绝）。
-     * 请求体：{@code {"confirm":true,"approver":"审批人","approvalTime":"...","reason":"..."}}。
-     * 清空事件先落库并保留，删除其余审计记录。
+     * GET /api/v1/logs/audit/reconcile（B6-3）：DB 链行与 append-only 留痕文件对账。
+     * 防线：有 DB 写权限者重算整链+刷新锚点可骗过 verifyChain，但文件在 DB 之外
+     * 独立留存，DB hash 序列与文件不一致即被发现。返回 HTTP 200 + ok 字段，
+     * 由前端/运维按 ok=false 告警。
      */
-    private void clearAuditLogs(HttpExchange exchange, Map<String, String> query) throws Exception {
+    private void reconcileAuditTrail(HttpExchange exchange, Map<String, String> query)
+            throws Exception {
+        if (persistence == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
+                    "SQLite 持久化未启用，无法执行审计对账"));
+            return;
+        }
+        try {
+            AuditLogService.TrailReconciliation result =
+                    persistence.auditLog().reconcileTrail();
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("ok", result.ok());
+            body.put("dbRows", result.dbRows());
+            body.put("fileRows", result.fileRows());
+            body.put("mismatchCount", result.mismatchCount());
+            body.put("fileOnlyCount", result.fileOnlyCount());
+            body.put("firstMismatchId", result.firstMismatchId());
+            body.put("message", result.message());
+            HttpRouter.respondJson(exchange, 200, body);
+        } catch (SQLException | java.io.IOException e) {
+            System.err.println("[ERROR] 审计 DB↔文件对账失败: " + e);
+            HttpRouter.respondJson(exchange, 500,
+                    ApiError.of("AUDIT_RECONCILE_FAILED", "审计对账失败("
+                            + e.getClass().getSimpleName() + ")"));
+        }
+    }
+
+    /**
+     * POST /api/v1/logs/audit/clear：等保二级审计高危清空（合规关闭时拒绝）。
+     * <p>B3 双人审批真实性：请求体必须携带 {@code approverToken}（审批人的独立
+     * Bearer 会话或 API Token），服务端验证其解出的用户名等于 {@code approver}
+     * 且不等于操作人——任意字符串/伪造 token/自审批一律拒绝；审批人凭证无法
+     * 验证时（auth 缺失）fail-closed。{@code approvalTime} 由服务端生成，
+     * 客户端传入值一律忽略。路由为 SUPER_ADMIN 专属（ADMIN 403）。</p>
+     * 请求体：{@code {"confirm":true,"approver":"...","approverToken":"...","reason":"..."}}。
+     */
+    private void clearAuditLogs(HttpExchange exchange, Map<String, String> query)
+            throws Exception {
         if (persistence == null) {
             HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
                     "SQLite 持久化未启用，无法清空审计日志"));
@@ -705,16 +748,45 @@ public final class LogQueryController {
                     "必须提供审批人（双人审批）"));
             return;
         }
-        if (operator.equalsIgnoreCase(approver)) {
+        // B3：审批人标识长度与字符限制（仅可打印 ASCII，无空白/控制字符/分隔符）
+        if (approver.length() > 64 || !approver.matches("[!-~]{1,64}")) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_INVALID",
+                    "审批人仅允许 1-64 位可见 ASCII 字符（不含空格与控制字符）"));
+            return;
+        }
+        // B3：审批人必须真实认证——approverToken 解出的会话用户名须等于 approver
+        String approverToken = textValue(body.get("approverToken"));
+        if (approverToken.isEmpty()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_UNVERIFIED",
+                    "必须提供审批人的独立凭证 approverToken（会话或 API Token），"
+                            + "不接受任意字符串冒充审批人"));
+            return;
+        }
+        AuthService.Session approverSession = auth == null ? null : auth.validate(approverToken);
+        if (approverSession == null) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_UNVERIFIED",
+                    "审批人凭证无效（不存在/已过期/已吊销），双人审批无法验证"));
+            return;
+        }
+        if (!approverSession.username().equalsIgnoreCase(approver)) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_MISMATCH",
+                    "审批人字段与审批凭证所属用户不一致"));
+            return;
+        }
+        if (operator.equalsIgnoreCase(approverSession.username())) {
             HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_SELF",
                     "审批人不能与操作人相同（必须双人审批）"));
             return;
         }
-        String approvalTime = textValue(body.get("approvalTime"));
-        String reason = textValue(body.get("reason"));
+        // B3：reason 长度限制与控制字符剥离（换行/回车会破坏单行审计展示）
+        String reason = textValue(body.get("reason")).replaceAll("[\\r\\n]", " ");
+        if (reason.length() > 500) {
+            reason = reason.substring(0, 500);
+        }
         try {
+            // approvalTime 不再信任客户端：服务端 clearWithAudit 内以 Instant.now() 生成
             AuditLogService.ClearResult result = persistence.clearAuditLogsWithApproval(
-                    operator, remoteIp(exchange), approver, approvalTime, reason);
+                    operator, remoteIp(exchange), approver, null, reason);
             Map<String, Object> bodyOut = new LinkedHashMap<>();
             bodyOut.put("ok", result.cleared());
             bodyOut.put("deleted", result.deleted());
@@ -730,6 +802,7 @@ public final class LogQueryController {
                             + e.getClass().getSimpleName() + ")"));
         }
     }
+
 
     private static String textValue(Object value) {
         return value == null ? "" : String.valueOf(value).trim();

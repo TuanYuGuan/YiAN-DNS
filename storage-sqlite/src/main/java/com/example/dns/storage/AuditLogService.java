@@ -132,6 +132,19 @@ public final class AuditLogService implements AutoCloseable {
     private boolean chainActive;
     /** 清空代际：用于丢弃清理前已在途的旧批次，防止清空后旧审计回写。 */
     private final AtomicLong clearEpoch = new AtomicLong();
+    /**
+     * B4：最近一次高危清空（clearWithAudit）的截断时刻（毫秒，0=从未清空）。
+     * 降级文件中 {@code timestamp <= cutoff} 的行视为清空前旧记录——salvage/close
+     * 消费时直接删除、绝不复活；同时供 writeBatch 跨代际批次分层（防误丢清空后新行）。
+     * 仅 clearWithAudit（合规路径）设置；clearAll（合规关历史路径）不动，红线 2 零影响。
+     */
+    private final AtomicLong fallbackCutoffMs = new AtomicLong();
+    /** B4：salvage/close 消费时按 cutoff 丢弃的降级记录数（诊断用）。 */
+    private final AtomicLong fallbackDiscarded = new AtomicLong();
+    /** B5：SQLite 落库失败次数（批次已尝试回落降级文件；诊断/告警用）。 */
+    private final AtomicLong dbWriteFailures = new AtomicLong();
+    /** B5：落库失败告警节流时间戳。 */
+    private final AtomicLong dbFailAlarmAtMs = new AtomicLong();
     private final Thread worker;
 
     AuditLogService(SqliteStorage storage, AuditLogDao dao, int queueCapacity) {
@@ -300,9 +313,24 @@ public final class AuditLogService implements AutoCloseable {
      * 审计日志属于合规证据，静默丢弃等于销毁证据——所以与解析日志通道不同，
      * 这里必须让运维"看得见"：stderr 的 ERROR 供现场排查，
      * {@code dns.audit.dropped_total} 供 Prometheus 阈值告警（&gt;0 即告警）。
+     * <p>队列满路径保留既有告警文案 {@code 审计日志队列已满，发生丢弃！}
+     * （AuditLogQueueDropTest 契约）。</p>
      */
     private void onDropped() {
-        long total = dropped.incrementAndGet();
+        recordDrop(1, "审计日志队列已满，发生丢弃！");
+    }
+
+    /** 批次粒度丢弃（B5：落库与回落均失败时整批计数），告警文案区分于队列满场景。 */
+    private void onDropped(int count) {
+        recordDrop(count, "审计日志落库与降级回落均失败，发生丢弃！");
+    }
+
+    /** 丢弃公共路径：累计计数 → 指标回调 → 按秒节流 ERROR 告警。 */
+    private void recordDrop(int count, String headline) {
+        if (count <= 0) {
+            return;
+        }
+        long total = dropped.addAndGet(count);
         LongConsumer listener = dropListener;
         if (listener != null) {
             try {
@@ -314,7 +342,7 @@ public final class AuditLogService implements AutoCloseable {
         long now = System.currentTimeMillis();
         long last = lastAlarmAtMs.get();
         if (now - last >= DROP_ALARM_INTERVAL_MS && lastAlarmAtMs.compareAndSet(last, now)) {
-            System.err.println("[ERROR] 审计日志队列已满，发生丢弃！累计丢弃=" + total
+            System.err.println("[ERROR] " + headline + "本次=" + count + "，累计丢弃=" + total
                     + "（VIP 容量=" + queue.size() + "/" + queue.remainingCapacity()
                     + "，指标 dns.audit.dropped_total 已同步累加，请检查磁盘 IO 与 SQLite 状态）");
         }
@@ -350,13 +378,16 @@ public final class AuditLogService implements AutoCloseable {
         List<AuditLogRecord> batch = new ArrayList<>(BATCH_SIZE);
         while (running.get() || !queue.isEmpty()) {
             try {
-                long epoch = clearEpoch.get();
                 AuditLogRecord first = queue.poll(200, TimeUnit.MILLISECONDS);
                 if (first == null) {
                     // 队列空闲：检查降级文件是否有积压条目需要捞回落库
                     salvageFallback();
                     continue;
                 }
+                // B5-3：epoch 在 poll 之后捕获——若在 poll 前捕获，「读到旧代际后清空
+                // 才完成」会把清空后新入队行按旧代际误丢；poll 后捕获 + writeBatch 内
+                // cutoff 分层把竞态窗口收口（真旧行丢弃、新行保留）。
+                long epoch = clearEpoch.get();
                 batch.add(first);
                 queue.drainTo(batch, BATCH_SIZE - 1);
                 writeBatch(batch, epoch);
@@ -374,22 +405,70 @@ public final class AuditLogService implements AutoCloseable {
         writeBatch(batch, clearEpoch.get());
     }
 
-    private void writeBatch(List<AuditLogRecord> batch) {
-        writeBatch(batch, clearEpoch.get());
+    private boolean writeBatch(List<AuditLogRecord> batch) {
+        return writeBatch(batch, clearEpoch.get(), false);
+    }
+
+    private boolean writeBatch(List<AuditLogRecord> batch, long epoch) {
+        return writeBatch(batch, epoch, false);
     }
 
     /**
-     * 批量落盘：合规开启时在写 SQLite 前按批次顺序串起 prev_hash 哈希链；
+     * 批量落盘（B5 重写）：合规开启时在写 SQLite 前按批次顺序串起 prev_hash 哈希链；
      * 写库成功后再追加审计留痕文件/转发 syslog（失败只 WARN）。
-     * 与 clearAll/clearWithAudit 通过 writeGuard 互斥；清空代际变化时丢弃清空前旧批次。
+     * 与 clearAll/clearWithAudit 通过 writeGuard 互斥。
+     *
+     * <p><b>B5 契约：</b></p>
+     * <ul>
+     *   <li>跨清空代际批次按 {@link #fallbackCutoffMs} 分层：清空前旧记录丢弃（输出
+     *       留痕非静默），清空后新记录保留并以当前代际写入（防误丢）；无 cutoff 的
+     *       历史路径维持整批丢弃语义但同样输出留痕；</li>
+     *   <li>SQLite 落库失败不再静默：队列来源批次逐条回落降级文件（司法留痕不丢），
+     *       回落也失败才计入 {@code dns.audit.dropped_total}；全程 ERROR + 计数；</li>
+     *   <li>{@code fileSource=true}（close 排空）失败时<b>不回写</b>——行仍在降级文件
+     *       中，调用方保留文件待下次启动重试（journal：先确认 DB 成功再截断）。</li>
+     * </ul>
+     *
+     * @param fileSource 批次是否来自降级文件（close 排空路径）
+     * @return true 批次已处置（落库成功或按代际正确丢弃）；false 落库失败
      */
-    private void writeBatch(List<AuditLogRecord> batch, long epoch) {
+    private boolean writeBatch(List<AuditLogRecord> batch, long epoch, boolean fileSource) {
         if (batch.isEmpty()) {
-            return;
+            return true;
         }
         synchronized (writeGuard) {
-            if (epoch != clearEpoch.get()) {
-                return;
+            long current = clearEpoch.get();
+            if (epoch != current) {
+                long cutoff = fallbackCutoffMs.get();
+                if (cutoff > 0) {
+                    // B4/B5：按清空截断线分层——真旧行（ts<=cutoff）丢弃防复活，
+                    // 清空后新行（poll/清空竞态窗口产物）保留写入防误丢
+                    List<AuditLogRecord> fresh = new ArrayList<>(batch.size());
+                    long stale = 0;
+                    for (AuditLogRecord record : batch) {
+                        if (record == null) {
+                            continue;
+                        }
+                        if (record.timestampEpochMs() <= cutoff) {
+                            stale++;
+                        } else {
+                            fresh.add(record);
+                        }
+                    }
+                    if (stale > 0) {
+                        System.err.println("[WARN] 审计批次跨清空代际：丢弃 " + stale
+                                + " 条清空前旧记录（cutoff=" + cutoff + "，防复活）");
+                    }
+                    if (fresh.isEmpty()) {
+                        return true;
+                    }
+                    batch = fresh;
+                } else {
+                    // 历史语义（合规关 clearAll / 从未高危清空）：整批丢弃，输出留痕非静默
+                    System.err.println("[INFO] 审计批次跨清空代际（无 cutoff 历史路径），丢弃 "
+                            + batch.size() + " 条清空前在途记录");
+                    return true;
+                }
             }
             boolean enabled = isComplianceEnabled();
             List<AuditLogRecord> rowsToInsert = batch;
@@ -416,7 +495,7 @@ public final class AuditLogService implements AutoCloseable {
                     prev = hash;
                 }
                 if (chained.isEmpty()) {
-                    return;
+                    return true;
                 }
                 rowsToInsert = chained;
                 trailEntries = pendingTrail;
@@ -445,9 +524,45 @@ public final class AuditLogService implements AutoCloseable {
                     appendAuditTrail(trailEntries);
                     forwardSyslog(trailEntries);
                 }
-            } catch (SQLException | RuntimeException ignored) {
-                // 落盘失败不重试也不炸管理面，行为与查询日志通道一致（丢弃可见由 dropped 统计）
+                return true;
+            } catch (SQLException | RuntimeException e) {
+                // B5：落库失败绝不静默——计数 + 节流 ERROR + 按来源分流处置
+                dbWriteFailures.incrementAndGet();
+                if (fileSource) {
+                    // close 排空：行仍在降级文件中，保留文件待下次启动 salvage 重试
+                    alarmDbWriteFailure(e, "降级文件批次落库失败，文件保留待重试（"
+                            + rows.size() + " 条）");
+                    return false;
+                }
+                // 队列来源：批次逐条回落降级文件，保证司法留痕不丢
+                boolean recovered = fallbackFile != null;
+                if (recovered) {
+                    for (AuditLogRecord record : rows) {
+                        if (!appendFallback(record)) {
+                            recovered = false;
+                            break;
+                        }
+                    }
+                }
+                if (recovered) {
+                    alarmDbWriteFailure(e, "已回落降级文件（" + rows.size() + " 条）");
+                    return true;
+                }
+                // 回落也失败（磁盘真故障）：计入丢弃并触发指标/节流 ERROR 告警
+                onDropped(rows.size());
+                alarmDbWriteFailure(e, "回落降级文件失败，已计入丢弃（" + rows.size() + " 条）");
+                return false;
             }
+        }
+    }
+
+    /** B5：落库失败节流 ERROR 告警（1 秒 1 条），附处置方式说明。 */
+    private void alarmDbWriteFailure(Exception cause, String disposition) {
+        long now = System.currentTimeMillis();
+        long last = dbFailAlarmAtMs.get();
+        if (now - last >= DROP_ALARM_INTERVAL_MS && dbFailAlarmAtMs.compareAndSet(last, now)) {
+            System.err.println("[ERROR] 审计日志 SQLite 落库失败（累计失败=" + dbWriteFailures.get()
+                    + "）：" + disposition + "；原因=" + cause);
         }
     }
 
@@ -523,10 +638,20 @@ public final class AuditLogService implements AutoCloseable {
      * <p>仅当 {@code compliance.level2Enabled=true} 时允许调用；审批人不得与操作人相同。
      * 若当前合规关闭，调用方应走历史 clearAll 行为。</p>
      *
+     * <p><b>B3 双人审批与链完整性契约：</b></p>
+     * <ul>
+     *   <li>{@code approvalTime} 入参<b>仅兼容保留、一律忽略</b>——审批时间由服务端
+     *       {@code Instant.now()} 生成，客户端不可伪造/回填；</li>
+     *   <li>清空前<b>强制 verifyChain()</b>：链已断裂时仍执行清空（业务语义），
+     *       但断裂状态必须写入清空事件 details（{@code chainBroken=true} 等）并追加
+     *       INTEGRITY_FAILED 留痕——<b>不得掩盖既有篡改</b>；</li>
+     *   <li>approver 长度 1-64 且仅可见 ASCII（控制层已校验，服务层兜底）。</li>
+     * </ul>
+     *
      * @param operator     操作人（当前会话用户名）
      * @param clientIp     操作来源 IP
-     * @param approver     审批人（双人审批）
-     * @param approvalTime 审批时间文本（服务端也会在事件 details 中记录）
+     * @param approver     审批人（双人审批；真实性由控制层 approverToken 认证）
+     * @param approvalTime 已废弃：客户端时间不可信，服务端生成（参数保留兼容旧调用）
      * @param reason       清空原因（可空）
      * @return 清空结果（删除条数 + 保留事件 id）
      * @throws SQLException SQL 失败
@@ -540,14 +665,45 @@ public final class AuditLogService implements AutoCloseable {
         if (approval.isEmpty()) {
             throw new IllegalArgumentException("审批人不能为空");
         }
+        if (approval.length() > 64 || !approval.matches("[!-~]{1,64}")) {
+            throw new IllegalArgumentException("审批人仅允许 1-64 位可见 ASCII 字符");
+        }
         String actor = operator == null || operator.isBlank() ? "anonymous" : operator.trim();
         if (actor.equalsIgnoreCase(approval)) {
             throw new IllegalArgumentException("审批人不能与操作人相同（必须双人审批）");
         }
-        String approvedAt = approvalTime == null || approvalTime.isBlank()
-                ? Instant.now().toString() : approvalTime.trim();
-        String reasonText = reason == null ? "" : reason.trim();
+        // B3：审批时间由服务端生成，approvalTime 入参不再信任（防回填/伪造）
+        String approvedAt = Instant.now().toString();
+        String reasonText = reason == null ? "" : reason.trim().replaceAll("[\\r\\n]", " ");
+        if (reasonText.length() > 500) {
+            reasonText = reasonText.substring(0, 500);
+        }
         synchronized (writeGuard) {
+            // B4：先按统一锁序（writeGuard → fallbackLock 单向）处理降级文件并设立
+            // 截断线，再清队列/清库——与 salvage/close 的并发窗口由 cutoff 封死，
+            // 旧 fallback 记录在任何消费路径都不会被复活。
+            long clearAt = System.currentTimeMillis();
+            fallbackCutoffMs.set(clearAt);
+            if (fallbackFile != null) {
+                synchronized (fallbackLock) {
+                    try {
+                        ensureFallbackChannelLocked(fallbackFile);
+                        fallbackChannel.truncate(0);
+                    } catch (IOException e) {
+                        // 截断失败不阻断清空：cutoff 仍会在后续消费时丢弃旧行（兜底）
+                        System.err.println("[WARN] 审计高危清空时降级文件截断失败（由 cutoff 兜底）: "
+                                + e.getMessage());
+                    }
+                }
+            }
+            // B3：清空前强制链校验——断裂状态必须随清空事件留痕，不得被清空掩盖
+            ChainVerification preCheck;
+            try {
+                preCheck = verifyChain();
+            } catch (SQLException | RuntimeException e) {
+                preCheck = new ChainVerification(false, 0, 0L,
+                        "清空前链校验执行失败: " + e.getClass().getSimpleName());
+            }
             queue.clear();
             clearEpoch.incrementAndGet();
             if (!chainActive) {
@@ -562,6 +718,11 @@ public final class AuditLogService implements AutoCloseable {
             // 旧链尾哈希写入 details 供审计取证（旧链在 append-only 文件中仍可追溯）。
             if (!AuditHashChain.GENESIS.equals(lastHash)) {
                 details += "; previousTailHash=" + lastHash;
+            }
+            // B3：链已断裂时把断裂状态写入清空事件（清空动作本身不得掩盖篡改痕迹）
+            if (!preCheck.intact()) {
+                details += "; chainBroken=true; chainBrokenAt=" + preCheck.brokenRecordId()
+                        + "; chainBrokenReason=" + preCheck.message();
             }
             AuditLogRecord clearEventBase = new AuditLogRecord(System.currentTimeMillis(), actor,
                     clientIp, "AUDIT_LOG_CLEAR", "audit_logs", details)
@@ -583,7 +744,13 @@ public final class AuditLogService implements AutoCloseable {
             List<TrailEntry> trail = List.of(new TrailEntry(clearEvent, clearHash));
             appendAuditTrail(trail);
             forwardSyslog(trail);
-            return new ClearResult(true, result[1], result[0], "已清空");
+            if (!preCheck.intact()) {
+                // 断裂状态同步追加 INTEGRITY_FAILED 留痕（append-only 文件独立于 DB）
+                appendRawAuditTrail("INTEGRITY_FAILED|" + System.currentTimeMillis()
+                        + "|pre-clear verify: " + preCheck.message());
+            }
+            return new ClearResult(true, result[1], result[0],
+                    preCheck.intact() ? "已清空" : "已清空（清空前链校验存在断裂，详见事件 chainBroken）");
         }
     }
 
@@ -635,6 +802,16 @@ public final class AuditLogService implements AutoCloseable {
     /**
      * 全量校验审计哈希链（启动时也调用一次）。
      *
+     * <p><b>B6 增强：</b></p>
+     * <ul>
+     *   <li>NULL-prev 伪造行检测：链首之后出现的 {@code prev_hash IS NULL} 行视为
+     *       可疑/断裂（宁可疑不漏报；合规开关切换期的合法 NULL 行若落在链首之后
+     *       也会被报出，message 注明需人工核实）；</li>
+     *   <li>存在链行时强制要求 {@code audit_chain_state}，锚点缺失即断裂
+     *       （防「删锚点+调尾条」绕过）；</li>
+     *   <li>链内一致性与首尾锚点比对沿用既有逻辑。</li>
+     * </ul>
+     *
      * @return 校验结果；{@code intact=false} 时 {@code brokenRecordId} 给出首个断裂点
      * @throws SQLException 读取失败
      */
@@ -642,21 +819,42 @@ public final class AuditLogService implements AutoCloseable {
         if (!isComplianceEnabled()) {
             return new ChainVerification(true, 0, 0, "合规关闭，未启用哈希链");
         }
-        List<AuditLogDao.ChainRow> rows = storage.executeRead(dao::selectChainAscending);
+        List<AuditLogDao.ChainRow> allRows = storage.executeRead(dao::selectChainAscending);
         AuditLogDao.ChainState state = storage.executeRead(dao::selectChainState);
+        // 分离链行（prev != NULL）与无前驱行：B6 要求两类都进入校验视野
+        List<AuditLogDao.ChainRow> rows = new ArrayList<>(allRows.size());
+        List<AuditLogDao.ChainRow> nullPrevRows = new ArrayList<>();
+        for (AuditLogDao.ChainRow row : allRows) {
+            if (row.record().prevHash() == null) {
+                nullPrevRows.add(row);
+            } else {
+                rows.add(row);
+            }
+        }
         if (rows.isEmpty()) {
             if (!state.empty()) {
                 return new ChainVerification(false, 0, 0, "链锚点存在但 audit_logs 无链记录");
             }
-            return new ChainVerification(true, 0, 0, "无审计链记录");
+            return new ChainVerification(true, 0, 0,
+                    nullPrevRows.isEmpty() ? "无审计链记录" : "仅有旧记录（无哈希链）");
+        }
+        long firstChainId = rows.get(0).id();
+        // B6-1：链开始之后的 NULL-prev 行视为可疑/断裂（伪造行或关闭期写入需人工核实）
+        for (AuditLogDao.ChainRow nullRow : nullPrevRows) {
+            if (nullRow.id() > firstChainId) {
+                return new ChainVerification(false, rows.size(), nullRow.id(),
+                        "链激活期间出现无前驱记录（疑似伪造行或合规关闭期写入，需人工核实）");
+            }
+        }
+        // B6-2：存在链行时强制链锚点——缺失即断裂（防删除 audit_chain_state 绕过）
+        if (state.empty()) {
+            return new ChainVerification(false, rows.size(), firstChainId,
+                    "存在链记录但 audit_chain_state 锚点缺失（锚点可能被删除）");
         }
         String expected = null;
-        boolean anchoredStart = !state.empty();
+        boolean anchoredStart = true;
         for (AuditLogDao.ChainRow row : rows) {
             String prev = row.record().prevHash();
-            if (prev == null) {
-                continue;
-            }
             String actualHash = AuditHashChain.hash(row.record());
             // hash 列让我们可以直接定位被修改的那一行（旧数据无 hash 时跳过该行自身比对）
             if (row.record().hash() != null && !actualHash.equals(row.record().hash())) {
@@ -683,18 +881,16 @@ public final class AuditLogService implements AutoCloseable {
         if (expected == null) {
             return new ChainVerification(true, 0, 0, "仅有旧记录（无哈希链）");
         }
-        if (!state.empty()) {
-            AuditLogDao.ChainRow first = rows.get(0);
-            String firstActual = AuditHashChain.hash(first.record());
-            if (state.firstId() != first.id() || !firstActual.equals(state.firstHash())) {
-                return new ChainVerification(false, rows.size(), first.id(),
-                        "链首锚点不匹配（链首记录可能被删除或修改）");
-            }
-            if (!state.lastHash().equals(expected)) {
-                AuditLogDao.ChainRow last = rows.get(rows.size() - 1);
-                return new ChainVerification(false, rows.size(), last.id(),
-                        "链尾锚点不匹配（最后一条记录可能被删除或修改）");
-            }
+        AuditLogDao.ChainRow first = rows.get(0);
+        String firstActual = AuditHashChain.hash(first.record());
+        if (state.firstId() != first.id() || !firstActual.equals(state.firstHash())) {
+            return new ChainVerification(false, rows.size(), first.id(),
+                    "链首锚点不匹配（链首记录可能被删除或修改）");
+        }
+        if (!state.lastHash().equals(expected)) {
+            AuditLogDao.ChainRow last = rows.get(rows.size() - 1);
+            return new ChainVerification(false, rows.size(), last.id(),
+                    "链尾锚点不匹配（最后一条记录可能被删除或修改）");
         }
         return new ChainVerification(true, rows.size(), 0, "哈希链完整");
     }
@@ -714,6 +910,129 @@ public final class AuditLogService implements AutoCloseable {
         } catch (SQLException | RuntimeException e) {
             System.err.println("[WARN] 审计哈希链启动校验失败（不阻断启动）: " + e.getMessage());
         }
+    }
+
+    /** DB↔append-only 文件对账结果（B6-3）。 */
+    public record TrailReconciliation(boolean ok, int dbRows, int fileRows,
+                                      int mismatchCount, int fileOnlyCount,
+                                      long firstMismatchId, String message) {
+    }
+
+    /**
+     * B6-3：DB 链行与 append-only 留痕文件对账。
+     *
+     * <p><b>防线价值：</b>有 DB 写权限的攻击者可重算整条 SHA-256 链并刷新
+     * {@code audit_chain_state}，使 {@link #verifyChain()} 单独失效——但
+     * append-only 文件在 DB 之外独立留存，本方法以「DB 链行的 hash 必须在文件中
+     * 按序可找到」为判据，DB 被重算/篡改即 mismatch。文件行多于 DB（保留期裁剪
+     * 或攻击删行）计为 {@code fileOnlyCount} 供人工核对，不直接判失败。</p>
+     *
+     * @return 对账结果；文件未启用时 ok=true 且 message 说明（无法对账≠不一致）
+     * @throws SQLException DB 读取失败
+     * @throws IOException  文件读取失败
+     */
+    public TrailReconciliation reconcileTrail() throws SQLException, IOException {
+        if (!isComplianceEnabled()) {
+            return new TrailReconciliation(true, 0, 0, 0, 0, 0,
+                    "合规关闭，未启用哈希链对账");
+        }
+        Path trail = auditTrailFile;
+        if (trail == null || !Files.exists(trail)) {
+            return new TrailReconciliation(true, 0, 0, 0, 0, 0,
+                    "未启用 append-only 留痕文件，无法执行 DB↔文件对账");
+        }
+        List<String> fileHashes = new ArrayList<>();
+        int corruptLines = 0;
+        try (java.io.BufferedReader reader = Files.newBufferedReader(trail, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                String[] fields = splitEscaped(line, 8);
+                if (fields == null || fields[7] == null || fields[7].isEmpty()) {
+                    corruptLines++;
+                    continue;
+                }
+                fileHashes.add(fields[7]);
+            }
+        }
+        List<AuditLogDao.ChainRow> allRows = storage.executeRead(dao::selectChainAscending);
+        List<AuditLogDao.ChainRow> dbChain = new ArrayList<>(allRows.size());
+        for (AuditLogDao.ChainRow row : allRows) {
+            if (row.record().prevHash() != null) {
+                dbChain.add(row);
+            }
+        }
+        int mismatch = 0;
+        long firstMismatchId = 0L;
+        int fileCursor = 0;
+        int matched = 0;
+        for (AuditLogDao.ChainRow row : dbChain) {
+            String dbHash = row.record().hash();
+            if (dbHash == null || dbHash.isEmpty()) {
+                continue; // 旧数据无 hash 列：无法对账，不判 mismatch
+            }
+            int found = -1;
+            for (int j = fileCursor; j < fileHashes.size(); j++) {
+                if (dbHash.equals(fileHashes.get(j))) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found < 0) {
+                mismatch++;
+                if (firstMismatchId == 0L) {
+                    firstMismatchId = row.id();
+                }
+            } else {
+                matched++;
+                fileCursor = found + 1;
+            }
+        }
+        int fileOnly = Math.max(0, fileHashes.size() - matched);
+        boolean ok = mismatch == 0;
+        String message = ok
+                ? ("DB↔文件对账一致（DB 链行 " + dbChain.size() + "，文件行 "
+                        + fileHashes.size() + "，文件多出 " + fileOnly
+                        + " 行供核对" + (corruptLines > 0 ? "，损坏行 " + corruptLines : "") + "）")
+                : ("DB↔文件对账发现 " + mismatch + " 处不一致（首个 DB 行 id="
+                        + firstMismatchId + "）——DB 可能被重算/篡改或文件缺失，"
+                        + "请人工取证（文件多出 " + fileOnly + " 行，损坏行 " + corruptLines + "）");
+        return new TrailReconciliation(ok, dbChain.size(), fileHashes.size(),
+                mismatch, fileOnly, firstMismatchId, message);
+    }
+
+    /**
+     * 按 {@code |} 分隔解析转义行（与 {@link #escapeField} 互逆），要求恰好 fieldCount 个字段；
+     * 字段数不符返回 null。
+     */
+    private static String[] splitEscaped(String line, int fieldCount) {
+        List<String> fields = new ArrayList<>(fieldCount);
+        StringBuilder current = new StringBuilder();
+        boolean escaped = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (escaped) {
+                switch (c) {
+                    case 'p' -> current.append('|');
+                    case 'n' -> current.append('\n');
+                    case 'r' -> current.append('\r');
+                    case '\\' -> current.append('\\');
+                    default -> current.append(c);
+                }
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '|') {
+                fields.add(current.toString());
+                current.setLength(0);
+            } else {
+                current.append(c);
+            }
+        }
+        fields.add(current.toString());
+        return fields.size() == fieldCount ? fields.toArray(new String[0]) : null;
     }
 
     public record ClearResult(boolean cleared, long deleted, long clearEventId, String message) {
@@ -755,6 +1074,16 @@ public final class AuditLogService implements AutoCloseable {
     /** 已降级写入降级文件的条数（诊断用）。 */
     public long fallbackCount() {
         return fallbackCount.get();
+    }
+
+    /** B4：salvage/close 按清空截断线丢弃的降级记录数（诊断/测试用）。 */
+    public long fallbackDiscardedCount() {
+        return fallbackDiscarded.get();
+    }
+
+    /** B5：SQLite 落库失败次数（批次已尝试回落降级文件；诊断/测试/告警用）。 */
+    public long dbWriteFailureCount() {
+        return dbWriteFailures.get();
     }
 
     /**
@@ -827,6 +1156,7 @@ public final class AuditLogService implements AutoCloseable {
                 int consumed = 0;
                 int limit = queue.remainingCapacity();
                 int salvaged = 0;
+                long cutoff = fallbackCutoffMs.get();
                 for (int i = 0; i <= lastNewline && salvaged < limit; i++) {
                     if (data[i] != '\n') {
                         continue;
@@ -839,6 +1169,9 @@ public final class AuditLogService implements AutoCloseable {
                         // 原文输出到 stderr 留痕（受控处置，非静默丢弃）
                         System.err.println("[WARN] 审计降级文件存在无法解析的行，已跳过（原文留痕）: "
                                 + line);
+                    } else if (parsed.timestampEpochMs() <= cutoff) {
+                        // B4：清空前旧记录——直接消费删除（计入 discarded），绝不重新入队复活
+                        fallbackDiscarded.incrementAndGet();
                     } else if (!queue.offer(parsed)) {
                         // 队列容量被并发灌入抢占：本行保留，下轮再捞（保序）
                         break;
@@ -889,52 +1222,76 @@ public final class AuditLogService implements AutoCloseable {
         if (file == null) {
             return;
         }
-        synchronized (fallbackLock) {
-            try {
-                // 与捞取路径同因：close 时即使本进程从未降级写过（channel 为 null），
-                // 也必须打开文件排空上次进程遗留的残余条目
-                ensureFallbackChannelLocked(file);
-                while (true) {
+        // B4/B5 重写：拆锁 + journal 语义。
+        // 锁序（单向）：fallbackLock（读取）→ 释放 → writeBatch（writeGuard）→
+        // fallbackLock（截断已确认落库部分）——绝不同时持有两锁反向嵌套，
+        // 与 clearWithAudit（writeGuard → fallbackLock）方向一致，无 AB-BA 风险。
+        while (true) {
+            byte[] data;
+            synchronized (fallbackLock) {
+                try {
+                    // 与捞取路径同因：close 时即使本进程从未降级写过（channel 为 null），
+                    // 也必须打开文件排空上次进程遗留的残余条目
+                    ensureFallbackChannelLocked(file);
                     long size = fallbackChannel.size();
                     if (size == 0) {
                         return;
                     }
                     int readLen = (int) Math.min(size, MAX_FALLBACK_READ_BYTES);
-                    byte[] data = readFullyAt(fallbackChannel, 0, readLen);
+                    data = readFullyAt(fallbackChannel, 0, readLen);
                     if (data == null) {
                         return;
                     }
-                    int valid = data.length;
-                    int lastNewline = lastLineBoundary(data, valid);
-                    if (lastNewline < 0) {
-                        // 无完整行（异常截断残留）：保留现场不再消费
-                        return;
-                    }
-                    List<AuditLogRecord> batch = new ArrayList<>();
-                    int lineStart = 0;
-                    int consumed = 0;
-                    for (int i = 0; i <= lastNewline; i++) {
-                        if (data[i] != '\n') {
-                            continue;
-                        }
-                        String line = new String(data, lineStart, i - lineStart,
-                                StandardCharsets.UTF_8);
-                        AuditLogRecord parsed = parseFallbackLine(line);
-                        if (parsed == null) {
-                            System.err.println("[WARN] 审计降级文件存在无法解析的行，"
-                                    + "已跳过（原文留痕）: " + line);
-                        } else {
-                            batch.add(parsed);
-                        }
-                        consumed = i + 1;
-                        lineStart = i + 1;
-                    }
-                    rewriteRemainder(data, consumed, valid);
-                    writeBatch(batch);
+                } catch (IOException e) {
+                    System.err.println("[WARN] 关闭时审计降级文件读取失败（文件保留待人工处理）: "
+                            + e.getMessage());
+                    return;
                 }
-            } catch (IOException e) {
-                System.err.println("[WARN] 关闭时审计降级文件排空失败（文件保留待人工处理）: "
-                        + e.getMessage());
+            }
+            int valid = data.length;
+            int lastNewline = lastLineBoundary(data, valid);
+            if (lastNewline < 0) {
+                // 无完整行（异常截断残留）：保留现场不再消费
+                return;
+            }
+            long cutoff = fallbackCutoffMs.get();
+            List<AuditLogRecord> batch = new ArrayList<>();
+            int lineStart = 0;
+            int consumed = 0;
+            for (int i = 0; i <= lastNewline; i++) {
+                if (data[i] != '\n') {
+                    continue;
+                }
+                String line = new String(data, lineStart, i - lineStart,
+                        StandardCharsets.UTF_8);
+                AuditLogRecord parsed = parseFallbackLine(line);
+                if (parsed == null) {
+                    System.err.println("[WARN] 审计降级文件存在无法解析的行，"
+                            + "已跳过（原文留痕）: " + line);
+                } else if (parsed.timestampEpochMs() <= cutoff) {
+                    // B4：清空前旧记录直接消费删除（计入 discarded），close 路径绝不复活
+                    fallbackDiscarded.incrementAndGet();
+                } else {
+                    batch.add(parsed);
+                }
+                consumed = i + 1;
+                lineStart = i + 1;
+            }
+            // B5 journal：先确认 DB 成功，再截断已消费部分；失败保留文件待下次启动重试
+            boolean committed = writeBatch(batch, clearEpoch.get(), true);
+            if (!committed) {
+                System.err.println("[ERROR] 关闭时审计降级文件落库失败，"
+                        + "文件保留待下次启动 salvage 重试（" + batch.size() + " 条）");
+                return;
+            }
+            synchronized (fallbackLock) {
+                try {
+                    rewriteRemainder(data, consumed, valid);
+                } catch (IOException e) {
+                    System.err.println("[WARN] 关闭时审计降级文件截断失败（记录已落库，"
+                            + "残留行由 cutoff 在下次消费时去重）: " + e.getMessage());
+                    return;
+                }
             }
         }
     }

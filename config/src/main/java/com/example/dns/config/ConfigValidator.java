@@ -55,6 +55,8 @@ public final class ConfigValidator {
      * 等保二级合规校验：开启合规时管理面必须有 TLS 出口——
      * 要么配置内置 HTTPS 证书（certFile + keyFile），要么显式启用前置反代模式。
      * 缺失时拒绝加载/保存配置（启动期同样会失败），杜绝静默降级为明文。
+     * <p>H4：合规开启时必须保留 DNS 访问日志（logging.queryLogEnabled=true），
+     * 关闭采集即失去等保二级「安全审计/访问留痕」的数据源。</p>
      */
     private static void validateCompliance(DnsConfig config, List<ConfigError> errors) {
         if (!config.compliance().level2Enabled()) {
@@ -65,6 +67,12 @@ public final class ConfigValidator {
             errors.add(new ConfigError("web.tls.certFile",
                     "等保二级合规已开启：必须配置 web.tls.certFile 与 web.tls.keyFile，"
                             + "或设置 web.tls.terminatedByProxy=true 使用前置反代终结 TLS"));
+        }
+        // H4：合规开启时 DNS 访问日志采集必须保持开启（等保留痕数据源）
+        if (!config.logging().queryLogEnabled()) {
+            errors.add(new ConfigError("logging.queryLogEnabled",
+                    "等保二级合规已开启：logging.queryLogEnabled 必须为 true"
+                            + "（DNS 访问日志是安全审计与溯源的强制留痕数据源）"));
         }
     }
 
@@ -688,6 +696,14 @@ public final class ConfigValidator {
             errors.add(new ConfigError("web.bindAddress", "Web 绑定地址不能为空"));
         }
         validatePort("web.port", web.port(), false, errors);
+        // B2/H5：可信反代源白名单逐项校验（复用递归 ACL 的严格 CIDR 语法）
+        List<String> trustedProxies = web.tls().trustedProxies();
+        for (int i = 0; i < trustedProxies.size(); i++) {
+            if (!isValidCidr(trustedProxies.get(i))) {
+                errors.add(new ConfigError("web.tls.trustedProxies[" + i + "]",
+                        "可信反代源必须是合法的 IPv4/IPv6 地址或 CIDR，如 127.0.0.1/32"));
+            }
+        }
     }
 
     private static void validatePort(String path, int port, boolean allowZero, List<ConfigError> errors) {

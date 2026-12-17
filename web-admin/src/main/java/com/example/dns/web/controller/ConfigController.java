@@ -18,6 +18,7 @@ import com.example.dns.config.DnsConfigManager;
 import com.example.dns.storage.AuditLogService;
 import com.example.dns.web.auth.AuthService;
 import com.example.dns.web.auth.Resource;
+import com.example.dns.web.auth.Role;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.dto.ConfigUpdateResponse;
 import com.example.dns.web.dto.ValidationError;
@@ -26,20 +27,29 @@ import com.example.dns.web.http.JsonSupport;
 import com.sun.net.httpserver.HttpExchange;
 
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 /**
  * 配置控制器：GET /api/config 当前配置树；PUT /api/config patch 深合并入运行时覆盖层（原子校验）。
  * 校验失败返回 400 + 字段级 errors，current 保持不变。
  * <p>
  * SQLite 持久化改造：配置修改（成功/校验失败/写盘失败）经 {@link AuditLogService}
- * 异步写 audit_logs 表，target 为 patch 顶层键集合，username 取当前会话。
+ * 异步写 audit_logs 表，target 为 patch 顶层键集合，username 取当前会话。</p>
+ * <p>
+ * B2 闸门 A：合规开关不得在不安全监听（明文/无证书/无反代）上运行时开启；
+ * H2：PSK 凭据一律脱敏回显；H3：关闭合规需 SUPER_ADMIN，模式切换记录 old→new。</p>
  */
 public final class ConfigController {
 
     private final DnsConfigManager configManager;
     private final AuthService auth;
     private final AuditLogService auditLog;
+    /** B2 闸门 A：当前管理面监听是否满足等保安全态（内置 HTTPS 或前置反代）。 */
+    private final BooleanSupplier listenerSecure;
 
     public ConfigController(DnsConfigManager configManager) {
         this(configManager, null, null);
@@ -53,9 +63,20 @@ public final class ConfigController {
      * @param auditLog      操作日志服务，可为 null（未启用持久化）
      */
     public ConfigController(DnsConfigManager configManager, AuthService auth, AuditLogService auditLog) {
+        this(configManager, auth, auditLog, () -> true);
+    }
+
+    /**
+     * 完整构造器（B2）：注入监听器安全态供应器。
+     *
+     * @param listenerSecure 监听器是否满足等保安全态；false 时拒绝运行时开启合规
+     */
+    public ConfigController(DnsConfigManager configManager, AuthService auth, AuditLogService auditLog,
+                            BooleanSupplier listenerSecure) {
         this.configManager = configManager;
         this.auth = auth;
         this.auditLog = auditLog;
+        this.listenerSecure = listenerSecure == null ? () -> true : listenerSecure;
     }
 
     public void register(HttpRouter router) {
@@ -82,9 +103,40 @@ public final class ConfigController {
         }
         // 凭据不可经配置 API 修改：剥离 web.adminPassword（改密走 /api/auth/change-password）
         stripPasswordFromPatch(patch);
+        // H2：前端回显的 PSK 掩码（******）不落盘——按当前配置保值回填，防止字面掩码覆盖真值
+        preserveMaskedSecrets(patch);
+        Object newLevel2 = level2Of(patch);
+        Object oldLevel2 = level2Of(configManager.current().toTree());
+        // B2 闸门 A：合规开启必须建立在安全态之上——启动即内置 HTTPS（listenerSecure）
+        // 或目标配置为反代模式（terminatedByProxy=true，XFP 校验开合规后即时生效、
+        // 监听器无需重建）均可开；「裸明文 + 无反代」一律拒绝并提示重启监听
+        if (Boolean.TRUE.equals(newLevel2) && !Boolean.TRUE.equals(oldLevel2)
+                && !listenerSecure.getAsBoolean() && !targetTerminatedByProxy(patch)) {
+            recordAudit(exchange, patch, "CONFIG_REJECTED", "listener: insecure, enable level2 denied");
+            HttpRouter.respondJson(exchange, 400, ApiError.of("LISTENER_NOT_SECURE",
+                    "管理面监听当前不满足等保安全态（裸明文且未配反代），无法开启合规；"
+                            + "请启用 web.tls.terminatedByProxy=true（反代模式可热切换）"
+                            + "或配置 web.tls 证书后重启管理面监听"));
+            return;
+        }
+        // H3：关闭合规（保护等级降级）仅 SUPER_ADMIN 可执行
+        if (Boolean.FALSE.equals(newLevel2) && Boolean.TRUE.equals(oldLevel2)
+                && !isSuperAdmin(exchange)) {
+            recordAudit(exchange, patch, "CONFIG_REJECTED",
+                    "disable level2 denied: requires SUPER_ADMIN");
+            HttpRouter.respondJson(exchange, 403, ApiError.of("FORBIDDEN",
+                    "关闭等保合规（保护等级降级）需要超级管理员权限"));
+            return;
+        }
         try {
             configManager.updateOverlay(patch);
-            recordAudit(exchange, patch, "CONFIG_UPDATE", "");
+            // H3：安全关键配置（合规模式切换）审计携带切换前保护等级与 old→new
+            String note = "";
+            if (newLevel2 != null && !newLevel2.equals(oldLevel2)) {
+                note = "level2Enabled " + oldLevel2 + "->" + newLevel2
+                        + "; previousProtection=level2:" + oldLevel2;
+            }
+            recordAudit(exchange, patch, "CONFIG_UPDATE", note);
             HttpRouter.respondJson(exchange, 200,
                     ConfigUpdateResponse.ok(sanitize(configManager.current().toTree())));
         } catch (ConfigValidationException e) {
@@ -109,14 +161,100 @@ public final class ConfigController {
                 String.join(",", patch.keySet()), note);
     }
 
-    /** API 输出脱敏：web.adminPassword 属凭据，明文/哈希一律不下发前端。 */
+    /** 当前会话角色（auth 缺失或令牌无效时按 VIEWER 最小权限）。 */
+    private Role sessionRole(HttpExchange exchange) {
+        if (auth == null) {
+            return Role.VIEWER;
+        }
+        AuthService.Session session = auth.validate(HttpRouter.bearerToken(exchange));
+        return session == null ? Role.VIEWER : Role.parse(session.role());
+    }
+
+    private boolean isSuperAdmin(HttpExchange exchange) {
+        return sessionRole(exchange).satisfies(Role.SUPER_ADMIN);
+    }
+
+    /** 读取配置树/patch 中的 compliance.level2Enabled（缺失返回 null）。 */
+    @SuppressWarnings("unchecked")
+    private static Object level2Of(Map<String, Object> node) {
+        Object compliance = node.get("compliance");
+        if (compliance instanceof Map<?, ?> map) {
+            return ((Map<String, Object>) map).get("level2Enabled");
+        }
+        return null;
+    }
+
+    /**
+     * 目标配置（patch 合并语义）是否为反代模式：patch 显式携带 web.tls.terminatedByProxy
+     * 时取 patch 值，否则回退当前配置——反代模式下 XFP 校验随合规开启即时生效，
+     * 属闸门 A 允许的合法热切换路径。
+     */
+    @SuppressWarnings("unchecked")
+    private boolean targetTerminatedByProxy(Map<String, Object> patch) {
+        Object web = patch.get("web");
+        if (web instanceof Map<?, ?> webMap) {
+            Object tls = ((Map<String, Object>) webMap).get("tls");
+            if (tls instanceof Map<?, ?> tlsMap
+                    && tlsMap.get("terminatedByProxy") instanceof Boolean flag) {
+                return flag;
+            }
+        }
+        return configManager.current().web().tls().terminatedByProxy();
+    }
+
+    /** API 输出脱敏：adminPassword 与全部 PSK（yianlink / 上游 YIANLINK）一律不下发明文。 */
     @SuppressWarnings("unchecked")
     private static Map<String, Object> sanitize(Map<String, Object> tree) {
         Object web = tree.get("web");
         if (web instanceof Map<?, ?> webMap) {
             ((Map<String, Object>) webMap).put("adminPassword", "******");
         }
+        Object yianLink = tree.get("yianlink");
+        if (yianLink instanceof Map<?, ?> yianLinkMap) {
+            ((Map<String, Object>) yianLinkMap).put("psk", "******");
+        }
+        Object upstreams = tree.get("upstreams");
+        if (upstreams instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> map && map.containsKey("psk")) {
+                    ((Map<String, Object>) map).put("psk", "******");
+                }
+            }
+        }
         return tree;
+    }
+
+    /**
+     * H2 掩码保值：patch 中出现 {@code "******"} 视为「前端回显未修改」——
+     * yianlink 按当前值回填；upstreams 按 address 匹配当前条目回填原 PSK，
+     * 无匹配原值时移除该键（绝不把字面掩码写入配置）。
+     */
+    @SuppressWarnings("unchecked")
+    private void preserveMaskedSecrets(Map<String, Object> patch) {
+        Object yianLink = patch.get("yianlink");
+        if (yianLink instanceof Map<?, ?> map && "******".equals(map.get("psk"))) {
+            ((Map<String, Object>) map).put("psk", configManager.current().yianlink().psk());
+        }
+        Object upstreams = patch.get("upstreams");
+        if (upstreams instanceof List<?> list) {
+            Map<String, String> originalByAddress = new HashMap<>();
+            for (var entry : configManager.current().upstreams()) {
+                if (entry.psk() != null) {
+                    originalByAddress.put(entry.address(), entry.psk());
+                }
+            }
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> map && "******".equals(map.get("psk"))) {
+                    String address = map.get("address") instanceof String value ? value : "";
+                    String original = originalByAddress.get(address);
+                    if (original != null) {
+                        ((Map<String, Object>) map).put("psk", original);
+                    } else {
+                        ((Map<String, Object>) map).remove("psk");
+                    }
+                }
+            }
+        }
     }
 
     /** 从配置更新 patch 中剥离 web.adminPassword（凭据只能走改密接口，不能经配置 API 写）。 */

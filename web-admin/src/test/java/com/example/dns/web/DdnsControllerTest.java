@@ -71,6 +71,8 @@ class DdnsControllerTest {
     private ReloadableZoneManager zoneManager;
     /** 真实 SQLite：Bearer 用例的多用户体系（sys_users/sys_tokens/sys_user_permissions）。 */
     private SqlitePersistenceService persistence;
+    /** 配置管理器（B7 负例运行时热切换合规开关用）。 */
+    private DnsConfigManager configManager;
     /** 管理员登录会话缓存（发 Token/吊销接口用，惰性登录）。 */
     private String adminSessionToken;
     private HttpClient client;
@@ -91,7 +93,7 @@ class DdnsControllerTest {
                 .dbFile(tempDir.resolve("yiandns.db"))
                 .cleanupOnStartup(false)
                 .open();
-        DnsConfigManager configManager = DnsConfigManager.fromFiles();
+        configManager = DnsConfigManager.fromFiles();
         configManager.load();
         server = WebAdminServer.builder(new InetSocketAddress("127.0.0.1", 0))
                 .configManager(configManager)
@@ -352,6 +354,117 @@ class DdnsControllerTest {
         assertEquals("PERMISSION_DENIED", body.get("code"));
         assertFalse(String.valueOf(body.get("message")).contains(viewerToken), "403 绝不回显 Token");
         assertFalse(Files.readString(zoneFile).contains("203.0.113.64"), "越权拒绝不得触碰 Zone");
+    }
+
+    // ===================== B7 负例：合规禁用 DDNS Basic 过渡通道 =====================
+
+    /**
+     * 以生产形态启动独立合规管理面（启动即合规 + 反代监听，listenerSecure=true，
+     * 不触发 B2 闸门B 的 fail-closed）——共享同一 ZoneManager 与 SQLite，
+     * 仅 configManager/端口独立。
+     */
+    private WebAdminServer startCompliantServer() throws Exception {
+        DnsConfigManager compliantConfig = DnsConfigManager.fromFiles();
+        compliantConfig.load();
+        compliantConfig.updateOverlay(Map.of(
+                "compliance", Map.of("level2Enabled", true),
+                "web", Map.of("tls", Map.of("terminatedByProxy", true))));
+        assertTrue(compliantConfig.current().compliance().level2Enabled());
+        WebAdminServer compliantServer = WebAdminServer.builder(
+                        new InetSocketAddress("127.0.0.1", 0))
+                .configManager(compliantConfig)
+                .metrics(new InMemoryMetricsRegistry())
+                .performanceMetrics(new PerformanceMetrics())
+                .queryLog(QueryLogService.inMemory(100))
+                .plugins(List.of())
+                .ruleService(new RuleService(tempDir.resolve("user-rules-compliant.tsv")))
+                .connectionTracker(new ConnectionsTracker())
+                .sqlitePersistence(persistence)
+                .zoneManager(zoneManager)
+                .build();
+        compliantServer.start();
+        return compliantServer;
+    }
+
+    private HttpResponse<String> ddnsTo(String base, String query, String auth,
+                                        Map<String, String> headers) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(
+                URI.create(base + "/api/v1/ddns/update" + query)).GET();
+        if (auth != null) {
+            builder.header("Authorization", auth);
+        }
+        headers.forEach(builder::header);
+        return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    // B7 负例 1：合规开启 + 正确 Basic 口令 → 401（口令根本不进校验），Zone 不变 + 审计留痕
+    @Test
+    void 合规开启时正确Basic口令仍被拒绝且Zone不变() throws Exception {
+        WebAdminServer compliantServer = startCompliantServer();
+        try {
+            String base = "http://127.0.0.1:" + compliantServer.port();
+            HttpResponse<String> response = ddnsTo(base,
+                    "?domain=home.example.com&ip=203.0.113.70", BASIC_ADMIN,
+                    Map.of("X-Forwarded-Proto", "https"));
+
+            assertEquals(401, response.statusCode(),
+                    "合规开启时 Basic 通道必须整体禁用（即使口令正确）: " + response.body());
+            Map<?, ?> body = json(response);
+            assertEquals("UNAUTHORIZED", body.get("code"));
+            assertTrue(String.valueOf(body.get("message")).contains("Basic"),
+                    "提示必须指向 Basic 通道已禁用: " + body.get("message"));
+            assertFalse(Files.readString(zoneFile).contains("203.0.113.70"),
+                    "被拒请求绝不允许改写 Zone（弱口令爆破面封死）");
+
+            // 审计留痕：DDNS_BASIC_DISABLED 必须写入（异步落库 → flushNow 后可见）
+            persistence.auditLog().flushNow();
+            assertTrue(persistence.auditLog().recent(50).stream()
+                            .anyMatch(r -> "DDNS_BASIC_DISABLED".equals(r.action())),
+                    "禁用事件必须写入审计");
+        } finally {
+            compliantServer.stop();
+        }
+    }
+
+    // B7 正向：合规开启时 Bearer API Token 机器面保留，更新成功
+    @Test
+    void 合规开启时Bearer机器面保留可用() throws Exception {
+        // Token 签发走本 server（合规关，无 XFP 要求）；API Token 持久于共享 SQLite，
+        // 合规管理面的 UserService 从同一 userStore 校验 → 跨实例有效
+        long adminId = userIdOf("admin");
+        Map<?, ?> issued = json(issueApiToken(adminId, "ddns-compliant"));
+        String apiToken = String.valueOf(issued.get("token"));
+
+        WebAdminServer compliantServer = startCompliantServer();
+        try {
+            String base = "http://127.0.0.1:" + compliantServer.port();
+            HttpResponse<String> response = ddnsTo(base,
+                    "?domain=home.example.com&ip=203.0.113.71&view=default",
+                    "Bearer " + apiToken,
+                    Map.of("X-Forwarded-Proto", "https"));
+
+            assertEquals(200, response.statusCode(),
+                    "合规开启时 Bearer 机器面必须保留: " + response.body());
+            assertEquals("success", json(response).get("status"));
+            assertTrue(Files.readString(zoneFile).contains("203.0.113.71"));
+        } finally {
+            compliantServer.stop();
+        }
+    }
+
+    // B7 回归：合规关闭时 Basic 历史行为不变（成功更新 + 401 挑战头口径见既有用例）
+    @Test
+    void 合规关闭时Basic历史行为回归() throws Exception {
+        assertFalse(configManager.current().compliance().level2Enabled(),
+                "前置：合规关闭");
+
+        HttpResponse<String> response = ddns(
+                "?domain=home.example.com&ip=203.0.113.72", BASIC_ADMIN, Map.of());
+
+        assertEquals(200, response.statusCode(),
+                "合规关闭时 Basic 必须保持历史行为: " + response.body());
+        assertEquals("success", json(response).get("status"));
+        assertTrue(Files.readString(zoneFile).contains("203.0.113.72"));
     }
 
     // ===================== Bearer 用例辅助（真实多用户体系 REST） =====================

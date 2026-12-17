@@ -417,6 +417,21 @@ public final class DnsHandlerPipeline {
             return CompletableFuture.completedFuture(finish(exchange, request,
                     ResponseFactory.noerror(request.id(), cnameRecord), start));
         }
+        // B1（P0-6 绕过封堵）：CNAME 补全跟随上游前复用与 resolveTrusted 同一
+        // recursionAllowed 判定——未授权源（递归 ACL）或全局递归关闭时仅返回本地
+        // CNAME，绝不发起上游递归，封死经 CUSTOM_CNAME 旁路绕过 ACL/recursionEnabled
+        // 的路径。开销：2 次 volatile boolean 读 + 至多 1 次 CIDR 前缀匹配（<1µs），
+        // 且仅在「CUSTOM_CNAME 命中且 A/AAAA 查询」分支执行，不进查询主干热路径。
+        if (!recursionAllowed(request)) {
+            if (recursionEnabled && recursionAclEnabled) {
+                // 拒绝原因为 ACL 未授权（非全局关闭）：与 resolveTrusted 同口径
+                // 计数并置拒绝标记，finish 出口据此把 RA 校准为 0
+                metrics.incrementCounter("dns.query.recursion.refused");
+                exchange.attribute(ATTR_RECURSION_ACL_DENIED, true);
+            }
+            return CompletableFuture.completedFuture(finish(exchange, request,
+                    ResponseFactory.noerror(request.id(), cnameRecord), start));
+        }
         exchange.attribute(ATTR_CNAME_FOLLOWED, Boolean.TRUE);
         DnsRequest followRequest = new DnsRequest(
                 request.id(),

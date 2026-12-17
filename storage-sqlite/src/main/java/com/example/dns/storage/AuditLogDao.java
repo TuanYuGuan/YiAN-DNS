@@ -216,11 +216,15 @@ public final class AuditLogDao {
         }
     }
 
-    /** 按 id 升序读取全部链记录（prev_hash 为空的旧记录不参与链校验）。 */
+    /**
+     * 按 id 升序读取<b>全部</b>审计记录（B6：不再过滤 prev_hash IS NULL）。
+     * <p>verifyChain 需要看到 NULL-prev 行以检测「链激活期间插入的无前驱伪造行」；
+     * 历史关闭期合法 NULL 行由 verifyChain 按 id 相对首链行位置区分。</p>
+     */
     public List<ChainRow> selectChainAscending(Connection connection) throws SQLException {
         List<ChainRow> rows = new ArrayList<>();
         try (PreparedStatement ps = connection.prepareStatement(
-                CHAIN_COLUMNS + " WHERE prev_hash IS NOT NULL ORDER BY id ASC");
+                CHAIN_COLUMNS + " ORDER BY id ASC");
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
                 rows.add(readChainRow(rs));

@@ -202,22 +202,117 @@ class HttpRouterTest {
         assertEquals(200, delete.statusCode(), delete.body());
         assertEquals("delete", hit[0], "应命中 DELETE 模板路由");
         assertEquals("delete", body(delete).get("hit"));
-        assertEquals("abc", body(delete).get("sourceId"),
-                "DELETE 路由 {sourceId} 应捕获 abc");
+        assertEquals("abc", body(delete).get("sourceId"));
         assertEquals("abc", captured.get("sourceId"));
 
-        // POST /api/v1/rules/sources/abc/refresh → 命中 4 段式 refresh 路由
+        // POST /api/v1/rules/sources/abc/refresh（4 段式）→ 命中 refresh 路由
         HttpResponse<String> refresh = send("POST", "/api/v1/rules/sources/abc/refresh");
         assertEquals(200, refresh.statusCode(), refresh.body());
-        assertEquals("refresh", hit[0], "应命中 POST refresh 模板路由");
+        assertEquals("refresh", hit[0], "应命中 POST refresh 路由");
         assertEquals("refresh", body(refresh).get("hit"));
-        assertEquals("abc", body(refresh).get("sourceId"),
-                "refresh 路由 {sourceId} 应捕获 abc");
+        assertEquals("abc", body(refresh).get("sourceId"));
         assertEquals("abc", captured.get("sourceId"));
 
-        // POST /api/v1/rules/sources/abc：路径与 DELETE 模板同形但 method 不匹配 → 404
+        // POST /api/v1/rules/sources/abc：与 DELETE 模板同形但 method 不匹配 → 404
         HttpResponse<String> postMismatch = send("POST", "/api/v1/rules/sources/abc");
         assertEquals(404, postMismatch.statusCode(), postMismatch.body());
         assertEquals("NOT_FOUND", body(postMismatch).get("code"));
+    }
+
+    // ===================== B2 负例：XFP 可信来源与末跳语义（直调 applySecurity） =====================
+
+    /** 最小 HttpExchange 桩：可编程 remote 地址与请求头，捕获响应状态码。 */
+    private static final class StubExchange extends com.sun.net.httpserver.HttpExchange {
+        final com.sun.net.httpserver.Headers requestHeaders =
+                new com.sun.net.httpserver.Headers();
+        final com.sun.net.httpserver.Headers responseHeaders =
+                new com.sun.net.httpserver.Headers();
+        final java.net.InetSocketAddress remote;
+        int status = -1;
+
+        StubExchange(String remoteHost) {
+            this.remote = new java.net.InetSocketAddress(remoteHost, 44321);
+        }
+
+        @Override public com.sun.net.httpserver.Headers getRequestHeaders() { return requestHeaders; }
+        @Override public com.sun.net.httpserver.Headers getResponseHeaders() { return responseHeaders; }
+        @Override public java.io.InputStream getRequestBody() { return java.io.InputStream.nullInputStream(); }
+        @Override public java.io.OutputStream getResponseBody() { return java.io.OutputStream.nullOutputStream(); }
+        @Override public void sendResponseHeaders(int rCode, long responseLength) { this.status = rCode; }
+        @Override public java.net.InetSocketAddress getRemoteAddress() { return remote; }
+        @Override public java.net.InetSocketAddress getLocalAddress() {
+            return new java.net.InetSocketAddress("127.0.0.1", 8080);
+        }
+        @Override public String getProtocol() { return "HTTP/1.1"; }
+        @Override public Object getAttribute(String name) { return null; }
+        @Override public void setAttribute(String name, Object value) { }
+        @Override public void setStreams(java.io.InputStream in, java.io.OutputStream out) { }
+        @Override public com.sun.net.httpserver.HttpContext getHttpContext() { return null; }
+        @Override public int getResponseCode() { return status; }
+        @Override public void close() { }
+        @Override public java.net.URI getRequestURI() { return java.net.URI.create("/"); }
+        @Override public String getRequestMethod() { return "GET"; }
+        @Override public com.sun.net.httpserver.HttpPrincipal getPrincipal() { return null; }
+    }
+
+    private static HttpRouter proxyModeRouter(java.util.List<String> trustedProxies) {
+        HttpRouter router = new HttpRouter(null);
+        router.securityPolicy(() -> false, () -> true, () -> false, () -> trustedProxies);
+        return router;
+    }
+
+    // B2 负例：非回环远端伪造 X-Forwarded-Proto: https → 必须被忽略（400 HTTPS_REQUIRED）
+    @Test
+    void forgedXfpFromNonLoopbackSourceIgnored() throws Exception {
+        HttpRouter router = proxyModeRouter(java.util.List.of());
+        StubExchange forged = new StubExchange("10.9.8.7");
+        forged.requestHeaders.add("X-Forwarded-Proto", "https");
+
+        boolean allowed = router.applySecurity(forged);
+
+        org.junit.jupiter.api.Assertions.assertFalse(allowed,
+                "非回环直连伪造 XFP 必须被拒绝");
+        assertEquals(400, forged.status, "必须返回 400 HTTPS_REQUIRED");
+    }
+
+    // B2 正向：命中 trustedProxies 白名单的非回环反代，其 XFP=https 被采信
+    @Test
+    void trustedProxyNonLoopbackXfpAccepted() throws Exception {
+        HttpRouter router = proxyModeRouter(java.util.List.of("10.9.8.0/24"));
+        StubExchange trusted = new StubExchange("10.9.8.7");
+        trusted.requestHeaders.add("X-Forwarded-Proto", "https");
+
+        boolean allowed = router.applySecurity(trusted);
+
+        org.junit.jupiter.api.Assertions.assertTrue(allowed,
+                "白名单内反代的 XFP=https 必须被采信");
+    }
+
+    // B2 负例：可信来源但多值头首值 https、末值 http → 按末跳拒绝（首值不得绕过）
+    @Test
+    void trustedSourceMultiValueXfpUsesLastHop() throws Exception {
+        HttpRouter router = proxyModeRouter(java.util.List.of());
+        StubExchange multi = new StubExchange("127.0.0.1");
+        multi.requestHeaders.add("X-Forwarded-Proto", "https");
+        multi.requestHeaders.add("X-Forwarded-Proto", "http");
+
+        boolean allowed = router.applySecurity(multi);
+
+        org.junit.jupiter.api.Assertions.assertFalse(allowed,
+                "多值 XFP 必须取末跳，首值 https 不得绕过");
+        assertEquals(400, multi.status);
+    }
+
+    // B2 负例：闸门 B —— insecureListenerReject=true 时一切请求 fail-closed 403
+    @Test
+    void insecureListenerRejectFailsClosed() throws Exception {
+        HttpRouter router = new HttpRouter(null);
+        router.securityPolicy(() -> false, () -> false, () -> true, java.util.List::of);
+        StubExchange plain = new StubExchange("127.0.0.1");
+
+        boolean allowed = router.applySecurity(plain);
+
+        org.junit.jupiter.api.Assertions.assertFalse(allowed, "监听不安全态必须 fail-closed");
+        assertEquals(403, plain.status, "必须返回 403 LISTENER_NOT_SECURE");
     }
 }

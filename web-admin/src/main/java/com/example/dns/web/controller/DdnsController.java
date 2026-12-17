@@ -412,9 +412,24 @@ public final class DdnsController {
      * 校验 {@code Authorization: Basic} 头（复用 Web 管理员凭据）——<b>过渡通道</b>：
      * 为存量 Basic 客户端保留一个版本周期，新部署一律用 API Token；下个大版本本方法
      * 入口将改为直接 401 + 升级提示。成功返回以管理员用户名为主体的 Principal。
+     * <p><b>B7（等保合规红线）：</b>{@code compliance.level2Enabled=true} 时本通道
+     * <b>整体禁用</b>——在解析凭据之前直接 401，不进入 {@code verifyAdminPassword}，
+     * 不给弱口令爆破面（Basic 天然绕过 LoginRateLimiter/强制改密/PasswordPolicy 三道
+     * 闸门）；Bearer API Token 机器面完全保留。合规关闭时逐字节历史行为。</p>
      * 失败时写统一 401。任何失败路径都不记录凭据内容（防密码泄露到日志）。
      */
     private Principal checkBasicAuth(HttpExchange exchange) throws IOException {
+        // B7：合规开启即禁用 Basic 过渡通道（口令在判定前就被拒，爆破无入口）
+        if (configManager.current().compliance().level2Enabled()) {
+            if (auditLog != null) {
+                auditLog.record("anonymous", remoteAddress(exchange),
+                        "DDNS_BASIC_DISABLED", "/api/v1/ddns/update",
+                        "compliance on: Basic channel disabled, use Bearer API Token");
+            }
+            HttpRouter.respondJson(exchange, 401, ApiError.of("UNAUTHORIZED",
+                    "等保合规已禁用 Basic 过渡通道，请改用 API Token（Bearer）进行 DDNS 更新"));
+            return null;
+        }
         String[] credentials = parseBasicCredentials(
                 exchange.getRequestHeaders().getFirst("Authorization"));
         if (credentials != null) {
@@ -433,6 +448,12 @@ public final class DdnsController {
         }
         unauthorized(exchange);
         return null;
+    }
+
+    /** 审计用远端地址（DDNS_BASIC_DISABLED 记录来源 IP）。 */
+    private static String remoteAddress(HttpExchange exchange) {
+        return exchange.getRemoteAddress() == null || exchange.getRemoteAddress().getAddress() == null
+                ? "" : exchange.getRemoteAddress().getAddress().getHostAddress();
     }
 
     /**

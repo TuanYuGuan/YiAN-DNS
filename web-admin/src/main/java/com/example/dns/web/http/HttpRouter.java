@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * 轻量路由：方法+路径精确匹配，统一处理 Bearer 鉴权、RBAC 权限、CORS、JSON 错误封装与异常兜底。
@@ -84,6 +85,13 @@ public final class HttpRouter {
     private BooleanSupplier hstsEnabled = () -> false;
     /** 等保二级：前置反代模式是否强制 X-Forwarded-Proto=https（默认关闭）。 */
     private BooleanSupplier requireHttps = () -> false;
+    /**
+     * B2 闸门 B：合规已开启但管理面监听不满足安全态（明文/未配证书/未配反代）时
+     * 对全部请求 fail-closed（默认关闭，关闭时零行为变化）。
+     */
+    private BooleanSupplier insecureListenerReject = () -> false;
+    /** B2/H5：可信反代源 CIDR 白名单（回环恒可信；默认空列表=仅回环）。 */
+    private Supplier<List<String>> trustedProxies = List::of;
 
     public HttpRouter(AuthService auth) {
         this(auth, true);
@@ -127,8 +135,27 @@ public final class HttpRouter {
      * @return this
      */
     public HttpRouter securityPolicy(BooleanSupplier hstsEnabled, BooleanSupplier requireHttps) {
+        return securityPolicy(hstsEnabled, requireHttps, null, null);
+    }
+
+    /**
+     * 注入等保二级 Web 安全策略（B2 完整版：HSTS / 反代 XFP 校验 /
+     * 监听不安全态 fail-closed / 可信反代源白名单）。
+     *
+     * @param hstsEnabled           是否注入 Strict-Transport-Security（null 视为关闭）
+     * @param requireHttps          是否要求请求为 HTTPS 或可信来源 X-Forwarded-Proto=https（null 视为关闭）
+     * @param insecureListenerReject 合规开启且监听不安全时是否拒绝全部请求（null 视为关闭）
+     * @param trustedProxies        可信反代源 CIDR 白名单供应器（null 视为仅回环）
+     * @return this
+     */
+    public HttpRouter securityPolicy(BooleanSupplier hstsEnabled, BooleanSupplier requireHttps,
+                                     BooleanSupplier insecureListenerReject,
+                                     Supplier<List<String>> trustedProxies) {
         this.hstsEnabled = hstsEnabled == null ? () -> false : hstsEnabled;
         this.requireHttps = requireHttps == null ? () -> false : requireHttps;
+        this.insecureListenerReject =
+                insecureListenerReject == null ? () -> false : insecureListenerReject;
+        this.trustedProxies = trustedProxies == null ? List::of : trustedProxies;
         return this;
     }
 
@@ -136,10 +163,18 @@ public final class HttpRouter {
      * 应用等保二级 Web 安全策略（由 WebAdminServer 在路由分发/静态资源前调用）。
      *
      * @param exchange 请求
-     * @return true 继续处理；false 已返回 400 HTTPS_REQUIRED
+     * @return true 继续处理；false 已返回 403 LISTENER_NOT_SECURE 或 400 HTTPS_REQUIRED
      * @throws IOException 响应写出失败
      */
     public boolean applySecurity(HttpExchange exchange) throws IOException {
+        // B2 闸门 B（fail-closed 兜底）：合规开启而监听仍为明文/无证书/无反代时，
+        // 拒绝一切管理面请求——覆盖「改配置文件热加载绕过闸门 A」的路径
+        if (insecureListenerReject.getAsBoolean()) {
+            respondJson(exchange, 403, ApiError.of("LISTENER_NOT_SECURE",
+                    "等保合规已开启，但管理面监听未满足安全态（明文或未配证书/反代），"
+                            + "已拒绝访问；请配置 web.tls 证书或启用 terminatedByProxy 后重启管理面监听"));
+            return false;
+        }
         if (requireHttps.getAsBoolean() && !isSecureRequest(exchange)) {
             respondJson(exchange, 400, ApiError.of("HTTPS_REQUIRED",
                     "管理面已启用 HTTPS，请通过 HTTPS 访问"));
@@ -152,13 +187,66 @@ public final class HttpRouter {
         return true;
     }
 
-    /** 判断请求是否已加密：内置 HttpsServer 或反代透传 X-Forwarded-Proto=https。 */
-    private static boolean isSecureRequest(HttpExchange exchange) {
+    /**
+     * 判断请求是否已加密（B2 重写）：内置 HttpsExchange 恒可信；
+     * 否则仅当远端为<b>回环或命中可信反代源白名单</b>时才采信
+     * {@code X-Forwarded-Proto}，且取<b>最后一跳</b>语义（每经一跳代理 append，
+     * 最右值由最近一跳可信代理写入；单值内多段按逗号取末段）——
+     * 非可信远端的伪造头一律忽略，多值头不得被首值绕过。
+     */
+    private boolean isSecureRequest(HttpExchange exchange) {
         if (exchange instanceof HttpsExchange) {
             return true;
         }
-        String forwarded = exchange.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        if (!isTrustedProxySource(exchange)) {
+            return false;
+        }
+        String forwarded = lastForwardedValue(exchange, "X-Forwarded-Proto");
         return forwarded != null && "https".equalsIgnoreCase(forwarded.trim());
+    }
+
+    /** 远端是否为回环或命中 trustedProxies 白名单（非法 CIDR 条目防御性跳过）。 */
+    private boolean isTrustedProxySource(HttpExchange exchange) {
+        java.net.InetSocketAddress remote = exchange.getRemoteAddress();
+        java.net.InetAddress address = remote == null ? null : remote.getAddress();
+        if (address == null) {
+            return false;
+        }
+        if (address.isLoopbackAddress()) {
+            return true;
+        }
+        List<String> cidrs = trustedProxies.get();
+        if (cidrs == null || cidrs.isEmpty()) {
+            return false;
+        }
+        String host = address.getHostAddress();
+        for (String cidr : cidrs) {
+            try {
+                if (com.example.dns.filter.client.ClientMatcher.of(cidr).matches(host)) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+                // 配置期 ConfigValidator 已拒绝非法 CIDR；此处仅防御运行时脏数据
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 读取转发头的「最后一跳」值：优先取头列表末元素；单元素内含逗号时
+     * 取末段（如 {@code "https, http"} → {@code "http"}）。
+     */
+    private static String lastForwardedValue(HttpExchange exchange, String name) {
+        List<String> values = exchange.getRequestHeaders().get(name);
+        if (values == null || values.isEmpty()) {
+            return null;
+        }
+        String last = values.get(values.size() - 1);
+        if (last == null) {
+            return null;
+        }
+        int comma = last.lastIndexOf(',');
+        return comma >= 0 ? last.substring(comma + 1).trim() : last.trim();
     }
 
     public HttpRouter get(String path, Handler handler) {

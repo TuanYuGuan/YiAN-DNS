@@ -186,6 +186,10 @@ public final class WebAdminServer implements AdminServer {
         if (server == null) {
             server = HttpServer.create(effectiveBind, 0);
         }
+        // B2：归纳启动时监听器形态——内置 HTTPS 为安全态；明文 HttpServer 是否安全
+        // 还需看反代模式（terminatedByProxy=true 时 XFP 校验随合规开启即时生效，
+        // 监听器无需重建，属合法热切换路径）。闸门 A/B 以此 + 反代配置动态判定。
+        final boolean builtInHttpsListener = builtInHttps;
         server.setExecutor(executor);
         // SQLite 持久化服务（可为 null：未启用时审计注入自动跳过、查询接口 503）
         final com.example.dns.storage.AuditLogService auditLog =
@@ -211,12 +215,18 @@ public final class WebAdminServer implements AdminServer {
                                 sqlitePersistence.userStore(), auditLog)
                         : null;
 router.permissionService(permissionService);
-        // 等保二级 Web 安全策略：每次请求读取当前配置快照（开关切换即时生效）
+        // 等保二级 Web 安全策略：每次请求读取当前配置快照（开关切换即时生效）。
+        // B2 四参版：闸门 B 安全态 = 启动内置 HTTPS 或当前为反代模式（XFP 校验即时
+        // 生效）；两者皆无（裸明文）且合规开启 → 全请求 fail-closed 403
         router.securityPolicy(
                 () -> configManager.current().compliance().level2Enabled()
                         && configManager.current().web().tls().hstsEnabled(),
                 () -> configManager.current().compliance().level2Enabled()
-                        && configManager.current().web().tls().terminatedByProxy());
+                        && configManager.current().web().tls().terminatedByProxy(),
+                () -> configManager.current().compliance().level2Enabled()
+                        && !(builtInHttpsListener
+                        || configManager.current().web().tls().terminatedByProxy()),
+                () -> configManager.current().web().tls().trustedProxies());
         // 等保二级开关：每次登录/会话校验读取当前配置快照，切换不重启、不影响在途查询
         final BooleanSupplier level2 = () -> configManager != null
                 && configManager.current().compliance().level2Enabled();
@@ -250,7 +260,11 @@ router.permissionService(permissionService);
                     .register(router);
         }
         new PluginController(plugins).register(router);
-        new ConfigController(configManager, auth, auditLog).register(router);
+        // B2 闸门 A：合规开关不得在「裸明文」监听上运行时开启——
+        // 内置 HTTPS 启动（builtInHttpsListener）或目标配置为反代模式（见 ConfigController
+        // 内按目标 terminatedByProxy 判定，XFP 即时生效）均可开；其余拒绝并提示重启监听
+        new ConfigController(configManager, auth, auditLog, () -> builtInHttpsListener)
+                .register(router);
         new MetricsController(metrics, queryLog, connectionTracker).register(router);
         new PerformanceMetricsController(performanceMetrics).register(router);
         // MLP 流量趋势预测：实时快照 + 最近 24h 预测历史（引擎/SQLite 未注入时对应端点 503）

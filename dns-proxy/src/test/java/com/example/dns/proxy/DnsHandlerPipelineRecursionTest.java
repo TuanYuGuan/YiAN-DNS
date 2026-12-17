@@ -16,11 +16,17 @@ import com.example.dns.api.DnsErrorCode;
 import com.example.dns.api.DnsRequest;
 import com.example.dns.api.DnsResponse;
 import com.example.dns.api.RecordType;
+import com.example.dns.api.ResolvedRecord;
 import com.example.dns.cache.SimpleTtlCache;
 import com.example.dns.core.codec.DnsjavaCodec;
 import com.example.dns.core.codec.DnsQueryBuilder;
 import com.example.dns.core.exchange.DnsExchange;
 import com.example.dns.core.response.ResponseFactory;
+import com.example.dns.filter.FilterAction;
+import com.example.dns.filter.FilterDecision;
+import com.example.dns.filter.FilterEngine;
+import com.example.dns.filter.FilterResult;
+import com.example.dns.filter.FilterStage;
 import com.example.dns.filter.client.ClientMatcher;
 import com.example.dns.metrics.InMemoryMetricsRegistry;
 import org.junit.jupiter.api.Test;
@@ -390,5 +396,127 @@ class DnsHandlerPipelineRecursionTest {
         assertEquals(0, upstreamCalls.get(), "Zone 权威解析不得受 ACL 影响");
         assertEquals(DnsErrorCode.NOERROR, response.rcode());
         assertTrue(response.authoritative());
+    }
+
+    // ===================== B1：CUSTOM_CNAME 补全不得绕过递归 ACL / 全局递归关闭 =====================
+
+    /** 恒命中 CUSTOM_CNAME 重写的过滤引擎桩（LOCAL_RULES 段）。 */
+    private static final class CnameRewriteFilter implements FilterEngine {
+        private final String target;
+
+        CnameRewriteFilter(String target) {
+            this.target = target;
+        }
+
+        @Override
+        public FilterDecision evaluate(String normalizedQname) {
+            return FilterDecision.DEFAULT;
+        }
+
+        @Override
+        public FilterResult evaluateStage(DnsRequest request, FilterStage stage) {
+            if (stage == FilterStage.LOCAL_RULES) {
+                return new FilterResult.Blocked(FilterAction.customCname(target, 60),
+                        "cname.example rule", "rewrite",
+                        request.normalizedQname() + " " + target);
+            }
+            return FilterResult.allowed();
+        }
+
+        @Override
+        public void reload() {
+        }
+    }
+
+    private static DnsHandlerPipeline cnamePipeline(FilterEngine filter, AtomicInteger upstream) {
+        return new DnsHandlerPipeline(filter, null,
+                request -> {
+                    upstream.incrementAndGet();
+                    return CompletableFuture.completedFuture(
+                            ResponseFactory.noerror("7",
+                                    ResponseFactory.a("cdn.example.net", 60, "8.8.8.8")));
+                },
+                List.of(), List.of(), null, new InMemoryMetricsRegistry());
+    }
+
+    /** 断言响应只含 CNAME、不含任何上游地址记录。 */
+    private static void assertCnameOnly(DnsResponse response, String target) {
+        assertEquals(DnsErrorCode.NOERROR, response.rcode());
+        assertFalse(response.answers().isEmpty(), "本地 CNAME 必须回出");
+        boolean sawCname = false;
+        for (ResolvedRecord record : response.answers()) {
+            assertFalse(record.type() == RecordType.A || record.type() == RecordType.AAAA,
+                    "未授权/递归关闭时不得带回任何上游地址记录: " + record);
+            if (record.type() == RecordType.CNAME) {
+                sawCname = true;
+                assertEquals(target, record.value(), "CNAME 目标必须是本地重写配置值");
+            }
+        }
+        assertTrue(sawCname, "响应必须至少含一条 CNAME");
+    }
+
+    // B1 负例 1：合规开启 + allowRecursion=192.168.0.0/16 + CUSTOM_CNAME，
+    // 未授权源（10.0.0.1）查询 → 上游零调用、仅回本地 CNAME、RA=0
+    @Test
+    void cnameFollowBlockedByRecursionAclForUnauthorizedSource() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = cnamePipeline(
+                new CnameRewriteFilter("cdn.example.net"), upstreamCalls);
+        pipeline.setRecursionEnabled(true);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(true, ClientMatcher.of("192.168.0.0/16"));
+
+        DnsResponse response = pipeline.handle(
+                        exchange(request("alias.example.com", "10.0.0.1")))
+                .toCompletableFuture().join();
+
+        assertEquals(0, upstreamCalls.get(),
+                "B1 绕过封堵：未授权源经 CUSTOM_CNAME 补全不得发起上游递归");
+        assertCnameOnly(response, "cdn.example.net");
+        assertFalse(response.recursionAvailable(),
+                "ACL 拒绝时 RA 必须校准为 0，不得对外声明可递归");
+    }
+
+    // B1 负例 2：recursionEnabled=false（全局关闭）+ 授权源 + CUSTOM_CNAME
+    // → 上游零调用、仅回本地 CNAME（CNAME 补全同样受全局开关约束）
+    @Test
+    void cnameFollowBlockedWhenGlobalRecursionDisabled() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = cnamePipeline(
+                new CnameRewriteFilter("cdn.example.net"), upstreamCalls);
+        pipeline.setRecursionEnabled(false);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(true, ClientMatcher.of("192.168.0.0/16"));
+
+        DnsResponse response = pipeline.handle(
+                        exchange(request("alias.example.com", "192.168.1.5")))
+                .toCompletableFuture().join();
+
+        assertEquals(0, upstreamCalls.get(),
+                "B1 绕过封堵：recursionEnabled=false 时 CNAME 补全不得走上游");
+        assertCnameOnly(response, "cdn.example.net");
+        assertFalse(response.recursionAvailable(), "全局关闭时 RA 必须为 0");
+    }
+
+    // B1 回归：合规关闭（ACL 不启用）+ 默认递归开启 → CNAME 补全历史行为不变
+    @Test
+    void cnameFollowStillWorksWhenComplianceOffAndRecursionOn() {
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        DnsHandlerPipeline pipeline = cnamePipeline(
+                new CnameRewriteFilter("cdn.example.net"), upstreamCalls);
+        pipeline.setRecursionEnabled(true);
+        pipeline.setZoneResolver(request -> Optional.empty());
+        pipeline.setRecursionAcl(false, ClientMatcher.of("192.168.0.0/16"));
+
+        DnsResponse response = pipeline.handle(
+                        exchange(request("alias.example.com", "10.0.0.1")))
+                .toCompletableFuture().join();
+
+        assertEquals(1, upstreamCalls.get(),
+                "合规关闭且递归开启时 CNAME 补全必须保持历史行为（走上游一次）");
+        assertEquals(DnsErrorCode.NOERROR, response.rcode());
+        boolean sawAddress = response.answers().stream()
+                .anyMatch(r -> r.type() == RecordType.A);
+        assertTrue(sawAddress, "历史行为：补全应带回上游 A 记录");
     }
 }

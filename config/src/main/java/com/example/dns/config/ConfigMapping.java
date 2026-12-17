@@ -173,7 +173,10 @@ new DnsConfig.WebTlsConfig(
                         web.node("tls").getBoolean("hstsEnabled",
                                 defaults.web().tls().hstsEnabled()),
                         web.node("tls").getBoolean("terminatedByProxy",
-                                defaults.web().tls().terminatedByProxy())));
+                                defaults.web().tls().terminatedByProxy()),
+                        web.node("tls").has("trustedProxies")
+                                ? web.node("tls").getStringList("trustedProxies")
+                                : defaults.web().tls().trustedProxies()));
 
         ConfigNode yianLink = tree.node("yianlink");
         YiANLinkConfig yianLinkConfig = new YiANLinkConfig(

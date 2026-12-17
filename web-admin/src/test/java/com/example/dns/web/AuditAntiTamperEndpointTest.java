@@ -69,6 +69,11 @@ class AuditAntiTamperEndpointTest {
     void setUp() throws Exception {
         configManager = DnsConfigManager.fromFiles(tempDir.resolve("config.yaml"));
         configManager.load();
+        // B2 后合规必须在启动时建立安全态监听（明文监听上运行时开合规已被闸门A拒绝）：
+        // 启动即开合规 + 反代模式，与生产装配形态一致
+        configManager.updateOverlay(Map.of(
+                "compliance", Map.of("level2Enabled", true),
+                "web", Map.of("tls", Map.of("terminatedByProxy", true))));
         persistence = SqlitePersistenceService.builder()
                 .dbFile(tempDir.resolve("yiandns.db"))
                 .cleanupOnStartup(false)
@@ -105,8 +110,10 @@ class AuditAntiTamperEndpointTest {
 
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    @DisplayName("合规开启：clear-query-log 保留审计；高危清空需双人审批且清空事件保留；链校验可检测篡改")
+    @DisplayName("合规开启：clear-query-log 保留审计；高危清空需真实双人审批且清空事件保留；链校验可检测篡改")
     void complianceAuditClearAndVerifyFlow() throws Exception {
+        // B3：创建第二真实用户并登录——审批人必须是独立认证主体
+        String officerToken = createAndLoginApprover();
         assertTrue(persistence.auditLog().record("admin", "127.0.0.1",
                 "SEED_EVENT", "test-target", "seed"));
         persistence.auditLog().flushNow();
@@ -126,13 +133,39 @@ class AuditAntiTamperEndpointTest {
         assertTrue(persistence.auditCount() >= before,
                 "合规开启时 clear-query-log 不得清除 audit_logs");
 
-        // 单人不允许审批自己
+        // 单人不允许审批自己（即使携带自己的有效凭证）
         assertEquals(400, send("POST", "/api/v1/logs/audit/clear",
-                "{\"confirm\":true,\"approver\":\"admin\"}", adminToken).statusCode());
+                "{\"confirm\":true,\"approver\":\"admin\",\"approverToken\":\""
+                        + adminToken + "\"}", adminToken).statusCode());
 
-        // 二次确认 + 双人审批：清空事件自身保留
+        // B3 负例：缺 approverToken → 400 APPROVER_UNVERIFIED（字符串冒充被锁死）
+        HttpResponse<String> noToken = send("POST", "/api/v1/logs/audit/clear",
+                "{\"confirm\":true,\"approver\":\"security-officer\"}", adminToken);
+        assertEquals(400, noToken.statusCode(), noToken.body());
+        assertTrue(noToken.body().contains("APPROVER_UNVERIFIED"),
+                "缺审批凭证必须拒绝: " + noToken.body());
+
+        // B3 负例：伪造 approverToken → 400 APPROVER_UNVERIFIED
+        HttpResponse<String> forged = send("POST", "/api/v1/logs/audit/clear",
+                "{\"confirm\":true,\"approver\":\"security-officer\","
+                        + "\"approverToken\":\"forged-token-value\"}", adminToken);
+        assertEquals(400, forged.statusCode(), forged.body());
+        assertTrue(forged.body().contains("APPROVER_UNVERIFIED"),
+                "伪造审批凭证必须拒绝: " + forged.body());
+
+        // B3 负例：approverToken 解出用户与 approver 字段不一致 → APPROVER_MISMATCH
+        HttpResponse<String> mismatch = send("POST", "/api/v1/logs/audit/clear",
+                "{\"confirm\":true,\"approver\":\"security-officer\","
+                        + "\"approverToken\":\"" + adminToken + "\"}", adminToken);
+        assertEquals(400, mismatch.statusCode(), mismatch.body());
+        assertTrue(mismatch.body().contains("APPROVER_MISMATCH"),
+                "凭证与审批人不一致必须拒绝: " + mismatch.body());
+
+        // 二次确认 + 真实双人审批（审批人独立 token）：清空事件自身保留；
+        // 客户端 approvalTime 传入值必须被服务端时间覆盖
         HttpResponse<String> clear = send("POST", "/api/v1/logs/audit/clear",
                 "{\"confirm\":true,\"approver\":\"security-officer\","
+                        + "\"approverToken\":\"" + officerToken + "\","
                         + "\"approvalTime\":\"2026-12-17T10:00:00Z\",\"reason\":\"test\"}",
                 adminToken);
         assertEquals(200, clear.statusCode(), clear.body());
@@ -142,6 +175,9 @@ class AuditAntiTamperEndpointTest {
         AuditLogRecord event = persistence.auditLog().recent(1).get(0);
         assertEquals("AUDIT_LOG_CLEAR", event.action());
         assertTrue(event.details().contains("approver=security-officer"));
+        assertTrue(event.details().contains("approvedAt="), "必须记录服务端审批时间");
+        assertFalse(event.details().contains("approvedAt=2026-12-17T10:00:00Z"),
+                "客户端 approvalTime 必须被忽略");
 
         // 链校验通过
         Map<?, ?> verify = json(get("/api/v1/logs/audit/verify", adminToken));
@@ -158,10 +194,73 @@ class AuditAntiTamperEndpointTest {
         assertEquals(Boolean.FALSE, broken.get("intact"), String.valueOf(broken));
     }
 
+    // B3 负例：ADMIN 角色调用清空端点 → 403（路由收敛为 SUPER_ADMIN 专属）
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    @DisplayName("B3 权限提升：ADMIN 调用审计高危清空返回 403")
+    void adminRoleCannotClearAuditLog() throws Exception {
+        String admin2Token = createUserAndLogin("ops-admin", "OpsAdmin#2026x", "ADMIN");
+        assertEquals(200, send("PUT", "/api/config",
+                "{\"compliance\":{\"level2Enabled\":true},"
+                        + "\"web\":{\"tls\":{\"terminatedByProxy\":true}}}",
+                adminToken).statusCode());
+
+        HttpResponse<String> forbidden = send("POST", "/api/v1/logs/audit/clear",
+                "{\"confirm\":true,\"approver\":\"security-officer\"}", admin2Token);
+        assertEquals(403, forbidden.statusCode(),
+                "ADMIN 必须被拒绝清空审计: " + forbidden.body());
+    }
+
+    // B3 负例：链已断裂时清空 → 仍可清空，但清空事件必须携带 chainBroken 断裂状态（不得掩盖篡改）
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    @DisplayName("B3：链断裂后清空必须在事件中记录 chainBroken 状态")
+    void clearWithBrokenChainRecordsBrokenState() throws Exception {
+        String officerToken = createAndLoginApprover();
+        assertEquals(200, send("PUT", "/api/config",
+                "{\"compliance\":{\"level2Enabled\":true},"
+                        + "\"web\":{\"tls\":{\"terminatedByProxy\":true}}}",
+                adminToken).statusCode());
+
+        // 合规开启后写入链行，再篡改制造断裂
+        assertTrue(persistence.auditLog().record("admin", "127.0.0.1",
+                "CHAIN_EVENT_1", "t", "one"));
+        persistence.auditLog().flushNow();
+        assertTrue(persistence.auditLog().record("admin", "127.0.0.1",
+                "CHAIN_EVENT_2", "t", "two"));
+        persistence.auditLog().flushNow();
+        persistence.storage().executeWrite(connection -> {
+            try (var statement = connection.createStatement()) {
+                return statement.executeUpdate(
+                        "UPDATE audit_logs SET details='tampered' WHERE action='CHAIN_EVENT_2'");
+            }
+        });
+        Map<?, ?> brokenVerify = json(get("/api/v1/logs/audit/verify", adminToken));
+        assertEquals(Boolean.FALSE, brokenVerify.get("intact"), String.valueOf(brokenVerify));
+
+        // 断裂状态下清空：业务放行，但断裂状态必须写入清空事件
+        HttpResponse<String> clear = send("POST", "/api/v1/logs/audit/clear",
+                "{\"confirm\":true,\"approver\":\"security-officer\","
+                        + "\"approverToken\":\"" + officerToken + "\",\"reason\":\"cleanup\"}",
+                adminToken);
+        assertEquals(200, clear.statusCode(), clear.body());
+        AuditLogRecord event = persistence.auditLog().recent(1).get(0);
+        assertEquals("AUDIT_LOG_CLEAR", event.action());
+        assertTrue(event.details().contains("chainBroken=true"),
+                "清空事件必须携带 chainBroken 断裂状态: " + event.details());
+        assertTrue(event.details().contains("chainBrokenAt="),
+                "必须记录断裂点定位: " + event.details());
+    }
+
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
     @DisplayName("合规关闭：高危审计清空端点拒绝，clear-query-log 恢复历史清空行为")
     void complianceOffRestoresLegacyClear() throws Exception {
+        // setUp 为 B2 闸门A约束以合规启动；本用例验证合规关闭行为，先由 SUPER_ADMIN 关闭
+        assertEquals(200, send("PUT", "/api/config",
+                "{\"compliance\":{\"level2Enabled\":false}}", adminToken).statusCode());
+        assertFalse(configManager.current().compliance().level2Enabled());
+
         assertTrue(persistence.auditLog().record("admin", "127.0.0.1",
                 "LEGACY_EVENT", "test-target", "legacy"));
         persistence.auditLog().flushNow();
@@ -171,12 +270,36 @@ class AuditAntiTamperEndpointTest {
                 "{\"confirm\":true,\"approver\":\"security-officer\"}", adminToken).statusCode());
         assertEquals(200, send("POST", "/api/maintenance/clear-query-log", "", adminToken)
                 .statusCode());
-        assertEquals(0L, persistence.auditCount(), "合规关闭时必须恢复旧清空行为");
-        assertFalse(java.nio.file.Files.exists(tempDir.resolve("audit_trail.log")),
-                "合规关闭时不得写 append-only 审计文件");
+        // B5 契约修正：MaintenanceController 契约为「执行清理的动作本身会留痕一条记录」。
+        // 历史断言 0 依赖 epoch 快照在 poll 前读取的竞态缺陷把该留痕静默丢弃——
+        // B5 修复（poll 后捕获 epoch）后清空动作留痕正确落库，仅此一条。
+        assertEquals(1L, persistence.auditCount(),
+                "合规关闭时恢复旧清空行为：仅保留 CLEAR_QUERY_LOG 自身留痕");
+        assertEquals("CLEAR_QUERY_LOG", persistence.auditLog().recent(1).get(0).action(),
+                "残留记录必须是清空动作自身的留痕");
+        // setUp 为合规启动（B2 闸门A约束），trail 文件可能已由合规阶段生成；
+        // 本断言锁死的语义是：合规关闭后的审计写入绝不再落入 append-only 文件
+        Path trail = tempDir.resolve("audit_trail.log");
+        assertFalse(java.nio.file.Files.exists(trail)
+                        && java.nio.file.Files.readString(trail).contains("LEGACY_EVENT"),
+                "合规关闭后的审计不得写入 append-only 文件");
     }
 
     // ===================== 辅助 =====================
+
+    /** 创建审批人用户（ADMIN）并登录返回其 Bearer token。 */
+    private String createAndLoginApprover() throws Exception {
+        return createUserAndLogin("security-officer", "Approver#2026x", "ADMIN");
+    }
+
+    private String createUserAndLogin(String username, String password, String role)
+            throws Exception {
+        com.example.dns.web.auth.UserService users =
+                new com.example.dns.web.auth.UserService(
+                        persistence.userStore(), persistence.auditLog(), configManager);
+        users.createUser("admin", username, password, role, false);
+        return login(username, password);
+    }
 
     private String login(String username, String password) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/auth/login"))

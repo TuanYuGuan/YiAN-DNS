@@ -715,16 +715,29 @@ public record DnsConfig(
      * @param hstsEnabled      是否注入 HSTS（默认 true）
      * @param terminatedByProxy 是否由前置反代终结 TLS（true 时程序只监听回环并校验
      *                          {@code X-Forwarded-Proto: https}，不要求证书）
+     * @param trustedProxies   可信反代源 CIDR 白名单（B2/H5）：仅回环或列表内的远端
+     *                          发来的 {@code X-Forwarded-Proto} 才被信任；默认空=仅回环
      */
     public record WebTlsConfig(String certFile, String keyFile, boolean hstsEnabled,
-                            boolean terminatedByProxy) {
+                            boolean terminatedByProxy, List<String> trustedProxies) {
         public WebTlsConfig {
             certFile = certFile == null ? "" : certFile.trim();
             keyFile = keyFile == null ? "" : keyFile.trim();
+            trustedProxies = trustedProxies == null ? List.of() : trustedProxies.stream()
+                    .filter(java.util.Objects::nonNull)
+                    .map(String::trim)
+                    .filter(value -> !value.isEmpty())
+                    .toList();
+        }
+
+        /** 兼容旧 4 参构造：trustedProxies 默认空（XFP 仅回环可信）。 */
+        public WebTlsConfig(String certFile, String keyFile, boolean hstsEnabled,
+                            boolean terminatedByProxy) {
+            this(certFile, keyFile, hstsEnabled, terminatedByProxy, List.of());
         }
 
         public static WebTlsConfig defaults() {
-            return new WebTlsConfig("", "", true, false);
+            return new WebTlsConfig("", "", true, false, List.of());
         }
 
         /** 证书与私钥是否都已配置。 */
@@ -869,6 +882,7 @@ public record DnsConfig(
         webTlsNode.put("keyFile", web.tls().keyFile());
         webTlsNode.put("hstsEnabled", web.tls().hstsEnabled());
         webTlsNode.put("terminatedByProxy", web.tls().terminatedByProxy());
+        webTlsNode.put("trustedProxies", new ArrayList<>(web.tls().trustedProxies()));
         webNode.put("tls", webTlsNode);
         tree.put("web", webNode);
         Map<String, Object> yianLinkNode = new LinkedHashMap<>();
