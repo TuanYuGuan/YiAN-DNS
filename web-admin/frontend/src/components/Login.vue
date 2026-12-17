@@ -58,6 +58,13 @@ async function onSubmit() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: username.value, password: password.value })
     })
+    if (res.status === 429) {
+      // 等保二级：账号/IP 锁定统一返回 429，按后端 Retry-After 展示等待秒数（60 / 300）
+      const retryAfter = Number.parseInt(res.headers.get('Retry-After') || '', 10)
+      const waitSeconds = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60
+      ElMessage.error(`登录尝试过于频繁，请 ${waitSeconds} 秒后再试`)
+      return
+    }
     if (!res.ok) {
       ElMessage.error('账号或密码错误')
       return

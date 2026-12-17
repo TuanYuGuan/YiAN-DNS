@@ -15,6 +15,7 @@ package com.example.dns.web.auth;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 
 /**
  * 登录会话与 Bearer 鉴权中心。支持两种凭据来源，行为向后兼容：
@@ -32,20 +33,33 @@ public final class AuthService {
     /**
      * 会话快照。多用户模式下 {@link #role} 为账户角色、{@link #passwordChangeRequired}
      * 标记强制改密；API Token 命中产生的会话 {@link #tokenName} 非空、不做强制改密。
-     * 保留三参构造器以兼容旧调用（角色默认 SUPER_ADMIN、无需改密）。
+     * {@link #lastAccessAtMs} 用于等保二级空闲会话滑动过期（默认关闭，关闭时零行为变化）。
+     * 保留 3/5/6 参构造器以兼容旧调用。
      */
     public record Session(String token, String username, long expiresAtEpochMs,
-                          String role, boolean passwordChangeRequired, String tokenName) {
+                          String role, boolean passwordChangeRequired, String tokenName,
+                          long lastAccessAtMs) {
 
         public Session(String token, String username, long expiresAtEpochMs) {
-            this(token, username, expiresAtEpochMs, Role.SUPER_ADMIN.name(), false, null);
+            this(token, username, expiresAtEpochMs, Role.SUPER_ADMIN.name(), false, null,
+                    System.currentTimeMillis());
         }
 
         public Session(String token, String username, long expiresAtEpochMs, String role,
                        boolean passwordChangeRequired) {
-            this(token, username, expiresAtEpochMs, role, passwordChangeRequired, null);
+            this(token, username, expiresAtEpochMs, role, passwordChangeRequired, null,
+                    System.currentTimeMillis());
+        }
+
+        public Session(String token, String username, long expiresAtEpochMs, String role,
+                       boolean passwordChangeRequired, String tokenName) {
+            this(token, username, expiresAtEpochMs, role, passwordChangeRequired, tokenName,
+                    System.currentTimeMillis());
         }
     }
+
+    /** 等保二级会话空闲超时默认值：15 分钟（仅开关开启时生效）。 */
+    public static final long DEFAULT_IDLE_TIMEOUT_MS = 15L * 60_000L;
 
     private final String username;
     private final String passwordHash;
@@ -56,6 +70,10 @@ public final class AuthService {
     private volatile CredentialVerifier credentialVerifier;
     /** API Token 校验端口（null = 不支持 API Token）。 */
     private volatile ApiTokenVerifier apiTokenVerifier;
+    /** 合规开关供应器（null/关闭时保持历史行为：无空闲超时）。 */
+    private volatile BooleanSupplier complianceProvider;
+    /** 空闲超时毫秒（仅合规开启时生效；测试可注入短值）。 */
+    private volatile long idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
 
     public AuthService(String username, String password) {
         // password 可能是明文（旧配置）或哈希（迁移后）：hashOrKeep 防二次哈希
@@ -84,6 +102,25 @@ public final class AuthService {
     /** 启用 API Token 鉴权：{@link #validate} 在会话未命中时回退到 Token 校验。 */
     public void useApiTokenVerifier(ApiTokenVerifier verifier) {
         this.apiTokenVerifier = verifier;
+    }
+
+    /**
+     * 注入等保二级开关供应器（生产装配读取 {@code compliance.level2Enabled}）。
+     * 开启后会话启用 15 分钟空闲滑动过期；关闭时行为与历史版本完全一致。
+     *
+     * @param provider 开关供应器（可为 null）
+     */
+    public void setComplianceProvider(BooleanSupplier provider) {
+        this.complianceProvider = provider;
+    }
+
+    /**
+     * 设置空闲超时毫秒（仅合规开启时生效；0 关闭）。供测试使用，生产保持默认 15 分钟。
+     *
+     * @param idleTimeoutMs 空闲超时毫秒
+     */
+    public void setIdleTimeoutMillis(long idleTimeoutMs) {
+        this.idleTimeoutMs = Math.max(0L, idleTimeoutMs);
     }
 
     /**
@@ -139,11 +176,24 @@ public final class AuthService {
         if (token == null || token.isBlank()) {
             return null;
         }
+        boolean level2 = complianceProvider != null && complianceProvider.getAsBoolean();
         Session session = sessions.get(token);
         if (session != null) {
-            if (session.expiresAtEpochMs() < System.currentTimeMillis()) {
+            long now = System.currentTimeMillis();
+            boolean expired = session.expiresAtEpochMs() < now;
+            boolean idle = level2 && idleTimeoutMs > 0
+                    && now - session.lastAccessAtMs() > idleTimeoutMs;
+            if (expired || idle) {
                 sessions.remove(token);
             } else {
+                if (level2 && idleTimeoutMs > 0) {
+                    // 滑动过期：每次有效访问刷新 lastAccessAt
+                    Session touched = new Session(session.token(), session.username(),
+                            session.expiresAtEpochMs(), session.role(),
+                            session.passwordChangeRequired(), session.tokenName(), now);
+                    sessions.put(token, touched);
+                    return touched;
+                }
                 return session;
             }
         }
@@ -151,9 +201,11 @@ public final class AuthService {
         if (verifier != null) {
             ApiTokenVerifier.Resolved resolved = verifier.verify(token);
             if (resolved != null) {
-                // Token 鉴权同样携带所属用户的强制改密标记（红线3：Token 场景不绕过闸门）
+                // Token 鉴权同样携带所属用户的强制改密标记（红线3：Token 场景不绕过闸门）；
+                // Token 无内存会话，不受空闲滑动过期影响（其生命周期由 expires_at 控制）
                 return new Session(token, resolved.username(), Long.MAX_VALUE,
-                        resolved.role(), resolved.mustChangePassword(), resolved.tokenName());
+                        resolved.role(), resolved.mustChangePassword(), resolved.tokenName(),
+                        System.currentTimeMillis());
             }
         }
         return null;
@@ -175,7 +227,7 @@ public final class AuthService {
         }
         sessions.computeIfPresent(token, (key, session) -> new Session(session.token(),
                 session.username(), session.expiresAtEpochMs(), session.role(), false,
-                session.tokenName()));
+                session.tokenName(), session.lastAccessAtMs()));
     }
 
     /**
@@ -208,7 +260,10 @@ public final class AuthService {
 
     private void purgeExpired() {
         long now = System.currentTimeMillis();
-        sessions.values().removeIf(s -> s.expiresAtEpochMs() < now);
+        boolean level2 = complianceProvider != null && complianceProvider.getAsBoolean();
+        sessions.values().removeIf(s -> s.expiresAtEpochMs() < now
+                || (level2 && idleTimeoutMs > 0
+                        && now - s.lastAccessAtMs() > idleTimeoutMs));
     }
 
     private static boolean constantTimeEquals(String a, String b) {

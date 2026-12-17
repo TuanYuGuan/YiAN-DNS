@@ -29,6 +29,7 @@ import com.sun.net.httpserver.HttpExchange;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 /**
  * 认证控制器：POST /api/auth/login（匿名）、POST /api/auth/logout、GET /api/auth/me、
@@ -42,10 +43,14 @@ public final class AuthController {
     private final AuthService auth;
     private final AuditLogService auditLog;
     private final SecurityAuditFilter securityAudit;
-    /** IP 维度登录频控（防单 IP 爆破）。 */
-    private final LoginRateLimiter loginLimiter;
-    /** 用户名维度登录频控（防分布式对单账号爆破）。 */
-    private final LoginRateLimiter userLimiter;
+    /** IP 维度登录频控（历史 60s 策略；防单 IP 爆破）。 */
+    private final LoginRateLimiter legacyIpLimiter;
+    /** 用户名维度登录频控（历史 60s 策略；防分布式对单账号爆破）。 */
+    private final LoginRateLimiter legacyUserLimiter;
+    /** 等保二级频控：300s 窗口 + (username, ip) 账号维度（开启合规时使用）。 */
+    private final LoginRateLimiter complianceLimiter;
+    /** 等保二级开关供应器（每次登录读取当前配置快照，切换无需重启）。 */
+    private final BooleanSupplier level2Supplier;
     /** 多用户改密服务（可为 null：旧单账号模式不支持自助改密）。 */
     private final UserService userService;
     /** 细粒度权限服务（可为 null：me 不返回 permissions）。 */
@@ -95,13 +100,39 @@ public final class AuthController {
     public AuthController(AuthService auth, AuditLogService auditLog,
                           SecurityAuditFilter securityAudit, LoginRateLimiter loginLimiter,
                           UserService userService, PermissionService permissionService) {
+        this(auth, auditLog, securityAudit, loginLimiter, new LoginRateLimiter(),
+                new LoginRateLimiter(LoginRateLimiter.DEFAULT_MAX_FAILURES,
+                        LoginRateLimiter.COMPLIANCE_WINDOW_MS, true, true),
+                userService, permissionService, () -> false);
+    }
+
+    /**
+     * 完整构造器（等保二级开关装配）。
+     *
+     * @param auth                认证服务
+     * @param auditLog            操作日志服务，可为 null
+     * @param securityAudit       安全事件审计过滤器，可为 null
+     * @param legacyIpLimiter     历史 IP 维度频控（60s）
+     * @param legacyUserLimiter   历史用户名维度频控（60s）
+     * @param complianceLimiter   等保二级频控（300s + 账号维度）
+     * @param userService         多用户改密服务；null 时 /change-password 返回 503
+     * @param permissionService   细粒度权限服务，可为 null
+     * @param level2Supplier      合规开关供应器（null 视为关闭）
+     */
+    public AuthController(AuthService auth, AuditLogService auditLog,
+                          SecurityAuditFilter securityAudit, LoginRateLimiter legacyIpLimiter,
+                          LoginRateLimiter legacyUserLimiter, LoginRateLimiter complianceLimiter,
+                          UserService userService, PermissionService permissionService,
+                          BooleanSupplier level2Supplier) {
         this.auth = auth;
         this.auditLog = auditLog;
         this.securityAudit = securityAudit;
-        this.loginLimiter = loginLimiter;
-        this.userLimiter = new LoginRateLimiter();
+        this.legacyIpLimiter = legacyIpLimiter;
+        this.legacyUserLimiter = legacyUserLimiter;
+        this.complianceLimiter = complianceLimiter;
         this.userService = userService;
         this.permissionService = permissionService;
+        this.level2Supplier = level2Supplier == null ? () -> false : level2Supplier;
     }
 
     public void register(HttpRouter router) {
@@ -116,29 +147,40 @@ public final class AuthController {
 
     private void login(HttpExchange exchange, Map<String, String> query) throws Exception {
         String clientIp = SecurityAuditFilter.clientIpOf(exchange);
-        // 防暴力破解第一道闸：同 IP 窗口内失败超限直接 429，绝不执行密码校验
-        if (!loginLimiter.tryAcquire(clientIp)) {
+        boolean level2 = level2Supplier.getAsBoolean();
+        // 历史策略：同 IP 窗口内失败超限直接 429，绝不再执行密码校验（读 body 之前拦截）
+        if (!level2 && !legacyIpLimiter.tryAcquire(clientIp)) {
             blockWith429(exchange, securityAudit, clientIp, requestUsername(exchange),
-                    "登录失败次数超过 IP 频控阈值");
+                    legacyIpLimiter, "登录失败次数超过 IP 频控阈值");
             return;
         }
         LoginRequest request = JsonSupport.read(exchange.getRequestBody(), LoginRequest.class);
         String username = request == null ? null : request.username();
-        // 第二道闸：用户名维度（防分布式对单账号爆破）。
-        // 内网/回环来源与 IP 频控豁免口径一致（运维本机/内网共享出口不触发账号维度限流）。
-        boolean limitByUser = !LoginRateLimiter.isTrustedSource(clientIp);
         String userKey = usernameKey(username);
-        if (limitByUser && !userLimiter.tryAcquire(userKey)) {
+        // 历史策略第二道闸：用户名维度（防分布式对单账号爆破），内网/回环来源豁免
+        boolean legacyUserDimension = !level2 && !LoginRateLimiter.isTrustedSource(clientIp);
+        if (level2) {
+            // 等保策略：300s 窗口 + (username, ip) 账号维度（账号维度对内网不豁免）
+            if (!complianceLimiter.tryAcquire(username, clientIp)) {
+                blockWith429(exchange, securityAudit, clientIp, username,
+                        complianceLimiter, "登录失败次数超过账号/IP 频控阈值");
+                return;
+            }
+        } else if (legacyUserDimension && !legacyUserLimiter.tryAcquire(userKey)) {
             blockWith429(exchange, securityAudit, clientIp, username,
-                    "登录失败次数超过账号频控阈值");
+                    legacyUserLimiter, "登录失败次数超过账号频控阈值");
             return;
         }
         AuthService.Session session = auth.login(username,
                 request == null ? null : request.password());
         if (session == null) {
-            loginLimiter.recordFailure(clientIp);
-            if (limitByUser) {
-                userLimiter.recordFailure(userKey);
+            if (level2) {
+                complianceLimiter.recordFailure(username, clientIp);
+            } else {
+                legacyIpLimiter.recordFailure(clientIp);
+                if (legacyUserDimension) {
+                    legacyUserLimiter.recordFailure(userKey);
+                }
             }
             if (securityAudit != null) {
                 securityAudit.onLoginFailed(exchange, username, "密码错误（BAD_CREDENTIALS）");
@@ -149,9 +191,13 @@ public final class AuthController {
                     ApiError.of("BAD_CREDENTIALS", "用户名或密码错误"));
             return;
         }
-        loginLimiter.recordSuccess(clientIp);
-        if (limitByUser) {
-            userLimiter.recordSuccess(userKey);
+        if (level2) {
+            complianceLimiter.recordSuccess(username, clientIp);
+        } else {
+            legacyIpLimiter.recordSuccess(clientIp);
+            if (legacyUserDimension) {
+                legacyUserLimiter.recordSuccess(userKey);
+            }
         }
         record(exchange, session.username(), "LOGIN_SUCCESS", "");
         HttpRouter.respondJson(exchange, 200,
@@ -159,15 +205,16 @@ public final class AuthController {
                         session.role(), session.passwordChangeRequired()));
     }
 
-    /** 429 统一响应：审计留痕 + Retry-After 头 + 错误体。 */
+    /** 429 统一响应：审计留痕 + 动态 Retry-After 头（60 / 300）+ 统一错误体（不泄露锁定维度）。 */
     private void blockWith429(HttpExchange exchange, SecurityAuditFilter audit, String clientIp,
-                              String username, String reason) throws Exception {
+                              String username, LoginRateLimiter limiter, String reason)
+            throws Exception {
+        long retryAfter = limiter.retryAfterSeconds();
         if (audit != null) {
             audit.onBruteForceBlocked(clientIp, username, reason + "（Retry-After "
-                    + LoginRateLimiter.RETRY_AFTER_SECONDS + " 秒）");
+                    + retryAfter + " 秒）");
         }
-        exchange.getResponseHeaders().add("Retry-After",
-                String.valueOf(LoginRateLimiter.RETRY_AFTER_SECONDS));
+        exchange.getResponseHeaders().add("Retry-After", String.valueOf(retryAfter));
         HttpRouter.respondJson(exchange, 429,
                 ApiError.of("TOO_MANY_ATTEMPTS", "登录尝试过于频繁，请稍后再试"));
     }

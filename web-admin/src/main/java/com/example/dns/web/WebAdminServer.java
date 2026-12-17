@@ -20,6 +20,7 @@ import com.example.dns.metrics.MetricsRegistry;
 import com.example.dns.metrics.performance.PerformanceMetrics;
 import com.example.dns.plugin.DnsPlugin;
 import com.example.dns.web.auth.AuthService;
+import com.example.dns.web.auth.LoginRateLimiter;
 import com.example.dns.web.controller.AuthController;
 import com.example.dns.web.controller.ConfigController;
 import com.example.dns.web.controller.ConnectionsController;
@@ -59,6 +60,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -93,6 +95,10 @@ public final class WebAdminServer implements AdminServer {
     private final ReentrantLock zoneWriteLock;
     /** 是否强制首次改密（生产装配开启；默认 false 保证旧行为不变）。 */
     private final boolean enforceInitialPasswordChange;
+    /** 历史登录频控（测试注入；null 时 start 自建 60s 策略）。 */
+    private final LoginRateLimiter loginLimiter;
+    /** 等保二级登录频控（测试注入；null 时 start 自建 300s + 账号维度）。 */
+    private final LoginRateLimiter complianceLoginLimiter;
     private final long startedAtEpochMs = System.currentTimeMillis();
     private HttpServer server;
 
@@ -121,6 +127,8 @@ public final class WebAdminServer implements AdminServer {
                 : java.util.concurrent.Executors.newThreadPerTaskExecutor(
                         Thread.ofVirtual().name("web-admin-", 0).factory());
         this.enforceInitialPasswordChange = builder.enforceInitialPasswordChange;
+        this.loginLimiter = builder.loginLimiter;
+        this.complianceLoginLimiter = builder.complianceLoginLimiter;
     }
 
     public static Builder builder(InetSocketAddress bindAddress) {
@@ -154,13 +162,28 @@ public final class WebAdminServer implements AdminServer {
                         ? new com.example.dns.web.auth.PermissionService(
                                 sqlitePersistence.userStore(), auditLog)
                         : null;
-        router.permissionService(permissionService);
+router.permissionService(permissionService);
+        // 等保二级开关：每次登录/会话校验读取当前配置快照，切换不重启、不影响在途查询
+        final BooleanSupplier level2 = () -> configManager != null
+                && configManager.current().compliance().level2Enabled();
+        if (auth != null) {
+            auth.setComplianceProvider(level2);
+        }
+        final LoginRateLimiter legacyIpLimiter = loginLimiter != null
+                ? loginLimiter : new LoginRateLimiter();
+        final LoginRateLimiter complianceLimiter = complianceLoginLimiter != null
+                ? complianceLoginLimiter
+                : new LoginRateLimiter(LoginRateLimiter.DEFAULT_MAX_FAILURES,
+                        LoginRateLimiter.COMPLIANCE_WINDOW_MS, true, true);
         if (userService != null) {
-            new AuthController(auth, auditLog, securityAudit, userService,
-                    permissionService).register(router);
+            new AuthController(auth, auditLog, securityAudit, legacyIpLimiter,
+                    new LoginRateLimiter(), complianceLimiter, userService,
+                    permissionService, level2).register(router);
             new UserController(userService, permissionService).register(router);
         } else {
-            new AuthController(auth, auditLog, securityAudit).register(router);
+            new AuthController(auth, auditLog, securityAudit, legacyIpLimiter,
+                    new LoginRateLimiter(), complianceLimiter, null, null, level2)
+                    .register(router);
         }
         new StatusController(configManager, auth, startedAtEpochMs,
                 true, bindAddress.getAddress().getHostAddress(), portOrNull(), cache).register(router);
@@ -396,6 +419,8 @@ public final class WebAdminServer implements AdminServer {
         private AiEngineFacade aiEngine;
         private ReentrantLock zoneWriteLock;
         private boolean enforceInitialPasswordChange;
+        private LoginRateLimiter loginLimiter;
+        private LoginRateLimiter complianceLoginLimiter;
 
         /**
          * 注入 Zone 写锁（测试用）：缺省自建；注入后 ZoneController 与 DdnsController
@@ -415,6 +440,20 @@ public final class WebAdminServer implements AdminServer {
          */
         public Builder enforceInitialPasswordChange(boolean value) {
             this.enforceInitialPasswordChange = value;
+            return this;
+        }
+
+        /**
+         * 注入登录频控实例（测试用）：历史策略与等保二级策略各一个。
+         * 生产不注入，由 start() 按默认参数自建。
+         *
+         * @param legacy      历史 IP 频控（60s）
+         * @param compliance  等保二级频控（300s + 账号维度）
+         * @return this
+         */
+        public Builder loginLimiters(LoginRateLimiter legacy, LoginRateLimiter compliance) {
+            this.loginLimiter = legacy;
+            this.complianceLoginLimiter = compliance;
             return this;
         }
 
