@@ -28,11 +28,25 @@ import static org.junit.jupiter.api.Assertions.assertNull;
  */
 class AuthServiceIdleTimeoutTest {
 
+    /**
+     * 合规开启场景的多用户凭据桩：P1-H1 起 {@code level2=true} 且无 verifier 时
+     * {@link AuthService#login} fail-closed 拒绝登录（单账号回退被封死），
+     * 会话空闲过期用例须先装配等价 verifier 才能进入会话生命周期验证。
+     */
+    private static AuthService compliantAuth(String user, String password) {
+        AuthService auth = new AuthService(user, password);
+        auth.setComplianceProvider(() -> true);
+        auth.useCredentialVerifier((u, p) ->
+                user.equals(u) && password.equals(p)
+                        ? new CredentialVerifier.Verified(u, "SUPER_ADMIN", false)
+                        : null);
+        return auth;
+    }
+
     @Test
     @DisplayName("开启合规：空闲超过阈值会话失效")
     void idleSessionExpiresWhenLevel2Enabled() throws Exception {
-        AuthService auth = new AuthService("admin", "admin");
-        auth.setComplianceProvider(() -> true);
+        AuthService auth = compliantAuth("admin", "admin");
         auth.setIdleTimeoutMillis(60L);
         AuthService.Session session = auth.login("admin", "admin");
         assertNotNull(session, "登录必须成功");
@@ -44,8 +58,7 @@ class AuthServiceIdleTimeoutTest {
     @Test
     @DisplayName("开启合规：阈值内访问刷新 lastAccessAt（滑动续期）")
     void accessWithinIdleWindowRefreshesSession() throws Exception {
-        AuthService auth = new AuthService("admin", "admin");
-        auth.setComplianceProvider(() -> true);
+        AuthService auth = compliantAuth("admin", "admin");
         auth.setIdleTimeoutMillis(200L);
         AuthService.Session session = auth.login("admin", "admin");
         assertNotNull(session);

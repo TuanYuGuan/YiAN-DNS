@@ -231,6 +231,8 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 >
 > **等保二级访问日志留存（P0-7）**：`compliance.level2Enabled=true` 时，`storage.queryLogRetention` 未显式配置默认取 **180d**；显式低于 180d 拒绝加载/保存（错误信息指向 `storage.queryLogRetention` 并说明“等保二级要求 DNS 访问日志留存不少于 180 天”）。允许 180d、360d 或任意自定义 ≥180d；关闭合规后未显式配置恢复默认 7d，已按 180d 留存的记录不立即回缩，仅在下一次清理时按关闭态阈值执行。查询日志与审计日志保留策略相互独立。
 >
+> **等保二级组件 fail-closed（P1-H1）**：`compliance.level2Enabled=true` 时，管理面启动前强制检查三个关键组件——`sqlitePersistence`（SQLite 持久化）、`auditLog`（审计服务）、`userService`（多用户体系），任一缺失即**拒绝管理面启动**并打印 `[FATAL]`（点名缺失组件与修复方向，不回显数据目录路径/密码/连接串）；**DNS 查询服务不受影响照常运行**，组件恢复（通常为修复 `storage.dataDir` 路径/磁盘空间/文件权限）后重启即恢复管理面。该检查发生在任何监听端口绑定之前，不会泄漏 socket；运行期热切换打开合规开关时，登录入口同样 fail-closed 拒绝（多用户凭据校验器未装配则拒绝一切登录，绝不回退旧单账号）。**合规关闭时完全保持历史降级行为**：SQLite 打开失败仅 `[WARN]` 降级纯内存、管理面照常启动、旧单账号登录可用。部署要求：开启合规前请确保 SQLite 数据目录可写、磁盘空间充足、`sys_users` 等表结构完整。
+>
 > **JSONL 通道移除（v1.1.0-Beta3）**：查询日志不再写任何 JSONL 文件；
 > `logging.queryLogPath`、`logging.storageType`、`logging.retentionHours`（及 `retentionDays`）
 > 已弃用，残留在配置文件中会被静默忽略（不报错），启动日志打印

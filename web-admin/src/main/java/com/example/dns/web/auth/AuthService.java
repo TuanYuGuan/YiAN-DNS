@@ -153,6 +153,13 @@ public final class AuthService {
             sessions.put(token, session);
             return session;
         }
+        // P1-H1 运行期守卫（fail-closed）：合规开启但多用户凭据校验器未装配
+        //（userService 缺失，或运行期热切换打开合规）时拒绝一切登录，绝不回退
+        // 旧单账号路径——单账号绕过 P0-1 口令策略与等保唯一标识要求。
+        // 合规关闭时本分支不进入，单账号行为与历史版本完全一致。
+        if (complianceProvider != null && complianceProvider.getAsBoolean()) {
+            return null;
+        }
         boolean usernameMatches = constantTimeEquals(username, user);
         boolean passwordMatches = PasswordHasher.matches(
                 password == null ? "" : password,

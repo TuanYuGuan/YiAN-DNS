@@ -150,6 +150,38 @@ public final class WebAdminServer implements AdminServer {
             sqlitePersistence.setComplianceEnabledSupplier(
                     () -> configManager.current().compliance().level2Enabled());
         }
+        // P1-H1（fail-closed）：审计服务与多用户体系初始化上移到任何监听资源创建之前——
+        // 合规开启且关键组件缺失时必须在端口绑定前拒绝管理面启动（不泄漏 socket），
+        // DNS 查询服务不受影响；合规关闭时初始化时点前移不改变任何既有行为。
+        final com.example.dns.storage.AuditLogService auditLog =
+                sqlitePersistence == null ? null : sqlitePersistence.auditLog();
+        // 多用户体系：SQLite 已启用时初始化用户存储与默认管理员，并装配凭据/API Token 校验；
+        // 初始化失败返回 null（合规关闭 → 降级旧单账号；合规开启 → 下方 fail-closed 拒绝启动）
+        final com.example.dns.web.auth.UserService userService = initMultiUser(auth, auditLog);
+        if (level2Startup) {
+            java.util.List<String> missing = new java.util.ArrayList<>(3);
+            if (sqlitePersistence == null) {
+                missing.add("SQLite 持久化（sqlitePersistence）");
+            }
+            if (auditLog == null) {
+                missing.add("审计服务（auditLog）");
+            }
+            if (userService == null) {
+                missing.add("多用户体系（userService）");
+            }
+            if (!missing.isEmpty()) {
+                String detail = String.join("、", missing);
+                // [FATAL] 只回显组件名与通用修复方向：不回显数据目录路径/连接串/密码
+                System.err.println("[FATAL] 等保二级合规已开启，管理面拒绝启动（fail-closed）："
+                        + "缺失组件=" + detail);
+                System.err.println("[FATAL] 修复方向：请检查 storage.dataDir 数据目录的"
+                        + "路径、磁盘空间与文件权限（底层原因见上方日志），修复后重启服务。");
+                System.err.println("[FATAL] DNS 查询服务不受影响；组件恢复前管理面不提供"
+                        + "任何登录、配置修改或写操作入口。");
+                throw new ComplianceComponentsMissingException(
+                        "等保二级合规已开启，管理面拒绝启动（fail-closed）：缺失组件=" + detail);
+            }
+        }
         InetSocketAddress effectiveBind = bindAddress;
         boolean builtInHttps = false;
         boolean proxyTls = false;
@@ -191,9 +223,6 @@ public final class WebAdminServer implements AdminServer {
         // 监听器无需重建，属合法热切换路径）。闸门 A/B 以此 + 反代配置动态判定。
         final boolean builtInHttpsListener = builtInHttps;
         server.setExecutor(executor);
-        // SQLite 持久化服务（可为 null：未启用时审计注入自动跳过、查询接口 503）
-        final com.example.dns.storage.AuditLogService auditLog =
-                sqlitePersistence == null ? null : sqlitePersistence.auditLog();
         // 安全事件审计过滤器：401（登录失败）/403（越权探测）/防刷告警写入审计 VIP 通道；
         // 未启用持久化时为 null，全部埋点退化为无操作
         final com.example.dns.web.auth.SecurityAuditFilter securityAudit =
@@ -205,9 +234,6 @@ public final class WebAdminServer implements AdminServer {
         if (enforceInitialPasswordChange) {
             router.enforcePasswordChange(true);
         }
-        // 多用户体系：SQLite 已启用时初始化用户存储与默认管理员，并注册用户管理接口；
-        // 初始化失败时降级为旧单账号登录（绝不让管理面因多用户体系故障不可用）
-        com.example.dns.web.auth.UserService userService = initMultiUser(auth, auditLog);
         // 细粒度权限服务：读 sys_user_permissions 覆盖 + 角色默认回退（未启用多用户时为 null）
         com.example.dns.web.auth.PermissionService permissionService =
                 sqlitePersistence != null
@@ -366,8 +392,31 @@ router.permissionService(permissionService);
             authService.useApiTokenVerifier(service);
             return service;
         } catch (Exception e) {
-            System.err.println("[WARN] 多用户体系初始化失败，降级为单账号登录: " + e.getMessage());
+            if (configManager != null && configManager.current().compliance().level2Enabled()) {
+                // P1-H1：合规开启时不得静默降级——返回 null 将触发 start() 的 fail-closed
+                // 拒绝启动；不回显底层异常消息（可能含数据目录路径），仅留异常类型供定位
+                System.err.println("[ERROR] 多用户体系初始化失败（等保合规开启，"
+                        + "管理面将拒绝启动）: " + e.getClass().getSimpleName());
+            } else {
+                System.err.println("[WARN] 多用户体系初始化失败，降级为单账号登录: "
+                        + e.getMessage());
+            }
             return null;
+        }
+    }
+
+    /**
+     * P1-H1 合规 fail-closed：{@code compliance.level2Enabled=true} 但关键组件
+     * （SQLite 持久化 / 审计服务 / 多用户体系）任一缺失时，{@link #start()} 在创建
+     * 任何监听资源之前抛出本异常——管理面拒绝启动，DNS 查询服务不受影响。
+     *
+     * <p>消息只含组件名与修复方向，不回显连接串、密码或数据目录路径。
+     * 合规关闭时永不抛出（历史降级行为完全保留）。</p>
+     */
+    public static final class ComplianceComponentsMissingException extends IOException {
+
+        public ComplianceComponentsMissingException(String message) {
+            super(message);
         }
     }
 

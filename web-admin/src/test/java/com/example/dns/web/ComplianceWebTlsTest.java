@@ -61,11 +61,16 @@ class ComplianceWebTlsTest {
     Path tempDir;
 
     private WebAdminServer server;
+    private com.example.dns.storage.SqlitePersistenceService persistence;
 
     @AfterEach
     void tearDown() {
         if (server != null) {
             server.stop();
+        }
+        if (persistence != null) {
+            persistence.close();
+            persistence = null;
         }
     }
 
@@ -315,6 +320,14 @@ class ComplianceWebTlsTest {
 
     private WebAdminServer buildServer(DnsConfigManager configManager, InetSocketAddress bind)
             throws Exception {
+        // P1-H1：合规开启时组件缺失即拒绝管理面启动——本测试聚焦 TLS 闸门语义，
+        // 必须注入完整 SQLite 组件（审计/用户体系随之前置就绪），不改变任何断言
+        if (persistence == null) {
+            persistence = com.example.dns.storage.SqlitePersistenceService.builder()
+                    .dbFile(tempDir.resolve("tls-test.db"))
+                    .cleanupOnStartup(false)
+                    .open();
+        }
         return WebAdminServer.builder(bind)
                 .configManager(configManager)
                 .auth(new com.example.dns.web.auth.AuthService("admin", "admin"))
@@ -324,6 +337,7 @@ class ComplianceWebTlsTest {
                 .plugins(List.of())
                 .ruleService(new RuleService(tempDir.resolve("rules.tsv")))
                 .connectionTracker(new ConnectionsTracker())
+                .sqlitePersistence(persistence)
                 .build();
     }
 

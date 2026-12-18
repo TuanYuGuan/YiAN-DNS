@@ -2010,6 +2010,14 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 .build();
         try {
             webAdmin.start();
+        } catch (WebAdminServer.ComplianceComponentsMissingException e) {
+            // P1-H1（fail-closed）：合规开启且关键组件缺失 → 管理面拒绝启动
+            //（[FATAL] 组件清单与修复方向已由 WebAdminServer 打印）；DNS 查询服务
+            // 与其余组件照常运行，webAdmin 置 null（close/printBanner 判空已兼容）
+            System.err.println("[FATAL] 管理面已拒绝启动（fail-closed）："
+                    + "compliance.level2Enabled=true 时必须保证 SQLite/审计/多用户体系可用。");
+            System.err.println("[FATAL] DNS 查询服务继续运行；修复上述组件后重启以恢复管理面。");
+            webAdmin = null;
         } catch (IOException e) {
             throw new PortInUseException("Web", webConfig.port(), e);
         }
