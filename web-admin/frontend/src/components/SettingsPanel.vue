@@ -118,11 +118,11 @@
                 开启合规后管理面强制仅监听 127.0.0.1；内置 HTTPS 或前置反代二选一。切换 HTTP/HTTPS 监听需重启服务。
               </div>
             </el-form-item>
-            <el-form-item label="证书文件（PEM）">
+            <el-form-item label="证书文件">
               <el-input v-model="basic.tlsCertFile" placeholder="TLS/fullchain.pem" class="system-input" />
               <div class="form-tip">X.509 证书链（leaf 在前）；前置反代模式下可留空</div>
             </el-form-item>
-            <el-form-item label="私钥文件（PKCS#8 PEM）">
+            <el-form-item label="私钥文件">
               <el-input v-model="basic.tlsKeyFile" type="password" show-password
                         placeholder="TLS/privkey.pem" class="system-input" />
               <div class="form-tip">必须为 PKCS#8 未加密 PEM（BEGIN PRIVATE KEY）；旧 PKCS#1 请先转换</div>
