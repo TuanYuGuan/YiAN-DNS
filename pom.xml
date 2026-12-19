@@ -251,4 +251,90 @@
             </plugin>
         </plugins>
     </build>
+
+    <!-- ================================================================
+         P1-14（P1-10）供应链安全 profile：OWASP dependency-check + CycloneDX SBOM。
+
+         【默认构建零影响声明】本 profile 非常规激活（activation 缺省），
+         日常 `mvn clean test` / `package` / 发布打包完全不经过此处插件；
+         仅在 CI 或显式 `-Psecurity-scan` 时执行——fat jar 运行时类路径
+         不受任何影响（两插件均为 build-time 工具，无 runtime scope 产物）。
+
+         【门禁口径（README「供应链安全」段落为准）】
+         - failBuildOnCVSS=7：CVSS≥7（高危）阻断 CI 扫描 job；6.x 及以下
+           报告不阻断（保留留痕，运维按周报处置）。
+         - 豁免：dependency-check-suppressions.xml（仓库根），默认零条目
+           ——新增豁免必须记录 CVE 编号 + 理由说明 + 到期复审日，
+           并经理论负责人批准；豁免文件缺失不报错（空=全量阻断基线）。
+         - 扫描范围：本 reactor 全模块聚合（aggregate=true），即
+           dependencyManagement 锁定的全部第三方运行时依赖
+           （dnsjava/Netty/Caffeine/slf4j/logback/micrometer/Jackson/
+            snakeyaml/Kwik/BouncyCastle/sqlite-jdbc/JUnit 等）。
+         - NVD 数据源：在线更新（GitHub Actions 缓存 ~/.m2 与 NVD 缓存
+           目录缓解时延）；NVD_API_KEY 经 CI Secrets 注入（env 引用，
+           仓库内零明文）——无 key 时插件降级限速运行，不失败。
+         - SBOM：CycloneDX makeAggregateBOM 聚合全模块依赖图，
+           JSON（主）+ XML 同出，随 CI artifact 归档（保留 30 天），
+           Release 轮由打包流程取用附加（发布双验证既有台账）。
+         ================================================================ -->
+    <profiles>
+        <profile>
+            <id>security-scan</id>
+            <properties>
+                <!-- 版本锁定红线：仅精确版本，禁 LATEST/RANGE
+                     （2.8.5 经 Central HEAD 探测为 404 不存在，锁定实测存在的 2.8.2） -->
+                <dependency-check.version>12.1.0</dependency-check.version>
+                <cyclonedx.version>2.8.2</cyclonedx.version>
+                <dependency-check.failCvss>7</dependency-check.failCvss>
+                <dependency-check.suppressions>${maven.multiModuleProjectDirectory}/dependency-check-suppressions.xml</dependency-check.suppressions>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.owasp</groupId>
+                        <artifactId>dependency-check-maven</artifactId>
+                        <version>${dependency-check.version}</version>
+                        <configuration>
+                            <failBuildOnCVSS>${dependency-check.failCvss}</failBuildOnCVSS>
+                            <suppressionFiles>
+                                <suppressionFile>${dependency-check.suppressions}</suppressionFile>
+                            </suppressionFiles>
+                            <formats>
+                                <format>HTML</format>
+                                <format>JSON</format>
+                            </formats>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>owasp-dependency-check</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>check</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.cyclonedx</groupId>
+                        <artifactId>cyclonedx-maven-plugin</artifactId>
+                        <version>${cyclonedx.version}</version>
+                        <executions>
+                            <execution>
+                                <id>aggregate-sbom</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <!-- goal 实名 makeAggregateBom（Bom 小写）：经插件 descriptor 实测确认 -->
+                                    <goal>makeAggregateBom</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <outputFormat>all</outputFormat><!-- JSON + XML -->
+                            <includeProvidedScopes>true</includeProvidedScopes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

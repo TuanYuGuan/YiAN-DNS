@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  P1-14（P1-10）OWASP dependency-check 豁免文件（默认零条目 = 全量阻断基线）。
+
+  追加豁免的强制要求（缺一不予合并，见 README「供应链安全」段落）：
+    1. mustMatch 精确到 ecosystem / name / version（禁全通配）；
+    2. unless 或注释必须记录 CVE 编号（cvssCriteria 限定严重度范围亦可）；
+    3. notes 写明豁免理由 + 负责人批准 + 到期复审日期（逾期必须复评）；
+    4. 仅可用于「官方暂无修复版本」或「误报有证据」两类，
+       不得用于规避正常升级义务。
+
+  示例（保持注释状态，示例本身也是不生效的）：
+  < xmlns="https://owasp.org/schema/cvss">
+    <cvssFilter maxSeverity="HIGH">
+      <cvssRating min="9"/>
+    </cvssFilter>
+  </ xmlns>
+-->
+<suppressions xmlns="https://jeremylong.github.io/DependencyCheck/dependency-suppression.1.3.xsd">
+    <!-- 当前无任何豁免条目：所有 CVSS>=7 发现均阻断 CI 扫描 job -->
+</suppressions>
