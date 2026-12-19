@@ -44,9 +44,46 @@ public final class AiEngineController {
     private static final String EMPTY_VERSIONS = "{\"versions\":[]}";
 
     private final AiEngineFacade facade;
+    /** P1-8：操作审计通道（可为 null：未启用持久化/旧装配 → checkNow 不新增埋点）。 */
+    private final com.example.dns.storage.AuditLogService auditLog;
+    /** P1-8：安全事件过滤器（可为 null）——clientIp 复用 H5 逐跳剥离口径。 */
+    private final com.example.dns.web.auth.SecurityAuditFilter securityAudit;
+    /** P1-8：等保开关（null 视为关闭 → 不记录，历史行为逐字节不变）。 */
+    private final java.util.function.BooleanSupplier level2;
 
+    /** 旧构造（无审计）：未装配站点行为与历史一致。 */
     public AiEngineController(AiEngineFacade facade) {
+        this(facade, null, null, null);
+    }
+
+    /**
+     * 生产装配构造（P1-8）：AI 引擎写操作（立即对齐触发）纳入审计。
+     * 只埋点，不改 {@code facade.triggerCheck()} 的推理/对齐逻辑（红线）。
+     *
+     * @param auditLog      审计 VIP 通道（非阻塞 offer，复用既有哈希链）
+     * @param securityAudit 安全过滤器（H5 真实 IP；null → 远端地址）
+     * @param level2        合规开关供应器（null/关闭 → 静默）
+     */
+    public AiEngineController(AiEngineFacade facade,
+                              com.example.dns.storage.AuditLogService auditLog,
+                              com.example.dns.web.auth.SecurityAuditFilter securityAudit,
+                              java.util.function.BooleanSupplier level2) {
         this.facade = facade;
+        this.auditLog = auditLog;
+        this.securityAudit = securityAudit;
+        this.level2 = level2 == null ? () -> false : level2;
+    }
+
+    /** P1-8：仅合规开启统一审计出口；AI 引擎写事件与 CONFIG_UPDATE 分列（触发≠配置变更）。 */
+    private void audit(HttpExchange exchange, String action, String details) {
+        if (auditLog == null || !level2.getAsBoolean()) {
+            return;
+        }
+        String clientIp = securityAudit != null
+                ? securityAudit.clientIp(exchange)
+                : com.example.dns.web.auth.SecurityAuditFilter.clientIpOf(exchange);
+        auditLog.record(com.example.dns.web.http.HttpRouter.operatorOf(exchange), clientIp,
+                action, "ai-engine", details);
     }
 
     /** 注册路由（facade 可为 null，全部端点降级可用）。 */
@@ -97,17 +134,28 @@ public final class AiEngineController {
         if (facade == null || facade.triggerCheck() == null) {
             body.put("ok", false);
             body.put("reason", "AI Engine 未启用或未绑定 API Key");
+            audit(exchange, "AI_ENGINE_CHECK_REJECTED", "AI Engine 未启用或未绑定 API Key");
             HttpRouter.respondJson(exchange, 200, body);
             return;
         }
         try {
             facade.triggerCheck().run();
             body.put("ok", true);
+            audit(exchange, "AI_ENGINE_CHECK", "Trigger: manual alignment (版本/白名单对齐已排队)");
         } catch (RuntimeException e) {
             body.put("ok", false);
             body.put("reason", "触发失败: " + e.getMessage());
+            // 异常消息截断入审计（防超长/极端载荷；message 不含 API Key——密钥仅在
+            // 请求头，云端 URL 无凭据参数），前端仍回显原文（既有行为不变）
+            String safe = e.getClass().getSimpleName() + ": "
+                    + truncate(String.valueOf(e.getMessage()), 160);
+            audit(exchange, "AI_ENGINE_CHECK_REJECTED", "Trigger failed: " + safe);
         }
         HttpRouter.respondJson(exchange, 200, body);
+    }
+
+    private static String truncate(String value, int max) {
+        return value.length() <= max ? value : value.substring(0, max) + "…";
     }
 
     /** facade 缺位/读失败降级：结构完整但指标字段一律 null/空串（防伪，绝不携带默认值）。 */

@@ -289,7 +289,8 @@ router.permissionService(permissionService);
         new StatusController(configManager, auth, startedAtEpochMs,
                 true, bindAddress.getAddress().getHostAddress(), portOrNull(), cache).register(router);
         new QueryLogController(queryLog).register(router);
-        new RuleController(ruleService).register(router);
+        // P1-8：规则写操作审计（成功/拒绝双路，URL 脱敏+删除前值；仅合规开启记录）
+        new RuleController(ruleService, auditLog, securityAudit, level2).register(router);
         if (license != null) {
             // v1 授权状态 + 上游拦截源（组件由网关装配注入；缺省不挂载）
             new LicenseController(license.settings(), license.client(), license.sources(),
@@ -315,7 +316,9 @@ router.permissionService(permissionService);
         new SystemInfoController().register(router);
         new UpstreamController(upstreamStateResetter).register(router);
         // AI Engine：状态/云端版本透传/立即对齐（facade 未装配时端点降级 200，不 404）
-        new com.example.dns.web.controller.AiEngineController(aiEngine).register(router);
+        // P1-8：立即对齐（触发类写操作）纳入审计 AI_ENGINE_CHECK[_REJECTED]，仅合规开启记录
+        new com.example.dns.web.controller.AiEngineController(aiEngine, auditLog,
+                securityAudit, level2).register(router);
 
         // 本地 Zone：状态查询 + .zone 文件上传（ZoneManager 为空时接口返回 503）
         // DDNS：Basic 鉴权动态更新 A/AAAA（与 ZoneController 共享同一把 Zone 写锁，防并发写同一文件）
