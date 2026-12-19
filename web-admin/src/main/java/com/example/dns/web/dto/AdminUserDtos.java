@@ -36,8 +36,18 @@ public final class AdminUserDtos {
         }
     }
 
-    /** 编辑用户请求（role/status 任一可为空，表示保持不变）。 */
-    public record UpdateUserRequest(String role, String status) {
+    /**
+     * 编辑用户请求（role/status/username 任一可为空，表示保持不变）。
+     * <p>P1-6：{@code username} 为重命名内置管理员（config 权威 adminUsername）专用——
+     * 仅 {@code compliance.level2Enabled=true} 时开放；Jackson 对缺省字段给 null，
+     * 旧请求体（无 username）完全兼容。</p>
+     */
+    public record UpdateUserRequest(String role, String status, String username) {
+
+        /** 兼容旧 2 参形态（无改名字段）。 */
+        public UpdateUserRequest(String role, String status) {
+            this(role, status, null);
+        }
     }
 
     /** 管理员重置用户密码请求。 */

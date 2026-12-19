@@ -400,6 +400,8 @@ router.permissionService(permissionService);
             userStore.ensureDefaultAdmin(web.adminUsername(), passwordHash, "SUPER_ADMIN");
             com.example.dns.web.auth.UserService service =
                     new com.example.dns.web.auth.UserService(userStore, auditLog, configManager);
+            // P1-6：内置管理员停用/改名后立即失效其全部内存会话（Token 由 active 复验拒绝）
+            service.setSessionInvalidator(authService::invalidateOtherSessions);
             authService.useCredentialVerifier(service);
             authService.useApiTokenVerifier(service);
             return service;

@@ -101,6 +101,22 @@ public final class SysUserDao {
         }
     }
 
+    /**
+     * P1-6：重命名用户——仅改 username 列，保留 id 与全部关联（permissions/tokens/
+     * 审计归属按 userId 不断裂；历史 audit_logs.username 为文本快照不改写）。
+     * 唯一约束冲突抛 SQLException（调用方映射 400/409）。
+     */
+    public int rename(Connection connection, long id, String newUsername, long updatedAt)
+            throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "UPDATE sys_users SET username = ?, updated_at = ? WHERE id = ?")) {
+            ps.setString(1, newUsername);
+            ps.setLong(2, updatedAt);
+            ps.setLong(3, id);
+            return ps.executeUpdate();
+        }
+    }
+
     /** 更新密码哈希并清除强制改密标志；同时刷新口令修改时间（等保 90 天过期基准）。 */
     public int updatePassword(Connection connection, long id, String passwordHash,
                               boolean mustChangePassword, long updatedAt) throws SQLException {

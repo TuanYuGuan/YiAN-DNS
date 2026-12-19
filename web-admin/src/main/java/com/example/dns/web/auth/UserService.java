@@ -41,6 +41,10 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
     private final AuditLogService auditLog;
     /** 配置管理器（可为 null）：非 null 时管理员账号凭据以 config.yaml 为权威。 */
     private final DnsConfigManager configManager;
+    /** P1-6：会话失效回调 ((username, keepToken) → 移除数；null=未装配，跳过即时失效）。 */
+    private volatile java.util.function.BiFunction<String, String, Integer> sessionInvalidator;
+    /** P1-6：内置管理员停用/改名的「判定+写入」互斥锁（单例+SQLite 单写者，防并发绕过防锁死）。 */
+    private final Object adminLifecycleLock = new Object();
 
     public UserService(UserStoreService store, AuditLogService auditLog) {
         this(store, auditLog, null);
@@ -71,6 +75,12 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
                 adminRow = store.findByUsername(configAdminUsername());
             } catch (SQLException e) {
                 adminRow = null;
+            }
+            // P1-6（仅合规开启）：内置管理员已停用 → 登录拒绝。放在凭据校验之后
+            // （401 统一口径，不泄漏「账号存在但被停用」的状态差异，防枚举）。
+            // 合规关闭时不进入——历史「DISABLED 但 config 凭据仍可登录」行为逐字节保留。
+            if (level2 && adminRow != null && !adminRow.active()) {
+                return null;
             }
             long last = seedIfUnknown(adminRow, now, level2);
             return new CredentialVerifier.Verified(name, Role.SUPER_ADMIN.name(),
@@ -257,11 +267,34 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
         }
     }
 
+    /** 兼容旧 4 参调用（无改名）。 */
     public void updateUser(String operator, long id, String role, String status) {
+        updateUser(operator, id, role, status, null);
+    }
+
+    /**
+     * 编辑用户（角色/状态/重命名）。
+     * <p>P1-6（仅 {@code compliance.level2Enabled=true}）：目标为内置管理员
+     * （config 权威 adminUsername 对应行）时——停用须通过防锁死判定（系统中存在
+     * 其他 ACTIVE 超管）且成功后立即失效其全部会话（Token 由 verify(rawToken) 的
+     * active 复验拒绝）；重命名保留 id 与全部关联（先写 config 权威、DB 失败即回滚）。
+     * 合规关闭时改名请求明确拒绝（历史无此能力），其余行为逐字节不变。</p>
+     */
+    public void updateUser(String operator, long id, String role, String status,
+                           String newUsername) {
         try {
             SysUserRecord user = store.findById(id);
             if (user == null) {
                 throw new IllegalArgumentException("用户不存在");
+            }
+            String rename = newUsername == null ? null : newUsername.trim();
+            if (rename != null && rename.isEmpty()) {
+                throw new IllegalArgumentException("新用户名不能为空白");
+            }
+            boolean level2 = level2Enabled();
+            if (rename != null && !level2) {
+                // 合规关闭：历史无改名能力——明确拒绝而非静默忽略（避免运维误以为已生效）
+                throw new IllegalArgumentException("合规未开启：不支持重命名用户");
             }
             String newRole = role == null || role.isBlank() ? user.role() : role.trim().toUpperCase();
             if (!Role.isValid(newRole)) {
@@ -276,12 +309,140 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
                     && countSuperAdmins() <= 1) {
                 throw new IllegalArgumentException("不能降级唯一超级管理员");
             }
+            boolean adminTarget = isConfigAdmin(user.username());
+            boolean doRename = rename != null && !rename.equalsIgnoreCase(user.username());
+            boolean doDisable = "DISABLED".equals(newStatus) && !"DISABLED".equals(user.status());
+            if (level2 && adminTarget && (doRename || doDisable)) {
+                // P1-6：内置管理员生命周期操作——单例锁内完成判定+写入（防并发绕过）
+                synchronized (adminLifecycleLock) {
+                    if (doDisable && doRename) {
+                        throw new IllegalArgumentException(
+                                "不允许同时停用并重命名内置管理员（请分两步执行）");
+                    }
+                    if (doDisable) {
+                        disableConfigAdmin(operator, user);
+                    } else {
+                        renameConfigAdmin(operator, user, rename);
+                    }
+                }
+                return;
+            }
             store.updateRoleStatus(id, newRole, newStatus);
             audit(operator, "USER_UPDATE", user.username(),
                     "role=" + newRole + ",status=" + newStatus);
         } catch (SQLException e) {
             throw new IllegalStateException("更新用户失败", e);
         }
+    }
+
+    /**
+     * P1-6：停用内置管理员（仅合规开启可达；调用方已持 {@link #adminLifecycleLock}）。
+     * 防锁死 fail-closed：必须存在至少一个其他 ACTIVE 的 SUPER_ADMIN，否则拒绝操作；
+     * 成功后立即失效该用户全部内存会话并审计（details 含被下线会话数）。
+     * 角色保持不变（重新启用后语义一致）。
+     */
+    private void disableConfigAdmin(String operator, SysUserRecord admin) {
+        try {
+            if (countActiveSuperAdminsExcluding(admin.id()) < 1) {
+                throw new IllegalArgumentException(
+                        "防止锁死：系统中不存在其他可用的 SUPER_ADMIN，不能停用内置管理员；"
+                                + "请先创建新的超级管理员账号");
+            }
+            store.updateRoleStatus(admin.id(), admin.role(), "DISABLED");
+            int invalidated = invalidateSessions(admin.username());
+            audit(operator, "USER_UPDATE", admin.username(),
+                    "status=DISABLED, builtinAdmin=true, invalidatedSessions=" + invalidated);
+        } catch (SQLException e) {
+            throw new IllegalStateException("停用内置管理员失败", e);
+        }
+    }
+
+    /**
+     * P1-6：重命名内置管理员（仅合规开启可达；调用方已持 {@link #adminLifecycleLock}）。
+     * 保留 id 与全部关联（permissions/tokens 按 userId 跟随；历史 audit_logs.username
+     * 为文本快照不改写，改名事件 details 建立归属链）。写入顺序：先 config 权威
+     * （与 persistAdminPassword 同模式）→ 后 DB rename；DB 失败即回滚 config，
+     * 收敛到一致态（回滚也失败的极端双失败 → 新旧两名均可登录不锁死，审计留痕待人工修复）。
+     * 改名不减损超管数量（同一账号仅换名），不要求其他超管存在。
+     */
+    private void renameConfigAdmin(String operator, SysUserRecord admin, String newName) {
+        if (!newName.matches("[A-Za-z0-9_.-]{2,32}")) {
+            throw new IllegalArgumentException("用户名仅允许字母、数字、_ . -，长度 2-32");
+        }
+        try {
+            if (store.findByUsername(newName) != null) {
+                throw new IllegalArgumentException("用户名已存在");
+            }
+            if (configManager != null) {
+                try {
+                    configManager.updateOverlay(java.util.Map.of(
+                            "web", java.util.Map.of("adminUsername", newName)));
+                } catch (Exception configFailure) {
+                    throw new IllegalStateException(
+                            "重命名内置管理员失败（配置写入被拒绝，数据库未变更）",
+                            configFailure);
+                }
+            }
+            try {
+                store.renameUser(admin.id(), newName);
+            } catch (SQLException | RuntimeException dbFailure) {
+                if (configManager != null) {
+                    try {
+                        configManager.updateOverlay(java.util.Map.of(
+                                "web", java.util.Map.of("adminUsername", admin.username())));
+                    } catch (Exception rollbackFailure) {
+                        audit(operator, "USER_UPDATE", admin.username(),
+                                "rename failed and config rollback failed (manual repair needed)");
+                    }
+                }
+                throw new IllegalStateException("重命名内置管理员失败（配置已回滚）", dbFailure);
+            }
+            int invalidated = invalidateSessions(admin.username());
+            audit(operator, "USER_UPDATE", admin.username(),
+                    "renamed=" + admin.username() + "->" + newName
+                            + ", invalidatedSessions=" + invalidated);
+        } catch (SQLException e) {
+            throw new IllegalStateException("重命名内置管理员失败", e);
+        }
+    }
+
+    /**
+     * P1-6 防锁死计数：ACTIVE 且非本行的 SUPER_ADMIN 数量。
+     * 既有 {@link #countSuperAdmins()} 不过滤 active（DISABLED 超管也计数），
+     * 不可用于停用判定——本方法为专用口径。
+     */
+    private int countActiveSuperAdminsExcluding(long excludeId) throws SQLException {
+        int count = 0;
+        for (SysUserRecord user : store.listUsers()) {
+            if ("SUPER_ADMIN".equals(user.role()) && user.active() && user.id() != excludeId) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** P1-6：立即失效某用户全部内存会话（回调未装配/失败均不阻断管理操作）。 */
+    private int invalidateSessions(String username) {
+        java.util.function.BiFunction<String, String, Integer> invalidator = this.sessionInvalidator;
+        if (invalidator == null) {
+            return 0;
+        }
+        try {
+            Integer removed = invalidator.apply(username, null);
+            return removed == null ? 0 : removed;
+        } catch (RuntimeException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * P1-6：注入会话失效回调（生产装配 {@code auth::invalidateOtherSessions}，
+     * keepToken=null 即移除该用户全部会话）。未注入时停用/改名不做即时失效
+     * （Token 复验与登录拦截仍拦截，安全下限不变）。
+     */
+    public void setSessionInvalidator(
+            java.util.function.BiFunction<String, String, Integer> sessionInvalidator) {
+        this.sessionInvalidator = sessionInvalidator;
     }
 
     public void deleteUser(String operator, long id) {

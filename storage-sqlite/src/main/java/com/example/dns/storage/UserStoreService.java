@@ -85,6 +85,16 @@ public final class UserStoreService {
                 userDao.updateRoleStatus(connection, id, role, status, System.currentTimeMillis()));
     }
 
+    /**
+     * P1-6：重命名用户（保留 id 与全部关联；唯一约束冲突抛 SQLException）。
+     *
+     * @return 实际更新行数
+     */
+    public int renameUser(long id, String newUsername) throws SQLException {
+        return storage.executeWrite(connection ->
+                userDao.rename(connection, id, newUsername, System.currentTimeMillis()));
+    }
+
     /** 修改密码；{@code mustChangePassword=false} 清除强制改密标志。 */
     public int updatePassword(long id, String passwordHash, boolean mustChangePassword)
             throws SQLException {

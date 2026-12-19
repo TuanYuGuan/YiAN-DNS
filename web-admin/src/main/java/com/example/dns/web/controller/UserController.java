@@ -151,7 +151,8 @@ public final class UserController {
         try {
             userService.updateUser(HttpRouter.operatorOf(exchange), id,
                     request == null ? null : request.role(),
-                    request == null ? null : request.status());
+                    request == null ? null : request.status(),
+                    request == null ? null : request.username());
             HttpRouter.respondJson(exchange, 200,
                     AdminUserDtos.UserDto.of(userService.getUser(id)));
         } catch (IllegalArgumentException e) {
