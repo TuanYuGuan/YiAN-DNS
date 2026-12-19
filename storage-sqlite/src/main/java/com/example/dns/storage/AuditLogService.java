@@ -600,6 +600,49 @@ public final class AuditLogService implements AutoCloseable {
         return storage.executeRead(connection -> dao.countMatching(connection, query));
     }
 
+    /** P1-9 可聚合列白名单：TopN 仅允许这两列（参与 SQL 拼接，白名单外一律拒绝）。 */
+    private static final java.util.Set<String> AGGREGATABLE_COLUMNS =
+            java.util.Set.of("username", "client_ip");
+
+    /**
+     * P1-9：范围内按 action 聚合计数（月度报告数据源；SQL 层 GROUP BY，
+     * 单次范围扫描 ≤31 天窗口，不带出明细、不堆内存——不触碰查询日志高频
+     * 排行路径的物化桶红线，审计域低频测评操作按范围聚合口径执行）。
+     *
+     * @param fromEpochMs 起点（含）
+     * @param toEpochMs   终点（含）
+     * @return action → 计数（按计数降序）
+     * @throws SQLException 查询失败
+     */
+    public java.util.LinkedHashMap<String, Long> aggregateByAction(long fromEpochMs,
+                                                                   long toEpochMs)
+            throws SQLException {
+        LogQuery range = new LogQuery(fromEpochMs, toEpochMs, null, 1, 0);
+        return storage.executeRead(connection -> dao.aggregateByAction(connection, range));
+    }
+
+    /**
+     * P1-9：范围内按列取 TopN（月度报告数据源）。列名经
+     * {@link #AGGREGATABLE_COLUMNS} 白名单强校验（非白名单列抛
+     * IllegalArgumentException——防 SQL 拼接注入面）。
+     *
+     * @param column      聚合列（仅 username / client_ip）
+     * @param fromEpochMs 起点（含）
+     * @param toEpochMs   终点（含）
+     * @param limit       TopN
+     * @return 值 → 计数列表（计数降序、值升序稳定排序）
+     * @throws SQLException 查询失败
+     */
+    public java.util.List<AuditLogDao.AggregatedValue> topBy(String column, long fromEpochMs,
+                                                             long toEpochMs, int limit)
+            throws SQLException {
+        if (!AGGREGATABLE_COLUMNS.contains(column)) {
+            throw new IllegalArgumentException("不可聚合列: " + column);
+        }
+        LogQuery range = new LogQuery(fromEpochMs, toEpochMs, null, 1, 0);
+        return storage.executeRead(connection -> dao.topBy(connection, column, range, limit));
+    }
+
     /**
      * 清空操作日志：丢弃内存队列中未落盘的条目，并删除 {@code audit_logs} 表全部行
      * （管理端「清除保存数据」联动，使 query_logs / audit_logs / statistics 三张表

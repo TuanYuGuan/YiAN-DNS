@@ -78,6 +78,15 @@ public final class LogQueryController {
 
     /** 支持的日志类型（路径参数）。 */
     private static final String TYPE_AUDIT = "audit";
+    /** P1-9 导出边界：默认窗口 7 天 / 最大窗口 31 天 / 行数上限 5 万 / 每批 500（=LogQuery.MAX_LIMIT）。 */
+    private static final long EXPORT_DEFAULT_WINDOW_MS = 7L * 24 * 3_600_000L;
+    private static final long EXPORT_MAX_WINDOW_MS = 31L * 24 * 3_600_000L;
+    private static final int EXPORT_MAX_ROWS = 50_000;
+    private static final int EXPORT_BATCH = 500;
+    private static final int REPORT_TOP_N = 10;
+    /** P1-9 CSV 可读日期时间列（Excel 友好，秒级定长）。 */
+    private static final java.time.format.DateTimeFormatter CSV_DATETIME =
+            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final String TYPE_ERROR = "error";
     private static final String TYPE_RUNTIME = "runtime";
     private static final String TYPE_SLOW = "slow";
@@ -155,6 +164,11 @@ public final class LogQueryController {
         router.res("GET", "/api/v1/logs/audit/verify", Resource.AUDIT, this::verifyAuditChain);
         router.res("GET", "/api/v1/logs/audit/reconcile", Resource.AUDIT,
                 this::reconcileAuditTrail);
+        // P1-9：审计导出（CSV 流式）与月度报告（JSON 聚合）——同挂 AUDIT 资源面，
+        // 复用 H8 权限收敛（SUPER 放行 / ADMIN 须显式授予 / VIEWER 403+拦截器留痕）；
+        // 精确路由四段路径，与两段 template /api/v1/logs/{type} 无冲突
+        router.res("GET", "/api/v1/logs/audit/export", Resource.AUDIT, this::exportAuditCsv);
+        router.res("GET", "/api/v1/logs/audit/report", Resource.AUDIT, this::auditMonthlyReport);
         router.superAdmin("POST", "/api/v1/logs/audit/clear", this::clearAuditLogs);
         router.template("GET", "/api/v1/logs/{type}", this::list);
     }
@@ -828,6 +842,230 @@ public final class LogQueryController {
                     ApiError.of("AUDIT_CLEAR_FAILED", "审计清空失败("
                             + e.getClass().getSimpleName() + ")"));
         }
+    }
+
+    // ===================== P1-9 审计导出 CSV + 月度报告 =====================
+
+    /**
+     * GET /api/v1/logs/audit/export（P1-9）：审计 CSV 流式导出（AUDIT 资源面，H8 权限收敛）。
+     * <p>边界：默认窗口 7 天 / 最大 31 天（超限 400 拒绝而非截断——截断的取证材料有
+     * 误导性）；行数 ≤ maxRows（1..50000，默认 50000），到达即停写并回查 1 条精确判定
+     * truncated；流式 chunked 写响应（每批 500=LogQuery.MAX_LIMIT），内存 O(批) 与总量无关。
+     * UTF-8 BOM + RFC4180 转义 + 公式注入前缀防护（{@link #csvEscape}）。</p>
+     * <p>快照语义：窗口上界在请求开始即固定，导出期间并发新写入（timestamp &gt; to）
+     * 不进窗口，无分页偏移漂移。审计：{@code AUDIT_LOG_EXPORT}（finally 记录，
+     * rows=已写出行数，中途断连亦有痕）。合规关闭 400 明确拒绝（P1-6 改名拒绝同口径）。</p>
+     */
+    private void exportAuditCsv(HttpExchange exchange, Map<String, String> query) throws Exception {
+        if (persistence == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
+                    "SQLite 持久化未启用，无可导出的审计日志"));
+            return;
+        }
+        if (!persistence.auditLog().isComplianceEnabled()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("COMPLIANCE_DISABLED",
+                    "合规未开启：不支持审计导出"));
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long to = parseLong(query.get("to"), now);
+        long from = parseLong(query.get("from"), now - EXPORT_DEFAULT_WINDOW_MS);
+        if (from >= to) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("EXPORT_RANGE_INVALID",
+                    "from 必须小于 to（epoch 毫秒）"));
+            return;
+        }
+        if (to - from > EXPORT_MAX_WINDOW_MS) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("EXPORT_RANGE_TOO_LARGE",
+                    "导出窗口最大 31 天，请缩小 from/to 范围"));
+            return;
+        }
+        int maxRows = parseMaxRows(query.get("maxRows"));
+
+        exchange.getResponseHeaders().set("Content-Type", "text/csv; charset=utf-8");
+        // filename 仅由固定前缀与十进制数字构成——无头注入面
+        exchange.getResponseHeaders().set("Content-Disposition",
+                "attachment; filename=\"audit-export-" + from + "-" + to + ".csv\"");
+        exchange.sendResponseHeaders(200, 0L);   // chunked 流式
+        long rows = 0L;
+        boolean truncated = false;
+        try (java.io.Writer writer = new java.io.OutputStreamWriter(
+                exchange.getResponseBody(), java.nio.charset.StandardCharsets.UTF_8)) {
+            writer.write('\uFEFF');   // UTF-8 BOM：Excel 直接打开中文不乱码
+            writer.write("timestamp,datetime,username,client_ip,action,target,details,"
+                    + "prev_hash,hash\r\n");
+            int offset = 0;
+            while (rows < maxRows) {
+                int batch = (int) Math.min(EXPORT_BATCH, maxRows - rows);
+                List<AuditLogRecord> records = persistence.auditLog()
+                        .query(new LogQuery(from, to, null, batch, offset));
+                if (records.isEmpty()) {
+                    break;
+                }
+                for (AuditLogRecord record : records) {
+                    writer.write(csvEscape(String.valueOf(record.timestampEpochMs())));
+                    writer.write(',');
+                    writer.write(csvEscape(CSV_DATETIME.format(java.time.Instant
+                            .ofEpochMilli(record.timestampEpochMs())
+                            .atZone(java.time.ZoneId.systemDefault()).toLocalDateTime())));
+                    writer.write(',');
+                    writer.write(csvEscape(record.username()));
+                    writer.write(',');
+                    writer.write(csvEscape(record.clientIp()));
+                    writer.write(',');
+                    writer.write(csvEscape(record.action()));
+                    writer.write(',');
+                    writer.write(csvEscape(record.target()));
+                    writer.write(',');
+                    writer.write(csvEscape(record.details()));
+                    writer.write(',');
+                    writer.write(csvEscape(record.prevHash()));
+                    writer.write(',');
+                    writer.write(csvEscape(record.hash()));
+                    writer.write("\r\n");
+                    rows++;
+                }
+                offset += records.size();
+                if (records.size() < batch) {
+                    break;   // 末批
+                }
+            }
+            if (rows >= maxRows) {
+                // 精确判定：回查 1 条确认源内确有剩余（恰等于 maxRows 时不误报）
+                truncated = !persistence.auditLog()
+                        .query(new LogQuery(from, to, null, 1, offset)).isEmpty();
+            }
+            writer.flush();
+        } finally {
+            recordExportAudit(exchange, "Mode: csv-export, format=csv, from=" + from
+                    + ", to=" + to + ", rows=" + rows + ", truncated=" + truncated);
+        }
+    }
+
+    /**
+     * GET /api/v1/logs/audit/report?month=YYYY-MM（P1-9）：月度审计报告（JSON）。
+     * <p>统计维度：total、按 action 分布、操作者 TopN、client_ip TopN（N=10，
+     * SQL 层 GROUP BY 范围聚合，列名白名单防注入）、哈希链校验结果（复用既有
+     * {@code verifyChain()} 四字段形态）。month 缺省当月（系统时区），闭区间
+     * [月初, 次月初)。审计：AUDIT_LOG_EXPORT（Mode: monthly-report）。</p>
+     */
+    private void auditMonthlyReport(HttpExchange exchange, Map<String, String> query)
+            throws Exception {
+        if (persistence == null) {
+            HttpRouter.respondJson(exchange, 503, ApiError.of("STORAGE_DISABLED",
+                    "SQLite 持久化未启用，无法生成审计月报"));
+            return;
+        }
+        if (!persistence.auditLog().isComplianceEnabled()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("COMPLIANCE_DISABLED",
+                    "合规未开启：不支持审计月度报告"));
+            return;
+        }
+        String monthRaw = query.get("month");
+        java.time.YearMonth month;
+        try {
+            month = monthRaw == null || monthRaw.isBlank()
+                    ? java.time.YearMonth.now()
+                    : java.time.YearMonth.parse(monthRaw.trim());
+        } catch (java.time.DateTimeException e) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_MONTH",
+                    "month 格式须为 YYYY-MM（如 2026-12）"));
+            return;
+        }
+        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+        long from = month.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
+        long to = month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1L;
+        try {
+            long total = persistence.auditLog().count(new LogQuery(from, to, null, 1, 0));
+            Map<String, Long> byAction = persistence.auditLog().aggregateByAction(from, to);
+            List<Map<String, Object>> topUsers = toPairs(
+                    persistence.auditLog().topBy("username", from, to, REPORT_TOP_N), "username");
+            List<Map<String, Object>> topClientIps = toPairs(
+                    persistence.auditLog().topBy("client_ip", from, to, REPORT_TOP_N), "clientIp");
+            AuditLogService.ChainVerification chain = persistence.auditLog().verifyChain();
+            Map<String, Object> chainVerify = new LinkedHashMap<>();
+            chainVerify.put("intact", chain.intact());
+            chainVerify.put("checked", chain.checked());
+            chainVerify.put("brokenRecordId", chain.brokenRecordId());
+            chainVerify.put("message", chain.message());
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("month", month.toString());
+            body.put("from", from);
+            body.put("to", to);
+            body.put("total", total);
+            body.put("byAction", byAction);
+            body.put("topUsers", topUsers);
+            body.put("topClientIps", topClientIps);
+            body.put("chainVerify", chainVerify);
+            recordExportAudit(exchange, "Mode: monthly-report, month=" + month
+                    + ", total=" + total + ", chainIntact=" + chain.intact());
+            HttpRouter.respondJson(exchange, 200, body);
+        } catch (SQLException e) {
+            System.err.println("[ERROR] 审计月度报告生成失败: " + e);
+            HttpRouter.respondJson(exchange, 500, ApiError.of("AUDIT_REPORT_FAILED",
+                    "审计月度报告生成失败(" + e.getClass().getSimpleName() + ")"));
+        }
+    }
+
+    private static List<Map<String, Object>> toPairs(
+            List<com.example.dns.storage.AuditLogDao.AggregatedValue> values, String keyName) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (com.example.dns.storage.AuditLogDao.AggregatedValue value : values) {
+            Map<String, Object> pair = new LinkedHashMap<>();
+            pair.put(keyName, value.value());
+            pair.put("count", value.count());
+            out.add(pair);
+        }
+        return out;
+    }
+
+    /** maxRows 参数钳制（1..50000，缺省/非法取上限）。 */
+    private static int parseMaxRows(String raw) {
+        long parsed = parseLong(raw, EXPORT_MAX_ROWS);
+        return (int) Math.max(1L, Math.min(EXPORT_MAX_ROWS, parsed));
+    }
+
+    /**
+     * P1-9：导出/报告操作审计（{@code AUDIT_LOG_EXPORT}——与既有 {@code AUDIT_LOG_CLEAR}
+     * 同族「对审计日志的操作」命名；CSV 与月报以 details 的 Mode 区分，P1-8
+     * RULE_UPDATE 的 Mode 先例口径）。操作者=currentUsername；IP=remoteIp（H5 实例
+     * 口径：可信代理逐跳剥离优先）。finally/异常场景不得掩盖主流程（响应已发出），
+     * 失败仅告警——审计通道自身异常绝不向上抛。
+     */
+    private void recordExportAudit(HttpExchange exchange, String details) {
+        try {
+            persistence.auditLog().record(currentUsername(exchange), remoteIp(exchange),
+                    "AUDIT_LOG_EXPORT", "audit", details);
+        } catch (RuntimeException e) {
+            System.err.println("[WARN] 审计导出事件记录失败: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * P1-9 CSV 字段防护（纯 JDK，包内可见供单测）：
+     * ① <b>公式注入防护</b>——文本以 {@code = + - @ TAB CR} 开头加前缀 {@code '}
+     * （OWASP 口径：Excel/WPS 不再按公式解析；导出各列均为文本列，时间戳列为纯数字
+     * 串不受影响，details 若以 {@code -} 开头属可接受的显示级代价）；
+     * ② <b>RFC4180 转义</b>——含 {@code , " CR LF} 时双引号包裹且内部引号加倍；
+     * null → 空串。语义级脱敏在写入侧已达成（H2/P1-8），此处仅做格式级防护。
+     */
+    static String csvEscape(String value) {
+        if (value == null) {
+            return "";
+        }
+        String out = value;
+        if (!out.isEmpty()) {
+            char first = out.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@'
+                    || first == '\t' || first == '\r') {
+                out = "'" + out;
+            }
+        }
+        if (out.indexOf(',') >= 0 || out.indexOf('"') >= 0
+                || out.indexOf('\n') >= 0 || out.indexOf('\r') >= 0) {
+            out = '"' + out.replace("\"", "\"\"") + '"';
+        }
+        return out;
     }
 
     /**

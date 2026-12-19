@@ -327,6 +327,53 @@ public final class AuditLogDao {
         return conditions.isEmpty() ? "" : " WHERE " + String.join(" AND ", conditions);
     }
 
+    /**
+     * P1-9：范围内按 action 聚合计数（月度报告用；SQL 层 GROUP BY，
+     * 不带出明细、不堆内存，结果按计数降序）。
+     */
+    public java.util.LinkedHashMap<String, Long> aggregateByAction(Connection connection,
+                                                                   LogQuery query)
+            throws SQLException {
+        java.util.LinkedHashMap<String, Long> out = new java.util.LinkedHashMap<>();
+        String sql = "SELECT action, COUNT(*) AS cnt FROM audit_logs" + whereClause(query)
+                + " GROUP BY action ORDER BY cnt DESC";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            bindWhere(ps, query, 1);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.put(rs.getString(1), rs.getLong(2));
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * P1-9：范围内按指定列取 TopN（月度报告用）。
+     * <p><b>安全</b>：{@code column} 参与 SQL 拼接，调用方（{@link AuditLogService}）
+     * 必须先经白名单校验——DAO 层不做二次信任。</p>
+     */
+    public List<AggregatedValue> topBy(Connection connection, String column, LogQuery query,
+                                       int limit) throws SQLException {
+        List<AggregatedValue> out = new ArrayList<>();
+        String sql = "SELECT " + column + ", COUNT(*) AS cnt FROM audit_logs" + whereClause(query)
+                + " GROUP BY " + column + " ORDER BY cnt DESC, " + column + " ASC LIMIT ?";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            int next = bindWhere(ps, query, 1);
+            ps.setInt(next, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new AggregatedValue(rs.getString(1), rs.getLong(2)));
+                }
+            }
+        }
+        return out;
+    }
+
+    /** P1-9 聚合结果行（值 + 计数）。 */
+    public record AggregatedValue(String value, long count) {
+    }
+
     private static int bindWhere(PreparedStatement ps, LogQuery query, int start)
             throws SQLException {
         int index = start;
