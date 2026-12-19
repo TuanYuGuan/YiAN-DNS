@@ -14,7 +14,8 @@ server:
                             # 显式提醒：Web 管理面基于 JDK HttpServer，无 socket option 通道；
                             # 若需保留 127.0.0.1 管理访问，请明确将 web.bindAddress 设为 127.0.0.1
                             # （web.bindAddress=0.0.0.0 且本开关为 true 时管理面同样改绑 [::]）。
-  udpPort: 53               # UDP 监听端口
+  udpPort: 53               # UDP 监听端口（明文通道——加密基线下仅限内网/受限场景或
+                            # 存量客户端过渡期使用；对外服务请引导客户端走下方 DoT/DoH）
   udpEnabled: true          # UDP 监听开关（false 时不启动 UDP；TCP/DoT/DoH 至少启用一种）
   tcpPort: 53               # TCP 监听端口（0 = 禁用 TCP）
   threads: 8                # 工作线程数
@@ -29,20 +30,28 @@ server:
   hostname: ""              # 对外服务域名（如 dns.example.com，可选）：启动时校验证书覆盖该域名，
                             # 并在横幅输出客户端连接提示（DoH: https://dns.example.com/dns-query）
   tls:                      # 安全传输证书（DoT/DoH/DoQ 共享，任一协议启用时必须存在）
-    certFile: TLS/fullchain.pem   # PEM 全链证书
+                            # DoT/DoH 已默认启用（加密基线）→ 本节证书为启动前置条件：
+                            # 文件缺失/不可读/与私钥不配对均启动失败，绝不降级明文
+    certFile: TLS/fullchain.pem   # PEM 全链证书（占位路径：替换为真实证书，签发见 Wiki 5.3）
     keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
     minVersion: TLSv1.3           # DoT/DoH 最低 TLS 版本：默认 TLSv1.3；老客户端过渡可降为 TLSv1.2
                                   # （仅 TLSv1.2/1.3，不支持 TLSv1/TLSv1.1；DoQ 固定 TLSv1.3 不受此影响）
 
   dot:                      # DNS over TLS（RFC 7858）
-    enabled: false
+    enabled: true           # 等保二级加密 DNS 基线：默认启用（P1-10）。启用前必须先备好
+                            # server.tls 证书/私钥（本示例为 TLS/ 目录占位路径，替换为真实
+                            # 证书；自签/Let's Encrypt 步骤见 Wiki 5.3，客户端接入见 5.5）。
+                            # 证书缺失=启动失败（fail-closed，绝不静默降级为明文）；
+                            # 端口占用=PortInUseException 启动失败（与 UDP/TCP 同语义）。
     port: 853
   doh:                      # DNS over HTTPS（RFC 8484，HTTP/2 ALPN h2）
-    enabled: false
+    enabled: true           # 同上默认启用（与 DoT 共享 server.tls 证书）。
+                            # 注意：443 与同机反代/站点服务冲突——冲突场景改端口，
+                            # 或关闭 DoH 仅保留 DoT（两者择一即满足加密基线）。
     port: 443
     path: /dns-query
   doq:                      # DNS over QUIC（RFC 9250，ALPN doq；可与 DoT 同端口共存）
-    enabled: false
+    enabled: false          # 不在默认加密基线内（QUIC 客户端生态与依赖较重），按需启用
     port: 853
 
 yianlink:                   # YiAN-Link 私有应用层传输（仅搬运加密 DNS 报文，不做解析/缓存/过滤）
@@ -51,6 +60,8 @@ yianlink:                   # YiAN-Link 私有应用层传输（仅搬运加密 
   psk: ""                   # 256 位 Base64 预共享密钥（解码后 32 字节），enabled=true 时必填
 
 upstreams:                  # 上游 DNS
+                            # 等保传输加密建议：对外上游优先 DOT/DOH 条目（如下方 1.1.1.1），
+                            # 明文 UDP 上游仅用于内网转发或加密上游不可达时的兜底
   - address: 223.5.5.5      # 阿里 DNS
     protocol: UDP           # UDP / TCP / DOT / DOH / YIANLINK（默认端口 53/53/853/443/6833；YIANLINK 条目需另配 psk）
   - address: 119.29.29.29   # 腾讯 DNSPod
