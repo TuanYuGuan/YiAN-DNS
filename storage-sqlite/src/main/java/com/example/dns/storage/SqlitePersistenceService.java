@@ -95,6 +95,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
     private final LogRuntimeSettings logSettings;
     private final SqliteQueryLogStore queryLogStore;
     private final UserStoreService userStore;
+    /** P1-16/P1-12 在线备份服务（复用 complianceEnabledSupplier，零新配置）。 */
+    private final SqliteOnlineBackupService onlineBackup;
 
     private final long statisticsRetentionMillis;
     private final long queryLogRetentionMillis;
@@ -168,6 +170,13 @@ public final class SqlitePersistenceService implements AutoCloseable {
         this.aiDgaLog = new AiDgaLogService(storage, aiDgaLogDao,
                 AiDgaLogService.DEFAULT_QUEUE_CAPACITY);
         this.unifiedLog = new UnifiedLogService(storage, unifiedLogDao);
+        // P1-16/P1-12 在线备份：复用既有 complianceEnabledSupplier（动态读
+        // compliance.level2Enabled，零新配置键）；调度线程常驻、每轮首行短路
+        // （P1-13 同构，热开即恢复）；close 顺序在 auditLog.close() 之前，
+        // 保证备份留痕通道可用。
+        this.onlineBackup = new SqliteOnlineBackupService(builder.dbFile,
+                builder.complianceEnabledSupplier, this.auditLog);
+        this.onlineBackup.start();
         this.statsLoop = statsCollector == null ? null
                 : Thread.ofVirtual().name("sqlite-stats-flusher").start(this::statsLoopBody);
         this.cleanerLoop = Thread.ofVirtual().name("sqlite-retention-cleaner")
@@ -430,6 +439,11 @@ public final class SqlitePersistenceService implements AutoCloseable {
     /** 操作日志异步刷盘服务。 */
     public AuditLogService auditLog() {
         return auditLog;
+    }
+
+    /** P1-16/P1-12：在线备份服务访问口（测试/运维直调；生产由后台调度驱动）。 */
+    public SqliteOnlineBackupService onlineBackup() {
+        return onlineBackup;
     }
 
     /** 用户与 API Token 存储门面（多用户体系 RBAC）。 */
@@ -697,6 +711,8 @@ public final class SqlitePersistenceService implements AutoCloseable {
             } catch (RuntimeException ignored) {
             }
         }
+        // P1-16：先停备份调度再关审计——备份留痕（DATABASE_BACKUP）依赖审计通道
+        onlineBackup.close();
         auditLog.close();
         // 三类扩展日志：停止各自刷盘线程并排空尾部条目（平缓重启不丢数据）
         slowLog.close();
