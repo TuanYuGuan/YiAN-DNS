@@ -262,12 +262,26 @@ public final class AuthController {
                     ApiError.of("BAD_REQUEST", "oldPassword/newPassword 不能为空"));
             return;
         }
+        // H7（仅合规开启）：改密失败接入 (username, ip) 频控——与登录共享同一
+        // complianceLimiter（统一认证失败预算，防「登录限死后转改密继续猜」绕过）；
+        // 仅 429 桶级冷却，不锁账号、不吊销会话。合规关闭时整段不进入（历史行为）。
+        boolean level2 = level2Supplier.getAsBoolean();
+        String clientIp = SecurityAuditFilter.clientIpOf(exchange);
+        if (level2 && !complianceLimiter.tryAcquire(username, clientIp)) {
+            blockWith429(exchange, securityAudit, clientIp, username, complianceLimiter,
+                    "改密失败次数超过账号/IP 频控阈值（password-change）");
+            return;
+        }
         try {
             // 后端纵深校验：复杂度（≥12 且含大小写/数字/符号）、新旧不同、确认一致
             UserService.validateChangePassword(request.oldPassword(), request.newPassword(),
                     request.confirmNewPassword());
             userService.changeOwnPassword(username, username,
                     request.oldPassword(), request.newPassword());
+            if (level2) {
+                // 改密成功清除该 (username, ip) 的认证失败预算（合法用户偶错不被拖累）
+                complianceLimiter.recordSuccess(username, clientIp);
+            }
             String currentToken = HttpRouter.bearerToken(exchange);
             auth.clearPasswordChangeRequired(currentToken);
             if (request.invalidateOthers()) {
@@ -284,6 +298,14 @@ public final class AuthController {
                 HttpRouter.respondJson(exchange, 200, Map.of("changed", true));
             }
         } catch (IllegalArgumentException e) {
+            // H7（仅合规开启）：旧密码错误/口令策略拒绝 → 计入频控 + PASSWORD_CHANGE_FAILED
+            // 审计（经 SecurityAuditFilter → AuditLogService 哈希链，不绕过既有审计链）
+            if (level2) {
+                complianceLimiter.recordFailure(username, clientIp);
+                if (securityAudit != null) {
+                    securityAudit.onPasswordChangeFailed(exchange, username, e.getMessage());
+                }
+            }
             HttpRouter.respondJson(exchange, 400,
                     ApiError.of("INVALID_PASSWORD", e.getMessage()));
         }

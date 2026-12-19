@@ -168,14 +168,24 @@ public final class HttpRouter {
      */
     public boolean applySecurity(HttpExchange exchange) throws IOException {
         // B2 闸门 B（fail-closed 兜底）：合规开启而监听仍为明文/无证书/无反代时，
-        // 拒绝一切管理面请求——覆盖「改配置文件热加载绕过闸门 A」的路径
+        // 拒绝一切管理面请求——覆盖「改配置文件热加载绕过闸门 A」的路径。
+        // H7：本方法在 dispatch 之前返回 false，绕过后置 403 钩子（afterHandler），
+        // 必须就地留痕（仅合规开启时两个分支可达——供应器本身由 level2 驱动）
         if (insecureListenerReject.getAsBoolean()) {
+            if (securityAudit != null) {
+                securityAudit.onTlsPolicyRejected(exchange, "LISTENER_NOT_SECURE",
+                        "合规开启但管理面监听未满足安全态（明文/无证书/无反代）");
+            }
             respondJson(exchange, 403, ApiError.of("LISTENER_NOT_SECURE",
                     "等保合规已开启，但管理面监听未满足安全态（明文或未配证书/反代），"
                             + "已拒绝访问；请配置 web.tls 证书或启用 terminatedByProxy 后重启管理面监听"));
             return false;
         }
         if (requireHttps.getAsBoolean() && !isSecureRequest(exchange)) {
+            if (securityAudit != null) {
+                securityAudit.onTlsPolicyRejected(exchange, "HTTPS_REQUIRED",
+                        "以明文 HTTP 访问已启用 HTTPS 的管理面");
+            }
             respondJson(exchange, 400, ApiError.of("HTTPS_REQUIRED",
                     "管理面已启用 HTTPS，请通过 HTTPS 访问"));
             return false;

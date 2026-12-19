@@ -269,7 +269,8 @@ router.permissionService(permissionService);
             new AuthController(auth, auditLog, securityAudit, legacyIpLimiter,
                     new LoginRateLimiter(), complianceLimiter, userService,
                     permissionService, level2).register(router);
-            new UserController(userService, permissionService).register(router);
+            new UserController(userService, permissionService, securityAudit, level2)
+                    .register(router);
         } else {
             new AuthController(auth, auditLog, securityAudit, legacyIpLimiter,
                     new LoginRateLimiter(), complianceLimiter, null, null, level2)
@@ -315,7 +316,8 @@ router.permissionService(permissionService);
         new DdnsController(zoneManager, configManager, zoneWriteLock,
                 auditLog, securityAudit, userService, permissionService).register(router);
         // 综合日志：操作/错误/运行/慢日志查询 + 运行时阈值设置（持久化未启用时 503）
-        new LogQueryController(sqlitePersistence, auth).register(router);
+        // H7：securityAudit 注入——审计高危清空参数非法拒绝留痕（POLICY_REJECTED）
+        new LogQueryController(sqlitePersistence, auth, securityAudit).register(router);
         router.anonymous("GET", "/", this::dashboard);
         router.anonymous("GET", "/index.html", this::dashboard);
         // 防搜索引擎抓取（双保险之一）：robots.txt 全量 Disallow，与全站

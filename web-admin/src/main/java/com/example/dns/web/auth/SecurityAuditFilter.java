@@ -54,6 +54,12 @@ public final class SecurityAuditFilter {
     public static final String ACTION_BRUTE_FORCE_DETECTED = "BRUTE_FORCE_DETECTED";
     /** 审计动作：暴力破解已被频控拦截（429，由 {@link LoginRateLimiter} 触发）。 */
     public static final String ACTION_BRUTE_FORCE_BLOCKED = "BRUTE_FORCE_BLOCKED";
+    /** 审计动作：改密失败（旧密码错误 / 口令策略拒绝；H7，仅合规开启时记录）。 */
+    public static final String ACTION_PASSWORD_CHANGE_FAILED = "PASSWORD_CHANGE_FAILED";
+    /** 审计动作：安全策略拒绝（用户管理策略 / 高危清空参数非法；H7，仅合规开启时记录）。 */
+    public static final String ACTION_POLICY_REJECTED = "POLICY_REJECTED";
+    /** 审计动作：TLS 访问策略拒绝（HTTPS_REQUIRED 400 / LISTENER_NOT_SECURE 403；H7）。 */
+    public static final String ACTION_TLS_POLICY_REJECTED = "HTTPS_REQUIRED_REJECTED";
 
     /** 触发暴力破解告警的失败次数阈值（同一 IP，60 秒窗口内）。 */
     public static final int BRUTE_FORCE_THRESHOLD = 5;
@@ -136,6 +142,66 @@ public final class SecurityAuditFilter {
         }
         auditLog.record(username, clientIp, ACTION_BRUTE_FORCE_BLOCKED, "auth",
                 detail == null ? "" : detail);
+    }
+
+    /**
+     * 改密失败入口（400，H7）：旧密码错误或口令策略拒绝。记录 PASSWORD_CHANGE_FAILED，
+     * 并计入既有暴力破解滑动窗口——同 IP 猜旧密码与猜登录密码同属爆破攻击面。
+     * <p>仅在 {@code compliance.level2Enabled=true} 时由调用方进入（合规关闭不新增审计）。</p>
+     *
+     * @param exchange 当前请求
+     * @param username 会话用户名（操作者）
+     * @param detail   失败原因（绝不包含任何密码）
+     */
+    public void onPasswordChangeFailed(HttpExchange exchange, String username, String detail) {
+        if (auditLog == null) {
+            return;
+        }
+        String clientIp = clientIpOf(exchange);
+        auditLog.record(username, clientIp, ACTION_PASSWORD_CHANGE_FAILED, "auth",
+                detail == null ? "" : detail);
+        trackBruteForce(clientIp, username);
+    }
+
+    /**
+     * 安全策略拒绝入口（400/403，H7）：用户管理口令策略拒绝、高危清空参数非法等。
+     * 记录 POLICY_REJECTED，detail 携带具体错误 code（如 INVALID_USER / APPROVER_SELF）。
+     * <p>仅在 {@code compliance.level2Enabled=true} 时由调用方进入。</p>
+     *
+     * @param exchange 当前请求
+     * @param username 操作者（Bearer 会话用户名；未知为空串 → anonymous）
+     * @param code     业务错误 code（ApiError.code）
+     * @param detail   拒绝原因描述
+     */
+    public void onPolicyRejected(HttpExchange exchange, String username, String code,
+                                 String detail) {
+        if (auditLog == null) {
+            return;
+        }
+        auditLog.record(username, clientIpOf(exchange), ACTION_POLICY_REJECTED, "web",
+                (code == null ? "" : code) + (detail == null || detail.isEmpty()
+                        ? "" : ": " + detail));
+    }
+
+    /**
+     * TLS 访问策略拒绝入口（400/403，H7）：{@code HTTPS_REQUIRED}（明文访问已启用
+     * HTTPS 的管理面）与 {@code LISTENER_NOT_SECURE}（合规开启但监听未满足安全态）。
+     * 两事件同属「明文/非 TLS 访问被安全策略拒绝」，统一 action 便于审计精确捞取。
+     * <p>由 {@code HttpRouter.applySecurity} 就地调用——该方法在 dispatch 之前返回 false，
+     * 绕过后置 403 钩子（afterHandler），必须就地留痕。</p>
+     *
+     * @param exchange 当前请求
+     * @param code     业务错误 code（HTTPS_REQUIRED / LISTENER_NOT_SECURE）
+     * @param detail   拒绝原因描述
+     */
+    public void onTlsPolicyRejected(HttpExchange exchange, String code, String detail) {
+        if (auditLog == null) {
+            return;
+        }
+        auditLog.record(resolveUsername(exchange), clientIpOf(exchange),
+                ACTION_TLS_POLICY_REJECTED, "web",
+                (code == null ? "" : code) + (detail == null || detail.isEmpty()
+                        ? "" : ": " + detail));
     }
 
     /**

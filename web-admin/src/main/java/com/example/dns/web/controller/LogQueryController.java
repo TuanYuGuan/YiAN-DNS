@@ -102,6 +102,8 @@ public final class LogQueryController {
 
     private final SqlitePersistenceService persistence;
     private final AuthService auth;
+    /** 安全事件审计过滤器（可为 null：H7 高危清空参数非法拒绝不留痕）。 */
+    private final com.example.dns.web.auth.SecurityAuditFilter securityAudit;
 
     /**
      * 无鉴权注入构造（测试/嵌入场景，审计用户名记 anonymous）。
@@ -119,8 +121,19 @@ public final class LogQueryController {
      * @param auth        认证服务（设置变更时解析当前用户），可为 null
      */
     public LogQueryController(SqlitePersistenceService persistence, AuthService auth) {
+        this(persistence, auth, null);
+    }
+
+    /**
+     * 注入安全审计过滤器（生产装配使用；H7 高危清空参数非法拒绝留痕）。
+     *
+     * @param securityAudit 安全事件审计过滤器（可为 null → 不留痕，响应不变）
+     */
+    public LogQueryController(SqlitePersistenceService persistence, AuthService auth,
+                              com.example.dns.web.auth.SecurityAuditFilter securityAudit) {
         this.persistence = persistence;
         this.auth = auth;
+        this.securityAudit = securityAudit;
     }
 
     public void register(HttpRouter router) {
@@ -736,46 +749,47 @@ public final class LogQueryController {
             HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_JSON", "请求体不是合法 JSON 对象"));
             return;
         }
+        // H7：走到此处已过 isComplianceEnabled 前置（合规必然开启）——参数非法拒绝
+        // 统一经 rejectClear 留痕（POLICY_REJECTED → AuditLogService 哈希链）
         if (body == null || !Boolean.TRUE.equals(body.get("confirm"))) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("CONFIRM_REQUIRED",
-                    "高危操作必须提交 confirm=true 进行二次确认"));
+            rejectClear(exchange, "CONFIRM_REQUIRED",
+                    "高危操作必须提交 confirm=true 进行二次确认");
             return;
         }
         String operator = currentUsername(exchange);
         String approver = textValue(body.get("approver"));
         if (approver.isEmpty()) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_REQUIRED",
-                    "必须提供审批人（双人审批）"));
+            rejectClear(exchange, "APPROVER_REQUIRED", "必须提供审批人（双人审批）");
             return;
         }
         // B3：审批人标识长度与字符限制（仅可打印 ASCII，无空白/控制字符/分隔符）
         if (approver.length() > 64 || !approver.matches("[!-~]{1,64}")) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_INVALID",
-                    "审批人仅允许 1-64 位可见 ASCII 字符（不含空格与控制字符）"));
+            rejectClear(exchange, "APPROVER_INVALID",
+                    "审批人仅允许 1-64 位可见 ASCII 字符（不含空格与控制字符）");
             return;
         }
         // B3：审批人必须真实认证——approverToken 解出的会话用户名须等于 approver
         String approverToken = textValue(body.get("approverToken"));
         if (approverToken.isEmpty()) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_UNVERIFIED",
+            rejectClear(exchange, "APPROVER_UNVERIFIED",
                     "必须提供审批人的独立凭证 approverToken（会话或 API Token），"
-                            + "不接受任意字符串冒充审批人"));
+                            + "不接受任意字符串冒充审批人");
             return;
         }
         AuthService.Session approverSession = auth == null ? null : auth.validate(approverToken);
         if (approverSession == null) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_UNVERIFIED",
-                    "审批人凭证无效（不存在/已过期/已吊销），双人审批无法验证"));
+            rejectClear(exchange, "APPROVER_UNVERIFIED",
+                    "审批人凭证无效（不存在/已过期/已吊销），双人审批无法验证");
             return;
         }
         if (!approverSession.username().equalsIgnoreCase(approver)) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_MISMATCH",
-                    "审批人字段与审批凭证所属用户不一致"));
+            rejectClear(exchange, "APPROVER_MISMATCH",
+                    "审批人字段与审批凭证所属用户不一致");
             return;
         }
         if (operator.equalsIgnoreCase(approverSession.username())) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("APPROVER_SELF",
-                    "审批人不能与操作人相同（必须双人审批）"));
+            rejectClear(exchange, "APPROVER_SELF",
+                    "审批人不能与操作人相同（必须双人审批）");
             return;
         }
         // B3：reason 长度限制与控制字符剥离（换行/回车会破坏单行审计展示）
@@ -794,13 +808,26 @@ public final class LogQueryController {
             bodyOut.put("message", result.message());
             HttpRouter.respondJson(exchange, 200, bodyOut);
         } catch (IllegalArgumentException e) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_APPROVAL", e.getMessage()));
+            rejectClear(exchange, "INVALID_APPROVAL", e.getMessage());
         } catch (SQLException e) {
             System.err.println("[ERROR] 审计高危清空失败: " + e);
             HttpRouter.respondJson(exchange, 500,
                     ApiError.of("AUDIT_CLEAR_FAILED", "审计清空失败("
                             + e.getClass().getSimpleName() + ")"));
         }
+    }
+
+    /**
+     * H7：审计高危清空的参数非法拒绝统一出口——POLICY_REJECTED 留痕 + 400 响应。
+     * 仅在 {@code isComplianceEnabled=true} 前置之后的分支被调用（合规必然开启）；
+     * {@code securityAudit} 为 null（旧装配/测试）时仅响应不留痕，行为与历史一致。
+     */
+    private void rejectClear(HttpExchange exchange, String code, String message)
+            throws java.io.IOException {
+        if (securityAudit != null) {
+            securityAudit.onPolicyRejected(exchange, currentUsername(exchange), code, message);
+        }
+        HttpRouter.respondJson(exchange, 400, ApiError.of(code, message));
     }
 
 

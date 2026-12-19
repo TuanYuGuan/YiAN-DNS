@@ -44,14 +44,43 @@ public final class UserController {
     private final UserService userService;
     /** 细粒度权限服务（可为 null：无 SQLite 时权限接口返回 503）。 */
     private final PermissionService permissionService;
+    /** 安全事件审计过滤器（可为 null：未启用持久化时策略拒绝不留痕）。 */
+    private final com.example.dns.web.auth.SecurityAuditFilter securityAudit;
+    /** 等保二级开关供应器（H7：策略拒绝审计仅合规开启时记录；null 视为关闭）。 */
+    private final java.util.function.BooleanSupplier level2;
 
     public UserController(UserService userService) {
         this(userService, null);
     }
 
     public UserController(UserService userService, PermissionService permissionService) {
+        this(userService, permissionService, null, null);
+    }
+
+    /**
+     * 注入安全审计与合规开关（生产装配使用；H7 策略拒绝留痕）。
+     *
+     * @param securityAudit 安全事件审计过滤器（可为 null）
+     * @param level2        合规开关供应器（可为 null，视为关闭 → 不新增审计）
+     */
+    public UserController(UserService userService, PermissionService permissionService,
+                          com.example.dns.web.auth.SecurityAuditFilter securityAudit,
+                          java.util.function.BooleanSupplier level2) {
         this.userService = userService;
         this.permissionService = permissionService;
+        this.securityAudit = securityAudit;
+        this.level2 = level2 == null ? () -> false : level2;
+    }
+
+    /**
+     * H7（仅合规开启）：用户管理写操作的策略拒绝统一留痕（POLICY_REJECTED）。
+     * 合规关闭时整段不进入——不新增审计，历史行为逐字节不变。
+     */
+    private void auditPolicyRejected(HttpExchange exchange, String code, String detail) {
+        if (level2.getAsBoolean() && securityAudit != null) {
+            securityAudit.onPolicyRejected(exchange, HttpRouter.operatorOf(exchange),
+                    code, detail);
+        }
     }
 
     public void register(HttpRouter router) {
@@ -101,6 +130,7 @@ public final class UserController {
             HttpRouter.respondJson(exchange, 201,
                     AdminUserDtos.UserDto.of(userService.getUser(id)));
         } catch (IllegalArgumentException e) {
+            auditPolicyRejected(exchange, "INVALID_USER", e.getMessage());
             HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_USER", e.getMessage()));
         }
     }
@@ -125,6 +155,7 @@ public final class UserController {
             HttpRouter.respondJson(exchange, 200,
                     AdminUserDtos.UserDto.of(userService.getUser(id)));
         } catch (IllegalArgumentException e) {
+            auditPolicyRejected(exchange, "INVALID_USER", e.getMessage());
             HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_USER", e.getMessage()));
         }
     }
@@ -151,6 +182,7 @@ public final class UserController {
             userService.resetPassword(HttpRouter.operatorOf(exchange), id, request.newPassword());
             HttpRouter.respondJson(exchange, 200, Map.of("reset", true));
         } catch (IllegalArgumentException e) {
+            auditPolicyRejected(exchange, "INVALID_PASSWORD", e.getMessage());
             HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_PASSWORD", e.getMessage()));
         }
     }
@@ -163,6 +195,7 @@ public final class UserController {
             userService.deleteUser(HttpRouter.operatorOf(exchange), id);
             HttpRouter.respondJson(exchange, 200, Map.of("deleted", true));
         } catch (IllegalArgumentException e) {
+            auditPolicyRejected(exchange, "INVALID_USER", e.getMessage());
             HttpRouter.respondJson(exchange, 400, ApiError.of("INVALID_USER", e.getMessage()));
         }
     }
