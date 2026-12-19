@@ -30,15 +30,18 @@ class AuthServiceIdleTimeoutTest {
 
     /**
      * 合规开启场景的多用户凭据桩：P1-H1 起 {@code level2=true} 且无 verifier 时
-     * {@link AuthService#login} fail-closed 拒绝登录（单账号回退被封死），
-     * 会话空闲过期用例须先装配等价 verifier 才能进入会话生命周期验证。
+     * {@link AuthService#login} fail-closed 拒绝登录（单账号回退被封死）；
+     * P1-2/H6 起会话携带口令过期快照，桩须给未来基准（等价于刚改密的用户），
+     * 否则快照 0/过期会在 validate 被复验拒绝——本测试聚焦会话空闲过期，
+     * 须先排除口令有效期维度才能进入会话生命周期验证。
      */
     private static AuthService compliantAuth(String user, String password) {
         AuthService auth = new AuthService(user, password);
         auth.setComplianceProvider(() -> true);
         auth.useCredentialVerifier((u, p) ->
                 user.equals(u) && password.equals(p)
-                        ? new CredentialVerifier.Verified(u, "SUPER_ADMIN", false)
+                        ? new CredentialVerifier.Verified(u, "SUPER_ADMIN", false,
+                        System.currentTimeMillis() + PasswordPolicy.MAX_AGE_MS)
                         : null);
         return auth;
     }

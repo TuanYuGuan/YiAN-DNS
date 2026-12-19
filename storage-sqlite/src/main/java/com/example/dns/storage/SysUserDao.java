@@ -125,6 +125,26 @@ public final class SysUserDao {
         }
     }
 
+    /**
+     * 种子化迁移前未知的口令修改时间（等保 H6：{@code last_password_change=0} 的用户
+     * 在首次登录成功瞬间写入当前时间，此后按 90 天过期计时）。
+     * <p>条件写入（{@code WHERE last_password_change = 0}）保证幂等：已知基准的行永不被覆盖，
+     * 每用户一生最多命中一次。</p>
+     *
+     * @return 实际更新行数（0=基准已知或行不存在）
+     */
+    public int seedLastPasswordChange(Connection connection, long id, long atEpochMs)
+            throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "UPDATE sys_users SET last_password_change = ?, updated_at = ?"
+                        + " WHERE id = ? AND last_password_change = 0")) {
+            ps.setLong(1, atEpochMs);
+            ps.setLong(2, atEpochMs);
+            ps.setLong(3, id);
+            return ps.executeUpdate();
+        }
+    }
+
     /** 用户总数。 */
     public long count(Connection connection) throws SQLException {
         try (PreparedStatement ps = connection.prepareStatement("SELECT COUNT(*) FROM sys_users");

@@ -132,6 +132,18 @@ public final class UserStoreService {
         storage.executeWrite(connection -> tokenDao.touchLastUsed(connection, tokenId, nowEpochMs));
     }
 
+    /**
+     * 种子化迁移前未知的口令修改时间（等保 H6）：仅当 {@code last_password_change=0}
+     * 时写入 {@code atEpochMs}，幂等且不覆盖已知基准。合规关闭时调用方不应进入本方法
+     * （保持 0 的历史状态）。
+     *
+     * @return 是否实际写入（false=基准已知或行不存在）
+     */
+    public boolean seedLastPasswordChange(long userId, long atEpochMs) throws SQLException {
+        return storage.executeWrite(connection ->
+                userDao.seedLastPasswordChange(connection, userId, atEpochMs)) > 0;
+    }
+
     // ===================== 细粒度权限覆盖 =====================
 
     /** 某用户全部权限覆盖（resource → permission）。 */

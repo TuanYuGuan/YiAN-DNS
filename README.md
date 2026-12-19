@@ -233,6 +233,8 @@ plugins:                            # 插件私有配置（插件经 DnsConfigPr
 >
 > **等保二级组件 fail-closed（P1-H1）**：`compliance.level2Enabled=true` 时，管理面启动前强制检查三个关键组件——`sqlitePersistence`（SQLite 持久化）、`auditLog`（审计服务）、`userService`（多用户体系），任一缺失即**拒绝管理面启动**并打印 `[FATAL]`（点名缺失组件与修复方向，不回显数据目录路径/密码/连接串）；**DNS 查询服务不受影响照常运行**，组件恢复（通常为修复 `storage.dataDir` 路径/磁盘空间/文件权限）后重启即恢复管理面。该检查发生在任何监听端口绑定之前，不会泄漏 socket；运行期热切换打开合规开关时，登录入口同样 fail-closed 拒绝（多用户凭据校验器未装配则拒绝一切登录，绝不回退旧单账号）。**合规关闭时完全保持历史降级行为**：SQLite 打开失败仅 `[WARN]` 降级纯内存、管理面照常启动、旧单账号登录可用。部署要求：开启合规前请确保 SQLite 数据目录可写、磁盘空间充足、`sys_users` 等表结构完整。
 >
+> **等保二级口令过期复验（P1-2 / H6）**：`compliance.level2Enabled=true` 时口令有效期 **90 天**（`PasswordPolicy.MAX_AGE_MS`）对既有凭据逐请求生效：① **Session**——正常态会话（`passwordChangeRequired=false`）在 `AuthService.validate` 复验口令过期基准，过期即移除会话返回 401（引导态会话豁免本层拒绝，由既有 `enforcePasswordChange` 409 闸门限制在改密白名单，防止过期用户改密死锁）；合规关闭期建立的历史会话（快照为 0，无法事后评估策略）在开关开启后同样拒绝，**重新登录即接受完整策略评估**（H6 现状3）。② **Token**——`UserService.verify(rawToken)` 校验所属用户 `last_password_change`，口令过期即鉴权失败（HTTP 401，与 Token 无效语义一致），改密时既有 `revokeAllTokens` 联动吊销，永久 Token（`expiresAt=0`）无法穿越口令有效期。③ **`last_password_change=0`（迁移前未知）**——首登成功瞬间条件写入当前时间（`WHERE last_password_change=0` 幂等，每用户一生一次，宽限期一次），此后按 90 天正常计时；**合规关闭时不写入，0 永远是 0，历史行为逐字节不变**。改密成功后会话快照同步刷新为 `now+90d`，恢复常态。
+>
 > **JSONL 通道移除（v1.1.0-Beta3）**：查询日志不再写任何 JSONL 文件；
 > `logging.queryLogPath`、`logging.storageType`、`logging.retentionHours`（及 `retentionDays`）
 > 已弃用，残留在配置文件中会被静默忽略（不报错），启动日志打印

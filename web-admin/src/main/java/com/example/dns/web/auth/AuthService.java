@@ -34,27 +34,35 @@ public final class AuthService {
      * 会话快照。多用户模式下 {@link #role} 为账户角色、{@link #passwordChangeRequired}
      * 标记强制改密；API Token 命中产生的会话 {@link #tokenName} 非空、不做强制改密。
      * {@link #lastAccessAtMs} 用于等保二级空闲会话滑动过期（默认关闭，关闭时零行为变化）。
-     * 保留 3/5/6 参构造器以兼容旧调用。
+     * {@link #passwordExpiresAtMs} 为 H6 口令过期基准（登录时快照；0=不参与复验）：
+     * 等保开启时 {@link #validate} 逐请求比对，过期或历史会话（0）一律拒绝。
+     * 保留 3/5/6/7 参构造器以兼容旧调用（passwordExpiresAtMs 默认 0）。
      */
     public record Session(String token, String username, long expiresAtEpochMs,
                           String role, boolean passwordChangeRequired, String tokenName,
-                          long lastAccessAtMs) {
+                          long lastAccessAtMs, long passwordExpiresAtMs) {
 
         public Session(String token, String username, long expiresAtEpochMs) {
             this(token, username, expiresAtEpochMs, Role.SUPER_ADMIN.name(), false, null,
-                    System.currentTimeMillis());
+                    System.currentTimeMillis(), 0L);
         }
 
         public Session(String token, String username, long expiresAtEpochMs, String role,
                        boolean passwordChangeRequired) {
             this(token, username, expiresAtEpochMs, role, passwordChangeRequired, null,
-                    System.currentTimeMillis());
+                    System.currentTimeMillis(), 0L);
         }
 
         public Session(String token, String username, long expiresAtEpochMs, String role,
                        boolean passwordChangeRequired, String tokenName) {
             this(token, username, expiresAtEpochMs, role, passwordChangeRequired, tokenName,
-                    System.currentTimeMillis());
+                    System.currentTimeMillis(), 0L);
+        }
+
+        public Session(String token, String username, long expiresAtEpochMs, String role,
+                       boolean passwordChangeRequired, String tokenName, long lastAccessAtMs) {
+            this(token, username, expiresAtEpochMs, role, passwordChangeRequired, tokenName,
+                    lastAccessAtMs, 0L);
         }
     }
 
@@ -149,7 +157,8 @@ public final class AuthService {
             String token = newToken();
             Session session = new Session(token, verified.username(),
                     System.currentTimeMillis() + ttlMillis, verified.role(),
-                    verified.passwordChangeRequired());
+                    verified.passwordChangeRequired(), null, System.currentTimeMillis(),
+                    verified.passwordExpiresAtMs());
             sessions.put(token, session);
             return session;
         }
@@ -190,14 +199,26 @@ public final class AuthService {
             boolean expired = session.expiresAtEpochMs() < now;
             boolean idle = level2 && idleTimeoutMs > 0
                     && now - session.lastAccessAtMs() > idleTimeoutMs;
-            if (expired || idle) {
+            // H6 口令有效期复验（仅等保开启）：
+            //  - pcr=false（正常态会话）：快照 0 = 合规关闭期建立的历史会话（无法事后评估
+            //    策略）→ 拒绝；快照 >0 → 按 90 天比对，过期即拒并移除（要求重新登录）。
+            //  - pcr=true（登录时已引导强制改密）：豁免本层拒绝——否则过期用户新会话
+            //    会在触达 409 改密白名单前被 401 移除形成死锁；该会话由既有
+            //    enforcePasswordChange 409 闸门限制在 change-password 白名单内，
+            //    改密成功后 clearPasswordChangeRequired 刷新快照恢复常态。
+            // 合规关闭时本条件恒 false，历史行为逐字节不变。
+            boolean passwordExpired = level2 && !session.passwordChangeRequired()
+                    && (session.passwordExpiresAtMs() <= 0L
+                    || now > session.passwordExpiresAtMs());
+            if (expired || idle || passwordExpired) {
                 sessions.remove(token);
             } else {
                 if (level2 && idleTimeoutMs > 0) {
-                    // 滑动过期：每次有效访问刷新 lastAccessAt
+                    // 滑动过期：每次有效访问刷新 lastAccessAt（口令过期基准随之透传）
                     Session touched = new Session(session.token(), session.username(),
                             session.expiresAtEpochMs(), session.role(),
-                            session.passwordChangeRequired(), session.tokenName(), now);
+                            session.passwordChangeRequired(), session.tokenName(), now,
+                            session.passwordExpiresAtMs());
                     sessions.put(token, touched);
                     return touched;
                 }
@@ -209,10 +230,12 @@ public final class AuthService {
             ApiTokenVerifier.Resolved resolved = verifier.verify(token);
             if (resolved != null) {
                 // Token 鉴权同样携带所属用户的强制改密标记（红线3：Token 场景不绕过闸门）；
-                // Token 无内存会话，不受空闲滑动过期影响（其生命周期由 expires_at 控制）
+                // Token 无内存会话，不受空闲滑动过期影响（其生命周期由 expires_at 控制）；
+                // 口令有效期复验在 UserService.verify(rawToken) 内完成（过期 → 本处 null → 401），
+                // 故快照给 MAX_VALUE 豁免会话层比对，避免误拒
                 return new Session(token, resolved.username(), Long.MAX_VALUE,
                         resolved.role(), resolved.mustChangePassword(), resolved.tokenName(),
-                        System.currentTimeMillis());
+                        System.currentTimeMillis(), Long.MAX_VALUE);
             }
         }
         return null;
@@ -225,6 +248,8 @@ public final class AuthService {
     /**
      * 修改密码成功后清除指定会话的强制改密标志：同一会话无需重新登录即可继续访问
      * （强制改密闸门读取的是会话快照，须随之刷新）。
+     * <p>H6：改密成功即口令基准更新——同步把口令过期快照刷新为 {@code now+90d}
+     * （等保开启）或 0（关闭，回归历史），否则过期会话改密后仍被复验拒绝。</p>
      *
      * @param token 当前会话令牌
      */
@@ -232,9 +257,12 @@ public final class AuthService {
         if (token == null) {
             return;
         }
+        boolean level2 = complianceProvider != null && complianceProvider.getAsBoolean();
+        long passwordExpiresAt = level2
+                ? System.currentTimeMillis() + PasswordPolicy.MAX_AGE_MS : 0L;
         sessions.computeIfPresent(token, (key, session) -> new Session(session.token(),
                 session.username(), session.expiresAtEpochMs(), session.role(), false,
-                session.tokenName(), session.lastAccessAtMs()));
+                session.tokenName(), session.lastAccessAtMs(), passwordExpiresAt));
     }
 
     /**

@@ -34,7 +34,16 @@ public interface CredentialVerifier {
      * @param username              用户名
      * @param role                  角色名
      * @param passwordChangeRequired 是否需要强制改密
+     * @param passwordExpiresAtMs   口令过期基准（epoch 毫秒，登录时快照；0=不参与
+     *                              会话复验——合规关闭或迁移前未知）。等保开启时由
+     *                              {@link AuthService#validate} 逐请求比对，过期即拒。
      */
-    record Verified(String username, String role, boolean passwordChangeRequired) {
+    record Verified(String username, String role, boolean passwordChangeRequired,
+                    long passwordExpiresAtMs) {
+
+        /** 兼容构造：口令过期基准未知（0 = 不参与会话复验）。 */
+        public Verified(String username, String role, boolean passwordChangeRequired) {
+            this(username, role, passwordChangeRequired, 0L);
+        }
     }
 }

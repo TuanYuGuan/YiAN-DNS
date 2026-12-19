@@ -59,13 +59,23 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
     public CredentialVerifier.Verified verify(String username, String rawPassword) {
         String name = username == null ? "" : username.trim();
         String provided = rawPassword == null ? "" : rawPassword;
+        long now = System.currentTimeMillis();
+        boolean level2 = level2Enabled();
         // 管理员账号：凭据权威在 config.yaml（迁移后哈希、迁移前明文），角色固定 SUPER_ADMIN
         if (isConfigAdmin(name)) {
             if (!matchesConfigAdmin(provided)) {
                 return null;
             }
+            SysUserRecord adminRow;
+            try {
+                adminRow = store.findByUsername(configAdminUsername());
+            } catch (SQLException e) {
+                adminRow = null;
+            }
+            long last = seedIfUnknown(adminRow, now, level2);
             return new CredentialVerifier.Verified(name, Role.SUPER_ADMIN.name(),
-                    adminMustChangePassword(provided));
+                    adminMustChangePassword(provided),
+                    PasswordPolicy.passwordExpiresAt(last, level2));
         }
         // 其他用户走 sys_users
         SysUserRecord user;
@@ -80,9 +90,38 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
         if (user == null || !matches || !user.active()) {
             return null;
         }
+        long last = seedIfUnknown(user, now, level2);
         return new CredentialVerifier.Verified(user.username(), user.role(),
-                PasswordPolicy.needsChange(user.username(), provided, user.lastPasswordChange(),
-                        user.mustChangePassword(), System.currentTimeMillis(), level2Enabled()));
+                PasswordPolicy.needsChange(user.username(), provided, last,
+                        user.mustChangePassword(), now, level2),
+                PasswordPolicy.passwordExpiresAt(last, level2));
+    }
+
+    /**
+     * H6 种子化口令修改基准（登录成功后调用，每用户一生最多写一次）：
+     * {@code last_password_change=0} 且等保开启 → 条件 UPDATE 写入 {@code now}
+     * （{@code WHERE last_password_change=0} 幂等，不覆盖已知基准）；写入失败不阻断登录
+     * （会话快照仍按 now 起算，下次登录重试种子化）。
+     * 等保关闭 → 不写库，0 保持历史状态（回归）。
+     *
+     * @return 口令修改基准时间（0=未知且未种子化）
+     */
+    private long seedIfUnknown(SysUserRecord row, long now, boolean level2) {
+        if (row == null) {
+            return 0L;
+        }
+        if (row.lastPasswordChange() > 0L) {
+            return row.lastPasswordChange();
+        }
+        if (!level2) {
+            return 0L;
+        }
+        try {
+            store.seedLastPasswordChange(row.id(), now);
+        } catch (SQLException ignored) {
+            // 种子化失败不阻断登录
+        }
+        return now;
     }
 
     /** 是否为 config 权威的管理员账号。 */
@@ -157,6 +196,11 @@ public final class UserService implements CredentialVerifier, ApiTokenVerifier {
             }
             SysUserRecord user = store.findById(token.userId());
             if (user == null || !user.active()) {
+                return null;
+            }
+            // H6：所属用户口令已过 90 天有效期 → Token 鉴权失败（AuthService 返回 null →
+            // HTTP 401，与 Token 无效语义一致）；合规关闭时 expired 恒 false，历史行为不变
+            if (PasswordPolicy.expired(user.lastPasswordChange(), now, level2Enabled())) {
                 return null;
             }
             if (now - token.lastUsedAt() > TOUCH_THROTTLE_MS) {

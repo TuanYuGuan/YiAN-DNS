@@ -109,11 +109,23 @@ public final class PasswordPolicy {
 
     /**
      * 口令是否已超过 90 天有效期。
-     * <p>{@code lastChangeMs=0} 表示迁移前未知：不判定过期（避免升级开启开关时
-     * 所有旧账号被立即锁在改密弹窗），首次改密后开始计时。</p>
+     * <p>{@code lastChangeMs=0} 表示迁移前未知：不判定过期——但等保开启时
+     * {@link UserService} 会在首次登录成功的瞬间把 0 种子为当前时间（宽限期一次），
+     * 此后按 90 天正常计时；合规关闭时 0 永远保持 0（历史行为逐字节不变）。</p>
      */
     public static boolean expired(long lastChangeMs, long nowMs, boolean level2) {
         return level2 && lastChangeMs > 0L && nowMs - lastChangeMs > MAX_AGE_MS;
+    }
+
+    /**
+     * 登录会话快照用的口令过期基准时刻（epoch 毫秒）。
+     *
+     * @param lastChangeMs 最近改密时间（0=迁移前未知）
+     * @param level2       等保二级开关（关闭时恒 0 = 不参与复验，历史行为）
+     * @return 过期基准 {@code lastChangeMs + MAX_AGE_MS}；不适用时返回 0
+     */
+    public static long passwordExpiresAt(long lastChangeMs, boolean level2) {
+        return level2 && lastChangeMs > 0L ? lastChangeMs + MAX_AGE_MS : 0L;
     }
 
     /**
