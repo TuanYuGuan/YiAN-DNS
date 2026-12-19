@@ -128,7 +128,16 @@ logging:
 
 web:                        # Web 管理端（管理面，不进入 DNS 数据路径）
   enabled: true
-  bindAddress: 127.0.0.1    # 与 DNS 监听端口（server.udpPort/tcpPort）分离
+  bindAddress: 127.0.0.1    # 与 DNS 监听端口（server.udpPort/tcpPort）分离。
+                            # 管理面最小化暴露基线（P1-11）：默认仅回环，只有本机可访问；
+                            # 未写本字段时内置默认同样回落 127.0.0.1（defaults() 同值）。
+                            # 确需远程访问：首选前置反代（Nginx/Caddy 终结 HTTPS，上游指向
+                            # 回环，配 web.tls.terminatedByProxy=true）；也可显式改为
+                            # 0.0.0.0/内网 IP（按配置生效、不被覆盖）——暴露公网前必须
+                            # 自行确保 web.tls 证书或反代 TLS、知晓登录频控(5次/60s)+审计
+                            # +robots/X-Robots-Tag 防抓取为剩余防线。等保合规开启时
+                            # （compliance.level2Enabled=true）非回环绑定会被强制改回
+                            # 127.0.0.1 并打 WARN（管理面仅监听回环是合规硬要求）。
   port: 8080
   adminUsername: admin      # 管理员账号（登录 /api/auth/login）
   adminPassword: admin      # 生产环境建议启动后立即修改
