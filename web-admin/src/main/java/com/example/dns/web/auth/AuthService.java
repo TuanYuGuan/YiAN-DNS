@@ -82,6 +82,12 @@ public final class AuthService {
     private volatile BooleanSupplier complianceProvider;
     /** 空闲超时毫秒（仅合规开启时生效；测试可注入短值）。 */
     private volatile long idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
+    /**
+     * P1-7 时间源（epoch 毫秒）：默认系统墙钟，行为与历史逐字节一致；可注入
+     * （测试构造空闲/回拨场景零 sleep，装配层可对接未来配置）。所有会话时间判定
+     * （绝对过期/空闲滑动/口令基准刷新）经 {@link #nowMs()} 统一取时，语义不分叉。
+     */
+    private volatile java.util.function.LongSupplier clock = System::currentTimeMillis;
 
     public AuthService(String username, String password) {
         // password 可能是明文（旧配置）或哈希（迁移后）：hashOrKeep 防二次哈希
@@ -132,6 +138,22 @@ public final class AuthService {
     }
 
     /**
+     * P1-7：注入时间源（epoch 毫秒供应器）。默认 {@code System::currentTimeMillis}
+     * 下全部行为与历史一致；测试注入步进/定值时钟以构造「空闲 16 分钟」「时钟回拨」
+     * 场景，无需 sleep。仅管理面使用，不触碰 DNS 查询路径。
+     *
+     * @param clock 时间源（不可为 null）
+     */
+    public void setClock(java.util.function.LongSupplier clock) {
+        this.clock = java.util.Objects.requireNonNull(clock, "clock");
+    }
+
+    /** 当前毫秒（统一时基；默认=系统墙钟）。 */
+    private long nowMs() {
+        return clock.getAsLong();
+    }
+
+    /**
      * 时序侧信道诱饵哈希（旧单账号模式下用户名不存在时替代真实哈希参与比对）。
      * 多用户模式由 {@link CredentialVerifier} 内部处理等价的诱饵逻辑。
      */
@@ -156,8 +178,8 @@ public final class AuthService {
             }
             String token = newToken();
             Session session = new Session(token, verified.username(),
-                    System.currentTimeMillis() + ttlMillis, verified.role(),
-                    verified.passwordChangeRequired(), null, System.currentTimeMillis(),
+                    nowMs() + ttlMillis, verified.role(),
+                    verified.passwordChangeRequired(), null, nowMs(),
                     verified.passwordExpiresAtMs());
             sessions.put(token, session);
             return session;
@@ -177,7 +199,9 @@ public final class AuthService {
             return null;
         }
         String token = newToken();
-        Session session = new Session(token, username, System.currentTimeMillis() + ttlMillis);
+        long created = nowMs();
+        Session session = new Session(token, username, created + ttlMillis,
+                Role.SUPER_ADMIN.name(), false, null, created);
         sessions.put(token, session);
         return session;
     }
@@ -195,10 +219,15 @@ public final class AuthService {
         boolean level2 = complianceProvider != null && complianceProvider.getAsBoolean();
         Session session = sessions.get(token);
         if (session != null) {
-            long now = System.currentTimeMillis();
+            long now = nowMs();
             boolean expired = session.expiresAtEpochMs() < now;
+            // P1-7：空闲判定增加回拨 fail-closed——墙钟回拨到上次活动时刻之前
+            // （now < lastAccess，NTP 校正/手工调钟均触发）按空闲失效处理，
+            // 不得让会话借时钟异常带病存活；正常前进时钟零影响（等号边界按
+            // 严格大于判定，恰满 15 分钟仍在宽限内）。合规关闭恒 false（历史）。
             boolean idle = level2 && idleTimeoutMs > 0
-                    && now - session.lastAccessAtMs() > idleTimeoutMs;
+                    && (now - session.lastAccessAtMs() > idleTimeoutMs
+                    || now < session.lastAccessAtMs());
             // H6 口令有效期复验（仅等保开启）：
             //  - pcr=false（正常态会话）：快照 0 = 合规关闭期建立的历史会话（无法事后评估
             //    策略）→ 拒绝；快照 >0 → 按 90 天比对，过期即拒并移除（要求重新登录）。
@@ -235,7 +264,7 @@ public final class AuthService {
                 // 故快照给 MAX_VALUE 豁免会话层比对，避免误拒
                 return new Session(token, resolved.username(), Long.MAX_VALUE,
                         resolved.role(), resolved.mustChangePassword(), resolved.tokenName(),
-                        System.currentTimeMillis(), Long.MAX_VALUE);
+                        nowMs(), Long.MAX_VALUE);
             }
         }
         return null;
@@ -259,7 +288,7 @@ public final class AuthService {
         }
         boolean level2 = complianceProvider != null && complianceProvider.getAsBoolean();
         long passwordExpiresAt = level2
-                ? System.currentTimeMillis() + PasswordPolicy.MAX_AGE_MS : 0L;
+                ? nowMs() + PasswordPolicy.MAX_AGE_MS : 0L;
         sessions.computeIfPresent(token, (key, session) -> new Session(session.token(),
                 session.username(), session.expiresAtEpochMs(), session.role(), false,
                 session.tokenName(), session.lastAccessAtMs(), passwordExpiresAt));
@@ -294,11 +323,13 @@ public final class AuthService {
     }
 
     private void purgeExpired() {
-        long now = System.currentTimeMillis();
+        long now = nowMs();
         boolean level2 = complianceProvider != null && complianceProvider.getAsBoolean();
+        // P1-7：与 validate 同口径的空闲+回拨 fail-closed（now < lastAccess 一并清理）
         sessions.values().removeIf(s -> s.expiresAtEpochMs() < now
                 || (level2 && idleTimeoutMs > 0
-                        && now - s.lastAccessAtMs() > idleTimeoutMs));
+                        && (now - s.lastAccessAtMs() > idleTimeoutMs
+                        || now < s.lastAccessAtMs())));
     }
 
     private static boolean constantTimeEquals(String a, String b) {
