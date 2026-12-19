@@ -772,4 +772,22 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
 - **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1296/0/2**
   （= P1 收尾基线 1295 + 升版断言零净增；2 skip 为既有 `CnnModelLoaderTest`）；
   `npm run build` 通过（7.11s）；升版后代号断言 `Predictive` 6/0 + `SystemInfoSampler` 19/0
-  实测全绿。打包与 .128 部署验证口径见打包轮回填。
+  实测全绿。打包轮 `build.ps1 clean package` BUILD SUCCESS（测试同口径全绿）；
+  根发布位 `dns-proxy-1.2.0-Beta.11.jar`（34,054,807B，SHA256
+  **`e3fc301c64ce9c3f2b392e490fe4968ff17a921f5e9bacfc02574de56e671793`**，根=target 逐字节一致；
+  Beta.5 `39771d7b…`/Beta.3 `59ea4083…` 跨版本共存留档）；manifest
+  `Implementation-Version: 1.2.0-Beta.11`；入包取证 KEEP（P1 新类
+  PerIpRateLimiter/SqliteOnlineBackupService/OperationsAlertService + 字符串
+  rate-limit-flood/rate_limited/DATABASE_BACKUP + 前端 bundle `index-CtnRTvfa.js`）。
+  **测试机 128 部署**（`TestServer/diag/pack-dns-20261219-beta11/`）：Beta.3 → Beta.11
+  跨版本升级（SFTP→/tmp→sudo 脚本；unit ExecStart sed 改 jar 名 + daemon-reload；
+  解析健康门；data 保留不清理）；远端 jar SHA 与本地发布位**逐字节一致**；
+  service active、journal 六协议全起（UDP/TCP 5354、DoT 853、DoH 443、DoQ、
+  YiANLink 6833、Web 8080）。**全量功能冒烟 25/0/1**（PASS/FAIL/ENV：启动横幅
+  Beta.11+零 ERROR、SPA/robots/安全头、admin 错误密码 401、远端 dig 转通、
+  三账号 RBAC、关闭态语义断言——AUDIT 面 VIEWER READ 历史回退 / CSV 导出
+  400 COMPLIANCE_DISABLED=设计行为 / backups 目录不存在零痕迹、数据保留
+  zones/审计/统计全读、Bearer 401 不旁路；1 ENV=yiantest 单域名 NXDOMAIN 环境态）。
+  远端 `config.yaml` 无 `compliance` 段 → `level2Enabled=false` **关闭态运行**
+  （P1 增强能力按设计不生效，逐字节历史行为）；**开启态远端验证需 TLS/反代前置
+  （Beta.5 B2 裸明文+合规开=全 403），待用户拍板**。
