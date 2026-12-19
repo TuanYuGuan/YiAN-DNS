@@ -53,9 +53,10 @@ import java.util.stream.Stream;
  * README（停服务 → 替换 → 启动 → 健康检查）。</p>
  *
  * <p><b>备份文件保护</b>：POSIX 600 尝试设置（Windows 无 POSIX ACL 时依赖目录/卷
- * ACL——如实边界）；<b>明文备份</b>（加密待人工裁决：密钥托管方案未定）；目录
- * {@code <dataDir>/backups/} 与 web 静态资源（jar 内 classpath）天然隔离，文件名固定
- * 前缀无用户可控成分。</p>
+ * ACL——如实边界）；<b>加密接口预留</b>（{@link #setBackupEncrypted}，裁决落地：
+ * 默认 false=明文，true 时 fail-closed 拒绝出备份，实现待客户裁决后落地，绝不
+ * 静默明文）；目录 {@code <dataDir>/backups/} 与 web 静态资源（jar 内 classpath）
+ * 天然隔离，文件名固定前缀无用户可控成分。</p>
  *
  * <p><b>审计留痕（P1-8/P1-9 口径）</b>：经 {@link AuditLogService#record} 异步 VIP
  * 链，details 仅含文件名/字节数/耗时/行数——不含库数据内容（脱敏）。</p>
@@ -87,6 +88,8 @@ public final class SqliteOnlineBackupService implements AutoCloseable {
     private volatile int keepCount = DEFAULT_KEEP_COUNT;
     /** 异地目录（null=仅本地；setter 注入挂载点，零配置键）。 */
     private volatile Path offsiteDir;
+    /** 加密备份开关（裁决落地：接口预留，默认 false=明文；true 时 fail-closed 待实现）。 */
+    private volatile boolean encrypted;
 
     private volatile boolean running;
     private volatile Thread worker;
@@ -113,6 +116,17 @@ public final class SqliteOnlineBackupService implements AutoCloseable {
 
     public void setOffsiteDirectory(Path dir) {
         this.offsiteDir = dir == null ? null : dir.toAbsolutePath().normalize();
+    }
+
+    /**
+     * 加密备份开关（P1-16 裁决落地：<b>接口预留，实现待客户实际情况裁决后落地</b>）。
+     *
+     * <p>默认 false=明文备份（现状）；置 true 时 {@link #backupOnce()} <b>fail-closed
+     * 拒绝生成备份并 WARN</b>——绝不静默降级为明文输出（安全误导红线）。加密算法与
+     * 密钥托管方案确定后，本开关的 true 分支替换为实际加密执行点，接口签名不变。</p>
+     */
+    public void setBackupEncrypted(boolean encrypted) {
+        this.encrypted = encrypted;
     }
 
     /** 观测（单测）：备份目录（不因关闭态创建）。 */
@@ -171,6 +185,12 @@ public final class SqliteOnlineBackupService implements AutoCloseable {
      */
     public Path backupOnce() {
         if (!level2Enabled.getAsBoolean()) {
+            return null;
+        }
+        if (encrypted) {
+            // 加密接口已预留、实现待后续轮：true 分支 fail-closed，绝不静默明文出备份
+            System.err.println("[WARN] 备份加密接口已预留但实现待后续轮"
+                    + "（setBackupEncrypted=true），fail-closed 拒绝生成备份");
             return null;
         }
         long startNanos = System.nanoTime();

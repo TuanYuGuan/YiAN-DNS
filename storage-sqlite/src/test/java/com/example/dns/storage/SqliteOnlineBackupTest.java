@@ -260,4 +260,25 @@ class SqliteOnlineBackupTest {
         assertNotNull(backup, "热开合规后备份能力必须恢复");
         assertEquals(1, recentAudit(SqliteOnlineBackupService.BACKUP_ACTION).size());
     }
+
+    // ==================== 加密接口预留（P1-16 裁决落地） ====================
+
+    @Test
+    void encryptionInterfaceReservedFailsClosed() throws Exception {
+        open();
+        SqliteOnlineBackupService svc = persistence.onlineBackup();
+        // 裁决：预留配置接口，实现待客户选择——true 时 fail-closed，绝不静默明文
+        svc.setBackupEncrypted(true);
+        assertNull(svc.backupOnce(), "加密开关 true（待实现）必须 fail-closed 拒绝出备份");
+        assertFalse(Files.exists(tempDir.resolve(
+                        SqliteOnlineBackupService.BACKUP_DIR_NAME)),
+                "fail-closed 不得产生任何备份文件或目录");
+        assertEquals(0, recentAudit(SqliteOnlineBackupService.BACKUP_ACTION).size(),
+                "fail-closed 零留痕");
+        // 恢复 false（明文现状默认）后能力可用
+        svc.setBackupEncrypted(false);
+        Path backup = svc.backupOnce();
+        assertNotNull(backup, "开关回 false 后备份能力必须恢复");
+        assertEquals(1, recentAudit(SqliteOnlineBackupService.BACKUP_ACTION).size());
+    }
 }
