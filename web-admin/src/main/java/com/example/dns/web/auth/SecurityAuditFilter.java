@@ -103,6 +103,17 @@ public final class SecurityAuditFilter {
     }
 
     /**
+     * 等保二级开关当前快照（P1 全局约束）：供调用方对「新增埋点」做开关门控——
+     * level2=false 时新增留痕必须静默（回归历史行为）。P0 既有埋点
+     * （LOGIN_FAILED/afterHandler→FORBIDDEN_ACCESS 等）不经此门控，历史行为不变。
+     *
+     * @return 合规开关是否开启（未注入时恒 false）
+     */
+    public boolean level2Enabled() {
+        return level2.getAsBoolean();
+    }
+
+    /**
      * H5：解析真实客户端 IP——仅当合规开启且 TCP 远端为可信代理（回环或命中
      * {@code web.tls.trustedProxies}）时才采信 {@code X-Forwarded-For} 并逐跳剥离；
      * 其余场景（合规关闭 / 远端不可信 / 无 XFF）一律直接返回远端地址。

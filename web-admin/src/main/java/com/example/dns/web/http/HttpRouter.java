@@ -462,8 +462,11 @@ public final class HttpRouter {
                     if (!effective.satisfies(need)) {
                         // H8：拦截器层资源面 403 就地留痕——既有 afterHandler（:484）只在
                         // 处理器正常返回后检查响应码，本分支提前 return 会绕过该钩子，
-                        // 导致 RBAC 越权探测无痕（P0 FORBIDDEN_ACCESS 语义缺口补齐）
-                        if (securityAudit != null) {
+                        // 导致 RBAC 越权探测无痕（P0 FORBIDDEN_ACCESS 语义缺口补齐）。
+                        // P1 全局约束：本留痕为 H8 新增埋点，受 level2 门控——
+                        // 关闭时静默（回归历史「拦截器 403 无痕」行为）；P0 afterHandler
+                        // 对 handler 内业务 403 的留痕不受影响
+                        if (securityAudit != null && securityAudit.level2Enabled()) {
                             securityAudit.onForbiddenAccess(securityAudit.clientIp(exchange),
                                     session.username(), String.valueOf(exchange.getRequestURI()));
                         }
@@ -474,8 +477,8 @@ public final class HttpRouter {
                         return;
                     }
                 } else if (!actual.satisfies(route.minRole())) {
-                    // 403 越权：拦截器层就地留痕（同上，提前 return 绕过 afterHandler）
-                    if (securityAudit != null) {
+                    // 403 越权：拦截器层就地留痕（同上；P1 全局约束——level2 门控，关闭静默）
+                    if (securityAudit != null && securityAudit.level2Enabled()) {
                         securityAudit.onForbiddenAccess(securityAudit.clientIp(exchange),
                                 session.username(), String.valueOf(exchange.getRequestURI()));
                     }

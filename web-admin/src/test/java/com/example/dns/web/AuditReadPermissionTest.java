@@ -320,4 +320,32 @@ class AuditReadPermissionTest {
                         "{\"permissions\":{\"audit\":\"READ\"}}", admin).statusCode(),
                 "合规关闭时 AUDIT 按普通面规则（VIEWER cap=READ），不得残留 H8 收敛");
     }
+
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    @DisplayName("全局约束：合规关时拦截器 403（minRole+资源面两分支）静默不留痕")
+    void level2OffInterceptorForbiddenNotAudited() throws Exception {
+        server.stop();
+        server = startServer(loadConfig(false));
+        baseUrl = "http://127.0.0.1:" + server.port();
+        String viewer = login(VIEWER_USER, VIEWER_PW);
+
+        // 分支一：minRole 403——VIEWER 访问 SUPER_ADMIN 专属路由（拦截器在 handler 前拒绝）
+        HttpResponse<String> clear = send("POST", "/api/v1/logs/audit/clear",
+                "{\"confirm\":true}", viewer);
+        assertEquals(403, clear.statusCode(), "关闭态 minRole 拒绝行为本身与历史一致");
+
+        // 分支二：res 资源面 403——VIEWER effective=READ < WRITE（PUT settings 挂 CONFIG 面）
+        HttpResponse<String> settings = send("PUT", "/api/v1/logs/settings",
+                "{\"logRetentionDays\":30}", viewer);
+        assertEquals(403, settings.statusCode(), "关闭态资源面拒绝行为本身与历史一致");
+
+        // P1 全局约束：H8 新增的拦截器就地留痕必须受 level2 门控——关闭态静默不落库
+        //（回归历史「拦截器 403 无痕」；P0 afterHandler 对 handler 内业务 403 的留痕不在此列）
+        persistence.auditLog().flushNow();
+        for (com.example.dns.storage.AuditLogRecord row : persistence.auditLog().recent(300)) {
+            assertFalse("FORBIDDEN_ACCESS".equals(row.action()),
+                    "合规关闭时拦截器 403 不得新增留痕（全局约束）: " + row.details());
+        }
+    }
 }
