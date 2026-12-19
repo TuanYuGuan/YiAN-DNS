@@ -242,10 +242,13 @@ public final class WebAdminServer implements AdminServer {
             router.enforcePasswordChange(true);
         }
         // 细粒度权限服务：读 sys_user_permissions 覆盖 + 角色默认回退（未启用多用户时为 null）
+        // H8：注入合规开关——开启时 AUDIT 面按特例矩阵判定（VIEWER 彻底失去审计读）
         com.example.dns.web.auth.PermissionService permissionService =
                 sqlitePersistence != null
                         ? new com.example.dns.web.auth.PermissionService(
-                                sqlitePersistence.userStore(), auditLog)
+                        sqlitePersistence.userStore(), auditLog,
+                        () -> configManager != null
+                                && configManager.current().compliance().level2Enabled())
                         : null;
 router.permissionService(permissionService);
         // 等保二级 Web 安全策略：每次请求读取当前配置快照（开关切换即时生效）。

@@ -460,6 +460,13 @@ public final class HttpRouter {
                     Permission effective = permissionService.effective(
                             session.username(), actual, route.resource());
                     if (!effective.satisfies(need)) {
+                        // H8：拦截器层资源面 403 就地留痕——既有 afterHandler（:484）只在
+                        // 处理器正常返回后检查响应码，本分支提前 return 会绕过该钩子，
+                        // 导致 RBAC 越权探测无痕（P0 FORBIDDEN_ACCESS 语义缺口补齐）
+                        if (securityAudit != null) {
+                            securityAudit.onForbiddenAccess(securityAudit.clientIp(exchange),
+                                    session.username(), String.valueOf(exchange.getRequestURI()));
+                        }
                         respondJson(exchange, 403, ApiError.of("FORBIDDEN",
                                 "无权访问 " + route.resource().label()
                                         + "（需 " + need.label() + "，当前 "
@@ -467,7 +474,11 @@ public final class HttpRouter {
                         return;
                     }
                 } else if (!actual.satisfies(route.minRole())) {
-                    // 403 越权：securityAudit.afterHandler 会在返回后记录 FORBIDDEN_ACCESS
+                    // 403 越权：拦截器层就地留痕（同上，提前 return 绕过 afterHandler）
+                    if (securityAudit != null) {
+                        securityAudit.onForbiddenAccess(securityAudit.clientIp(exchange),
+                                session.username(), String.valueOf(exchange.getRequestURI()));
+                    }
                     respondJson(exchange, 403, ApiError.of("FORBIDDEN",
                             "当前角色无权访问该接口"));
                     return;

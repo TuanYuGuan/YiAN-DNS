@@ -34,27 +34,41 @@ public final class PermissionService {
 
     private final UserStoreService store;
     private final AuditLogService auditLog;
+    /** H8：合规开关供应器（null 视为关闭 → AUDIT 面按普通面规则，历史行为）。 */
+    private final java.util.function.BooleanSupplier level2;
     /** username → (resource → permission) 覆盖缓存；权限变更时失效。 */
     private final ConcurrentHashMap<String, Map<String, Permission>> overrideCache =
             new ConcurrentHashMap<>();
 
     public PermissionService(UserStoreService store, AuditLogService auditLog) {
+        this(store, auditLog, null);
+    }
+
+    /**
+     * 注入合规开关（生产装配使用；H8 审计面专用权限判定）。
+     *
+     * @param level2 合规开关供应器（null 视为关闭 → AUDIT 面历史规则）
+     */
+    public PermissionService(UserStoreService store, AuditLogService auditLog,
+                             java.util.function.BooleanSupplier level2) {
         this.store = store;
         this.auditLog = auditLog;
+        this.level2 = level2 == null ? () -> false : level2;
     }
 
-    /** 某用户在某资源面的有效权限（角色默认回退 + 上限截断）。 */
+    /** 某用户在某资源面的有效权限（角色默认回退 + 上限截断；H8 带合规开关）。 */
     public Permission effective(String username, Role role, Resource resource) {
         Permission override = overrides(username).get(resource.key());
-        return PermissionPolicy.effective(role, resource, override);
+        return PermissionPolicy.effective(role, resource, override, level2.getAsBoolean());
     }
 
-    /** 某用户在全部资源面的有效权限（me 返回，供前端按钮控制）。 */
+    /** 某用户在全部资源面的有效权限（me 返回，供前端按钮控制；H8 带合规开关）。 */
     public Map<String, String> effectiveAll(String username, Role role) {
         Map<String, Permission> overrides = overrides(username);
         Map<String, String> out = new LinkedHashMap<>();
         for (Resource r : Resource.values()) {
-            out.put(r.key(), PermissionPolicy.effective(role, r, overrides.get(r.key())).name());
+            out.put(r.key(), PermissionPolicy.effective(role, r, overrides.get(r.key()),
+                    level2.getAsBoolean()).name());
         }
         return out;
     }
@@ -99,7 +113,7 @@ public final class PermissionService {
                 throw new IllegalArgumentException("非法权限档位: " + raw);
             }
             Permission permission = Permission.parse(raw);
-            Permission cap = PermissionPolicy.cap(role, resource);
+            Permission cap = PermissionPolicy.cap(role, resource, level2.getAsBoolean());
             if (permission.level() > cap.level()) {
                 throw new IllegalArgumentException("角色 " + role.name() + " 在 "
                         + resource.label() + " 的权限上限为 " + cap.label()

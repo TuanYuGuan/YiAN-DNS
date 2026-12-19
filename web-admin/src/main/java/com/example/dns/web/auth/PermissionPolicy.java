@@ -31,7 +31,24 @@ public final class PermissionPolicy {
 
     /** 角色对某资源面的权限上限（用户自定义不可超过）。 */
     public static Permission cap(Role role, Resource resource) {
+        return cap(role, resource, false);
+    }
+
+    /**
+     * 角色对某资源面的权限上限（用户自定义不可超过）。
+     * <p>H8：{@code level2=true} 时 {@link Resource#AUDIT} 为特例面——VIEWER cap=NONE
+     * （彻底失去审计读且不可被授予）、ADMIN cap=READ（超管可显式授予）、
+     * SUPER_ADMIN cap=READ（审计面无 WRITE 语义）。{@code level2=false} 时按普通面
+     * 规则回退，历史行为逐字节不变。</p>
+     */
+    public static Permission cap(Role role, Resource resource, boolean level2) {
         boolean systemOps = resource == Resource.SYSTEM_OPS;
+        if (level2 && resource == Resource.AUDIT) {
+            return switch (role == null ? Role.VIEWER : role) {
+                case SUPER_ADMIN, ADMIN -> Permission.READ;
+                case VIEWER -> Permission.NONE;
+            };
+        }
         return switch (role == null ? Role.VIEWER : role) {
             case SUPER_ADMIN -> systemOps ? Permission.EXECUTE : Permission.WRITE;
             case ADMIN -> systemOps ? Permission.EXECUTE : Permission.WRITE;
@@ -41,7 +58,23 @@ public final class PermissionPolicy {
 
     /** 角色对某资源面的默认权限（用户未自定义时的回退）。 */
     public static Permission defaultOf(Role role, Resource resource) {
+        return defaultOf(role, resource, false);
+    }
+
+    /**
+     * 角色对某资源面的默认权限（用户未自定义时的回退）。
+     * <p>H8：{@code level2=true} 时 AUDIT 面 SUPER_ADMIN=READ、ADMIN=NONE、VIEWER=NONE
+     * （审计数据专用访问控制：默认拒绝，须超管显式授予）；{@code level2=false} 时按
+     * 普通面规则（VIEWER=READ），合规关闭完全回归历史。</p>
+     */
+    public static Permission defaultOf(Role role, Resource resource, boolean level2) {
         boolean systemOps = resource == Resource.SYSTEM_OPS;
+        if (level2 && resource == Resource.AUDIT) {
+            return switch (role == null ? Role.VIEWER : role) {
+                case SUPER_ADMIN -> Permission.READ;
+                case ADMIN, VIEWER -> Permission.NONE;
+            };
+        }
         return switch (role == null ? Role.VIEWER : role) {
             case SUPER_ADMIN -> systemOps ? Permission.EXECUTE : Permission.WRITE;
             case ADMIN -> {
@@ -66,8 +99,14 @@ public final class PermissionPolicy {
      * @return 生效档位（保证 ≤ cap，红线3）
      */
     public static Permission effective(Role role, Resource resource, Permission override) {
-        Permission cap = cap(role, resource);
-        Permission chosen = override != null ? override : defaultOf(role, resource);
+        return effective(role, resource, override, false);
+    }
+
+    /** H8 重载：带合规开关的有效权限判定（AUDIT 面特例仅开关开启时生效）。 */
+    public static Permission effective(Role role, Resource resource, Permission override,
+                                       boolean level2) {
+        Permission cap = cap(role, resource, level2);
+        Permission chosen = override != null ? override : defaultOf(role, resource, level2);
         return chosen.level() > cap.level() ? cap : chosen;
     }
 }

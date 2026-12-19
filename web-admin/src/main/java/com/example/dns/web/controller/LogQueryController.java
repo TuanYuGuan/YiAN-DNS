@@ -148,12 +148,25 @@ public final class LogQueryController {
         // P0-5 审计防删改：链校验（只读）+ 高危清空。
         // B3 权限提升：清空从 MAINTENANCE 面收敛为 SUPER_ADMIN 专属路由
         // （不带 resource 面 → 不接受细粒度覆盖降权，ADMIN 默认 403）
-        router.res("GET", "/api/v1/logs/audit/verify", Resource.MAINTENANCE, this::verifyAuditChain);
-        // B6-3：DB↔append-only 文件对账（防「有 DB 写权限者重算整链」绕过 verifyChain）
-        router.res("GET", "/api/v1/logs/audit/reconcile", Resource.MAINTENANCE,
+        // H8：审计读取三端点（分页/链校验/对账）从 VIEWER 通道与 MAINTENANCE 面
+        // 收敛到 AUDIT 专用面——精确路由优先于 template，type=audit 的 URL
+        // 不再走 VIEWER；合规开时 VIEWER cap=NONE 彻底失去，合规关按普通面规则回归
+        router.res("GET", "/api/v1/logs/audit", Resource.AUDIT, this::listAudit);
+        router.res("GET", "/api/v1/logs/audit/verify", Resource.AUDIT, this::verifyAuditChain);
+        router.res("GET", "/api/v1/logs/audit/reconcile", Resource.AUDIT,
                 this::reconcileAuditTrail);
         router.superAdmin("POST", "/api/v1/logs/audit/clear", this::clearAuditLogs);
         router.template("GET", "/api/v1/logs/{type}", this::list);
+    }
+
+    /**
+     * H8：审计日志分页读取（{@code GET /api/v1/logs/audit} 精确路由，挂 AUDIT 专用面）。
+     * 类型由路径确定（template 的 {type} 注入不适用于精确路由），复用 {@link #list} 逻辑。
+     */
+    private void listAudit(HttpExchange exchange, Map<String, String> query) throws Exception {
+        Map<String, String> merged = new LinkedHashMap<>(query);
+        merged.put("type", TYPE_AUDIT);
+        list(exchange, merged);
     }
 
     /**

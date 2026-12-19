@@ -41,7 +41,17 @@ public enum Resource {
     LICENSE("license", "授权管理"),
 
     /** 系统操作：重启/关闭（独立高危位 EXECUTE，默认仅 SUPER_ADMIN）。 */
-    SYSTEM_OPS("systemOps", "系统操作");
+    SYSTEM_OPS("systemOps", "系统操作"),
+
+    /**
+     * 审计日志（H8）：审计数据专用访问面——合规开启时收敛 audit 读取端点
+     * （/api/v1/logs/audit、audit/verify、audit/reconcile）到本面；
+     * VIEWER default=NONE 且 cap=NONE（彻底失去、不可自授），ADMIN 可被超管
+     * 显式授予 READ，SUPER_ADMIN 角色默认 READ（审计面无 WRITE 语义，
+     * 高危清空仍走 SUPER_ADMIN 专属路由 + B3 双人审批，不经本面）。
+     * 合规关闭时本面按普通面规则回退（VIEWER READ），历史行为逐字节不变。
+     */
+    AUDIT("audit", "审计日志");
 
     private final String key;
     private final String label;

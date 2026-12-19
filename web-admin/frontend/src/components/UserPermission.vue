@@ -251,7 +251,8 @@ const RESOURCES = [
   { key: 'config', label: '配置管理' },
   { key: 'aiEngine', label: 'AI Engine' },
   { key: 'maintenance', label: '维护清理' },
-  { key: 'license', label: '授权管理' }
+  { key: 'license', label: '授权管理' },
+  { key: 'audit', label: '审计日志' }
 ]
 const permVisible = ref(false)
 const permSaving = ref(false)
