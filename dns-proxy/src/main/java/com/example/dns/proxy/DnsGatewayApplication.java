@@ -219,6 +219,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private com.example.dns.proxy.dga.AiAllowlistUpdater aiAllowlistUpdater;
     /** AI 疑似威胁云端众包上报器（filter.aiReportEnabled，默认关；有界队列异步批报）。 */
     private com.example.dns.proxy.dga.AiThreatReporter aiThreatReporter;
+    /** P1-13 运维告警检测引擎（解析异常/上游失败/SOA 到期；后台虚拟线程旁路，仅合规开启时检测）。 */
+    private com.example.dns.proxy.alerts.OperationsAlertService operationsAlertService;
 
     /** 上报门槛未满足的最近一次原因（相同原因不重复 WARN，原因变化即再告警）。 */
     private String aiReportGateReason;
@@ -471,6 +473,19 @@ public final class DnsGatewayApplication implements AutoCloseable {
             // 12. Web 管理面：独立端口独立线程池，enabled=false 时不启动
             initWebAdmin(config);
 
+            // 12.5 P1-13 运维告警检测引擎：后台虚拟线程周期检测三类异常信号
+            //     （解析异常/上游失败/SOA 到期），数据全部来自既有无锁读面——
+            //     查询主链路零侵入；level2=false 时每轮直接短路（不检测/不上报/
+            //     不建基线，热开关安全），告警留痕走 AuditLogService 既有异步链
+            if (metrics instanceof InMemoryMetricsRegistry alertRegistry) {
+                operationsAlertService = new com.example.dns.proxy.alerts
+                        .OperationsAlertService(alertRegistry, performanceMetrics,
+                        zoneManager,
+                        sqliteStorage == null ? null : sqliteStorage.auditLog(),
+                        () -> configManager.current().compliance().level2Enabled());
+                operationsAlertService.start();
+            }
+
             started.set(true);
             printBanner(config);
             // 运行日志：记录一次启动轨迹（监听端口 + Zone 热更新状态）
@@ -543,6 +558,15 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 System.err.println("[WARN] 关闭 AI 威胁上报器失败: " + e.getMessage());
             }
             aiThreatReporter = null;
+        }
+        // 逆序关闭：告警检测引擎（12.5 启动）先于 Web 管理面停止
+        if (operationsAlertService != null) {
+            try {
+                operationsAlertService.close();
+            } catch (RuntimeException ignored) {
+                // 后台线程停止失败不影响其余回滚
+            }
+            operationsAlertService = null;
         }
         if (webAdmin != null) {
             try {
