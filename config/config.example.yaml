@@ -36,6 +36,9 @@ server:
     keyFile: TLS/privkey.pem      # PEM 私钥（PKCS#8 或 PKCS#1；DoQ 仅支持 RSA）
     minVersion: TLSv1.3           # DoT/DoH 最低 TLS 版本：默认 TLSv1.3；老客户端过渡可降为 TLSv1.2
                                   # （仅 TLSv1.2/1.3，不支持 TLSv1/TLSv1.1；DoQ 固定 TLSv1.3 不受此影响）
+    # trustedProxies: []          # 可信反代源 CIDR 白名单（如 ["10.0.0.0/8"]）：等保合规开启时
+                                  # 管理面 XFF 真实客户端 IP 逐跳剥离与 XFP 信任链均以此为据
+                                  # （回环恒可信无需列出；详见 README H5/B2 段落）
 
   dot:                      # DNS over TLS（RFC 7858）
     enabled: true           # 等保二级加密 DNS 基线：默认启用（P1-10）。启用前必须先备好
