@@ -146,7 +146,7 @@ public final class AuthController {
     }
 
     private void login(HttpExchange exchange, Map<String, String> query) throws Exception {
-        String clientIp = SecurityAuditFilter.clientIpOf(exchange);
+        String clientIp = resolveClientIp(exchange);
         boolean level2 = level2Supplier.getAsBoolean();
         // 历史策略：同 IP 窗口内失败超限直接 429，绝不再执行密码校验（读 body 之前拦截）
         if (!level2 && !legacyIpLimiter.tryAcquire(clientIp)) {
@@ -203,6 +203,17 @@ public final class AuthController {
         HttpRouter.respondJson(exchange, 200,
                 new LoginResponse(session.token(), session.username(), session.expiresAtEpochMs(),
                         session.role(), session.passwordChangeRequired()));
+    }
+
+    /**
+     * H5：解析真实客户端 IP——经 {@link SecurityAuditFilter#clientIp}（合规开启且远端为
+     * 可信代理时逐跳剥离 XFF，否则/未注入过滤器时=远端地址），审计与双频控（IP 维度 +
+     * (username, ip) 账号维度）统一使用解析结果。合规关闭时不解析 XFF（历史行为）。
+     */
+    private String resolveClientIp(HttpExchange exchange) {
+        return securityAudit != null
+                ? securityAudit.clientIp(exchange)
+                : SecurityAuditFilter.clientIpOf(exchange);
     }
 
     /** 429 统一响应：审计留痕 + 动态 Retry-After 头（60 / 300）+ 统一错误体（不泄露锁定维度）。 */
@@ -266,7 +277,7 @@ public final class AuthController {
         // complianceLimiter（统一认证失败预算，防「登录限死后转改密继续猜」绕过）；
         // 仅 429 桶级冷却，不锁账号、不吊销会话。合规关闭时整段不进入（历史行为）。
         boolean level2 = level2Supplier.getAsBoolean();
-        String clientIp = SecurityAuditFilter.clientIpOf(exchange);
+        String clientIp = resolveClientIp(exchange);
         if (level2 && !complianceLimiter.tryAcquire(username, clientIp)) {
             blockWith429(exchange, securityAudit, clientIp, username, complianceLimiter,
                     "改密失败次数超过账号/IP 频控阈值（password-change）");

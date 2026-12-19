@@ -224,10 +224,17 @@ public final class WebAdminServer implements AdminServer {
         final boolean builtInHttpsListener = builtInHttps;
         server.setExecutor(executor);
         // 安全事件审计过滤器：401（登录失败）/403（越权探测）/防刷告警写入审计 VIP 通道；
-        // 未启用持久化时为 null，全部埋点退化为无操作
+        // 未启用持久化时为 null，全部埋点退化为无操作。
+        // H5：注入合规开关与可信反代白名单（复用 web.tls.trustedProxies）——
+        // 合规开启时 clientIp 解析 XFF 真实客户端 IP，关闭时直接 remote（历史行为）
         final com.example.dns.web.auth.SecurityAuditFilter securityAudit =
                 auditLog == null ? null
-                        : new com.example.dns.web.auth.SecurityAuditFilter(auditLog, auth);
+                        : new com.example.dns.web.auth.SecurityAuditFilter(auditLog, auth,
+                        () -> configManager != null
+                                && configManager.current().compliance().level2Enabled(),
+                        () -> configManager == null
+                                ? List.of()
+                                : configManager.current().web().tls().trustedProxies());
         HttpRouter router = securityAudit == null
                 ? new HttpRouter(auth)
                 : new HttpRouter(auth, true, securityAudit);

@@ -854,9 +854,16 @@ public final class LogQueryController {
         return session == null ? "anonymous" : session.username();
     }
 
-    /** 管理面客户端 IP（配置修改审计列 client_ip 使用）。 */
-    static String remoteIp(HttpExchange exchange) {
-        return exchange.getRemoteAddress() == null
+    /**
+     * H5：管理面客户端 IP——经 {@link com.example.dns.web.auth.SecurityAuditFilter#clientIp}
+     * 解析（合规开启且远端为可信代理时逐跳剥离 XFF）；未注入过滤器时直接取远端地址。
+     * 合规关闭时不解析 XFF（历史行为）。
+     */
+    private String remoteIp(HttpExchange exchange) {
+        if (securityAudit != null) {
+            return securityAudit.clientIp(exchange);
+        }
+        return exchange.getRemoteAddress() == null || exchange.getRemoteAddress().getAddress() == null
                 ? "" : exchange.getRemoteAddress().getAddress().getHostAddress();
     }
 

@@ -272,7 +272,7 @@ public final class DdnsController {
         if (auditLog == null) {
             return;
         }
-        String clientIp = SecurityAuditFilter.clientIpOf(exchange);
+        String clientIp = auditClientIp(exchange);
         String authTag = principal.bearer()
                 ? ", Auth: Bearer, Token: " + principal.tokenName()
                 : ", Auth: Basic(过渡)";
@@ -318,15 +318,29 @@ public final class DdnsController {
     }
 
     /**
-     * 解析目标 IP：显式 {@code ip} 参数优先；缺省时取 {@code X-Forwarded-For}
-     * 首段，再取 TCP 远端地址。只接受 IP 字面量，绝不触发 DNS 解析。
+     * 解析目标 IP：显式 {@code ip} 参数优先；缺省时——
+     * <ul>
+     *   <li><b>合规开启（H5）</b>：与管理面统一，经可信代理判定后逐跳剥离
+     *       {@code X-Forwarded-For}（不可信来源的 XFF 一律忽略，回退远端地址）；</li>
+     *   <li><b>合规关闭</b>：保持历史行为——无条件取 XFF 首段，再回退 TCP 远端地址。</li>
+     * </ul>
+     * 只接受 IP 字面量，绝不触发 DNS 解析。
      *
      * @return 解析结果；无法确定合法 IP 时为 null
      */
-    private static IpAddress resolveIp(HttpExchange exchange, String explicit) {
+    private IpAddress resolveIp(HttpExchange exchange, String explicit) {
         if (explicit != null && !explicit.isBlank()) {
             return IpAddress.parseLiteral(explicit);
         }
+        if (configManager.current().compliance().level2Enabled()) {
+            // H5（合规开）：可信才采信（红线6），与管理面 clientIp 同一解析核心
+            String resolved = securityAudit != null
+                    ? securityAudit.clientIp(exchange)
+                    : remoteLiteralHost(exchange);
+            IpAddress parsed = IpAddress.parseLiteral(resolved);
+            return parsed != null ? parsed : remoteLiteral(exchange);
+        }
+        // 合规关：历史行为逐字节保留（红线2）——无条件 XFF 首段
         String forwarded = exchange.getRequestHeaders().getFirst("X-Forwarded-For");
         if (forwarded != null && !forwarded.isBlank()) {
             IpAddress parsed = IpAddress.parseLiteral(forwarded.split(",")[0].trim());
@@ -334,10 +348,32 @@ public final class DdnsController {
                 return parsed;
             }
         }
+        return remoteLiteral(exchange);
+    }
+
+    /** 远端地址字面量（XFF 不可用时的回退；null=无法确定）。 */
+    private static IpAddress remoteLiteral(HttpExchange exchange) {
         InetSocketAddress remote = exchange.getRemoteAddress();
         return remote == null || remote.getAddress() == null
-                ? null
-                : IpAddress.parseLiteral(remote.getAddress().getHostAddress());
+                ? null : IpAddress.parseLiteral(remote.getAddress().getHostAddress());
+    }
+
+    /** 远端地址字符串（空串=无法确定）。 */
+    private static String remoteLiteralHost(HttpExchange exchange) {
+        InetSocketAddress remote = exchange.getRemoteAddress();
+        return remote == null || remote.getAddress() == null
+                ? "" : remote.getAddress().getHostAddress();
+    }
+
+    /**
+     * H5：DDNS 审计来源 IP——合规开启时经可信代理解析 XFF 真实客户端；
+     * 合规关闭时直接取远端地址（历史行为，审计列不解析 XFF）。
+     */
+    private String auditClientIp(HttpExchange exchange) {
+        if (configManager.current().compliance().level2Enabled() && securityAudit != null) {
+            return securityAudit.clientIp(exchange);
+        }
+        return SecurityAuditFilter.clientIpOf(exchange);
     }
 
     /** 鉴权成功主体：审计 user 字段与 details 后缀的来源。 */
@@ -450,10 +486,9 @@ public final class DdnsController {
         return null;
     }
 
-    /** 审计用远端地址（DDNS_BASIC_DISABLED 记录来源 IP）。 */
-    private static String remoteAddress(HttpExchange exchange) {
-        return exchange.getRemoteAddress() == null || exchange.getRemoteAddress().getAddress() == null
-                ? "" : exchange.getRemoteAddress().getAddress().getHostAddress();
+    /** 审计用来源地址（DDNS_BASIC_DISABLED 记录来源 IP）：合规开经可信代理解析 XFF（H5）。 */
+    private String remoteAddress(HttpExchange exchange) {
+        return auditClientIp(exchange);
     }
 
     /**

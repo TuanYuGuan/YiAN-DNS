@@ -74,14 +74,139 @@ public final class SecurityAuditFilter {
     private final AuthService auth;
     /** IP → 失败滑动窗口。 */
     private final ConcurrentHashMap<String, FailureWindow> failuresByIp = new ConcurrentHashMap<>();
+    /** 等保二级开关供应器（H5：仅开启时解析 XFF；null 视为关闭 → 直接 remote，历史行为）。 */
+    private final java.util.function.BooleanSupplier level2;
+    /** 可信反代源 CIDR 白名单供应器（复用 B2 的 web.tls.trustedProxies；null 视为空=仅回环）。 */
+    private final java.util.function.Supplier<java.util.List<String>> trustedProxies;
 
     /**
      * @param auditLog 审计 VIP 通道；null 时过滤器退化为无操作（未启用持久化）
      * @param auth     认证服务（用于从 Bearer 令牌反解用户名）；可为 null
      */
     public SecurityAuditFilter(AuditLogService auditLog, AuthService auth) {
+        this(auditLog, auth, null, null);
+    }
+
+    /**
+     * 注入合规开关与可信反代白名单（生产装配使用；H5 XFF 真实客户端 IP 解析）。
+     *
+     * @param level2         合规开关供应器（null 视为关闭 → 不解析 XFF，历史行为）
+     * @param trustedProxies 可信反代源 CIDR 白名单供应器（null 视为空 = 仅回环可信）
+     */
+    public SecurityAuditFilter(AuditLogService auditLog, AuthService auth,
+                               java.util.function.BooleanSupplier level2,
+                               java.util.function.Supplier<java.util.List<String>> trustedProxies) {
         this.auditLog = auditLog;
         this.auth = auth;
+        this.level2 = level2 == null ? () -> false : level2;
+        this.trustedProxies = trustedProxies == null ? java.util.List::of : trustedProxies;
+    }
+
+    /**
+     * H5：解析真实客户端 IP——仅当合规开启且 TCP 远端为可信代理（回环或命中
+     * {@code web.tls.trustedProxies}）时才采信 {@code X-Forwarded-For} 并逐跳剥离；
+     * 其余场景（合规关闭 / 远端不可信 / 无 XFF）一律直接返回远端地址。
+     * <p><b>安全边界（红线）</b>：不可信来源的 XFF 头整体忽略——攻击者直连伪造
+     * XFF 不会污染审计/限流/锁定；合规关闭时不进入解析，历史行为逐字节不变。</p>
+     * <p>性能：管理面每请求一次，纯字符串操作 + 字面量校验，零 DNS、零 IO。</p>
+     *
+     * @param exchange 当前请求
+     * @return 真实客户端 IP（远端地址字面量；无法确定时空串，由审计归一化）
+     */
+    public String clientIp(HttpExchange exchange) {
+        java.net.InetSocketAddress remote = exchange.getRemoteAddress();
+        java.net.InetAddress address = remote == null ? null : remote.getAddress();
+        String remoteHost = address == null ? "" : address.getHostAddress();
+        if (!level2.getAsBoolean()) {
+            return remoteHost; // 合规关闭：直接 remote，不解析 XFF（历史行为）
+        }
+        java.util.List<String> forwarded = exchange.getRequestHeaders().get("X-Forwarded-For");
+        if (forwarded == null || forwarded.isEmpty()) {
+            return remoteHost;
+        }
+        if (!isTrustedHost(remoteHost, address, trustedProxies.get())) {
+            return remoteHost; // 不可信来源的 XFF 一律忽略（红线 6）
+        }
+        java.util.List<String> segments = new java.util.ArrayList<>();
+        for (String header : forwarded) {
+            if (header == null || header.isBlank()) {
+                continue;
+            }
+            for (String part : header.split(",")) {
+                segments.add(part.trim());
+            }
+        }
+        return resolveClientIp(remoteHost, segments, trustedProxies.get());
+    }
+
+    /**
+     * H5 逐跳剥离纯函数（可独立单测）：从右往左跳过可信代理（回环或命中 CIDR 白名单），
+     * 第一个不可信地址即真实客户端；段非法（非 IP 字面量）立即停止左移并退回已确认
+     * 候选——宁可失真记远端也不采信垃圾段；全链可信时返回最左可信段。
+     *
+     * @param remoteHost   远端地址（候选初始值）
+     * @param xffSegments  已按逗号拆分并 trim 的 XFF 段（按原始顺序，左→右）
+     * @param trustedCidrs 可信代理 CIDR 白名单（可为 null/空 = 仅回环）
+     * @return 解析后的客户端 IP
+     */
+    static String resolveClientIp(String remoteHost, java.util.List<String> xffSegments,
+                                  java.util.List<String> trustedCidrs) {
+        String candidate = remoteHost;
+        for (int i = xffSegments.size() - 1; i >= 0; i--) {
+            String segment = xffSegments.get(i);
+            if (segment == null || segment.isEmpty()) {
+                continue; // 尾逗号/空段跳过
+            }
+            if (com.example.dns.zone.IpAddress.parseLiteral(segment) == null) {
+                return candidate; // 非法段：停止左移，不采信更左侧内容
+            }
+            if (isTrustedHost(segment, null, trustedCidrs)) {
+                candidate = segment; // 可信代理（回环/CIDR）：跳过并推进候选
+                continue;
+            }
+            return segment; // 第一个不可信地址 = 真实客户端
+        }
+        return candidate;
+    }
+
+    /**
+     * 远端/段是否可信代理源：回环恒可信（与 B2 {@code HttpRouter.isTrustedProxySource}
+     * 同口径）+ 命中 {@code web.tls.trustedProxies} CIDR 白名单（非法条目防御性跳过）。
+     *
+     * @param host    待判定地址字面量
+     * @param address 远端 InetAddress（可为 null；段判定时传 null，仅用 host 字面量）
+     * @param cidrs   可信代理 CIDR 白名单（可为 null/空 = 仅回环）
+     */
+    static boolean isTrustedHost(String host, java.net.InetAddress address,
+                                 java.util.List<String> cidrs) {
+        if (host == null || host.isEmpty()) {
+            return false;
+        }
+        if (address != null && address.isLoopbackAddress()) {
+            return true;
+        }
+        if (host.startsWith("127.") || "::1".equals(host)
+                || "0:0:0:0:0:0:0:1".equals(host)) {
+            return true;
+        }
+        if (cidrs == null || cidrs.isEmpty()) {
+            return false;
+        }
+        String normalized = host;
+        int scope = normalized.indexOf('%');
+        if (scope >= 0) {
+            normalized = normalized.substring(0, scope); // IPv6 scope 后缀不参与匹配
+        }
+        for (String cidr : cidrs) {
+            try {
+                if (com.example.dns.filter.client.ClientMatcher.of(cidr).matches(normalized)) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+                // 配置期 ConfigValidator 已拒绝非法 CIDR；此处仅防御运行时脏数据
+            }
+        }
+        return false;
     }
 
     /**
@@ -109,7 +234,7 @@ public final class SecurityAuditFilter {
      * @param detail   失败原因
      */
     public void onLoginFailed(HttpExchange exchange, String username, String detail) {
-        onLoginFailed(clientIpOf(exchange), username, detail);
+        onLoginFailed(clientIp(exchange), username, detail);
     }
 
     /**
@@ -157,7 +282,7 @@ public final class SecurityAuditFilter {
         if (auditLog == null) {
             return;
         }
-        String clientIp = clientIpOf(exchange);
+        String clientIp = clientIp(exchange);
         auditLog.record(username, clientIp, ACTION_PASSWORD_CHANGE_FAILED, "auth",
                 detail == null ? "" : detail);
         trackBruteForce(clientIp, username);
@@ -178,7 +303,7 @@ public final class SecurityAuditFilter {
         if (auditLog == null) {
             return;
         }
-        auditLog.record(username, clientIpOf(exchange), ACTION_POLICY_REJECTED, "web",
+        auditLog.record(username, clientIp(exchange), ACTION_POLICY_REJECTED, "web",
                 (code == null ? "" : code) + (detail == null || detail.isEmpty()
                         ? "" : ": " + detail));
     }
@@ -198,7 +323,7 @@ public final class SecurityAuditFilter {
         if (auditLog == null) {
             return;
         }
-        auditLog.record(resolveUsername(exchange), clientIpOf(exchange),
+        auditLog.record(resolveUsername(exchange), clientIp(exchange),
                 ACTION_TLS_POLICY_REJECTED, "web",
                 (code == null ? "" : code) + (detail == null || detail.isEmpty()
                         ? "" : ": " + detail));
@@ -214,7 +339,7 @@ public final class SecurityAuditFilter {
     public void afterHandler(HttpExchange exchange) {
         try {
             if (exchange.getResponseCode() == 403) {
-                onForbiddenAccess(clientIpOf(exchange), resolveUsername(exchange),
+                onForbiddenAccess(clientIp(exchange), resolveUsername(exchange),
                         String.valueOf(exchange.getRequestURI()));
             }
         } catch (RuntimeException ignored) {
