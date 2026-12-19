@@ -41,10 +41,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * P1-13 / P1-9：运维告警能力（解析异常 / 上游失败 / SOA 到期，仅 level2=true 生效）。
+ * P1-13 / P1-9：运维告警能力（解析异常 / 上游失败 / SOA 到期 / 限速洪泛，仅 level2=true 生效）。
  * <ol>
- *   <li>三类触发均以既有只读指标为源（PerformanceMetrics 三口径、upstream 计数器差分、
- *       ZoneSnapshot SOA rdata + 文件 mtime）；</li>
+ *   <li>四类触发均以既有只读指标为源（PerformanceMetrics 三口径、upstream 计数器差分、
+ *       ZoneSnapshot SOA rdata + 文件 mtime、rate_limited/total 计数差分）；</li>
  *   <li>键级冷却去重（时钟前进重触发、回拨 fail-closed 不重复）；</li>
  *   <li>留痕双通道：审计 OPERATIONS_ALERT（Type: details 区分）+ dns.alert.triggered{type}；</li>
  *   <li>合规关闭：不检测/不上报/不建基线（关闭期间计数器/审计零变化）；</li>
@@ -164,10 +164,26 @@ class OperationsAlertTest {
     }
 
     private List<AuditLogRecord> alerts() throws Exception {
-        persistence.auditLog().flushNow();
-        return persistence.auditLog().recent(300).stream()
-                .filter(r -> OperationsAlertService.ALERT_ACTION.equals(r.action()))
-                .toList();
+        // 可见性轮询（P1-13 Javadoc 契约「同步可见性由 flushNow/轮询测试处理」）：
+        // flushNow 与后台 drainLoop 的 poll→writeBatch 提交存在竞态窗口（条目已被
+        // poll 拿走但尚未落库时，单次 flushNow+立即读会读到未提交状态）——
+        // 连续两轮读到相同列表即视为提交稳定；空列表两轮皆空同样快速收敛。
+        List<AuditLogRecord> previous = null;
+        long deadline = System.currentTimeMillis() + 2_000L;
+        while (true) {
+            persistence.auditLog().flushNow();
+            List<AuditLogRecord> rows = persistence.auditLog().recent(300).stream()
+                    .filter(r -> OperationsAlertService.ALERT_ACTION.equals(r.action()))
+                    .toList();
+            if (previous != null && rows.equals(previous)) {
+                return rows;
+            }
+            previous = rows;
+            if (System.currentTimeMillis() >= deadline) {
+                return rows;   // 2s 兜底（正常 1~2 轮即收敛）
+            }
+            Thread.sleep(20);
+        }
     }
 
     private long alertCounter(String type) {
@@ -327,16 +343,20 @@ class OperationsAlertTest {
         level2.set(false);
         triggerResolutionAnomaly();                      // 指标已满足触发条件
         bump("1.1.1.1:53", 200, 100);
+        bumpRateLimit(200, 400);                         // 关闭期计数注入：验证第 4 检测器同样不读不建档
         service.runOnce();
         service.runOnce();                               // 若关闭期建了基线，热开首轮即会误报
         assertEquals(0, alerts().size(), "关闭期不得产生任何 OPERATIONS_ALERT");
         assertEquals(0, alertCounter("resolution-anomaly"));
         assertEquals(0, alertCounter("upstream-failure"));
+        assertEquals(0, alertCounter("rate-limit-flood"));
         level2.set(true);
-        service.runOnce();   // 开启首轮（上游基线建档轮；解析异常无冷却可报）
+        service.runOnce();   // 开启首轮（上游/限速基线建档轮；解析异常无冷却可报）
         assertTrue(alerts().stream().anyMatch(r ->
                         r.details().contains("Type: resolution-anomaly")),
                 "热开合规后必须恢复检测");
+        assertEquals(0, alertCounter("rate-limit-flood"),
+                "热开首轮仅建档（基线=关闭期累计值），不得触发限速告警");
     }
 
     // ===================== ⑥ 审计通道缺位降级 =====================
@@ -379,5 +399,47 @@ class OperationsAlertTest {
         service.runOnce();
         assertEquals(0, alerts().size(),
                 "空载与低样本都必须静默（防启动期/夜间误风暴）");
+    }
+
+    // ===================== ⑦ 限速洪泛（P1-15 第 4 检测器） =====================
+
+    @Test
+    @Timeout(value = 60, unit = java.util.concurrent.TimeUnit.SECONDS)
+    @DisplayName("限速洪泛：首轮建档不报；低样本/低比值不误报；三阈值达标触发")
+    void rateLimitFloodDeltaAlerts() throws Exception {
+        wirePersistence();
+        wireService(persistence.auditLog());
+        // 首轮：绝对值已达阈值也只建档（重启不误报）
+        bumpRateLimit(150, 300);
+        service.runOnce();
+        assertEquals(0, alerts().size(), "首轮只建档不得触发");
+        // 负例①：差分低于最小拒绝量 100（total 亦低于 200）
+        bumpRateLimit(50, 100);
+        service.runOnce();
+        assertEquals(0, alerts().size(), "低样本差分不得触发");
+        // 负例②：比值不足（100/10000 = 1% < 25%，正常高流量稀释）
+        bumpRateLimit(100, 10_000);
+        service.runOnce();
+        assertEquals(0, alerts().size(), "比值低于阈值不得触发");
+        // 正例：差分 150/300 → 比值 50%，双样本量达标
+        bumpRateLimit(150, 300);
+        service.runOnce();
+        List<AuditLogRecord> fired = alerts();
+        assertEquals(1, fired.size(), "三阈值同时达标必须触发: " + describe(fired));
+        AuditLogRecord alert = fired.get(0);
+        assertEquals("global", alert.target(), "限速拒绝为全局判定");
+        assertTrue(alert.details().contains("Type: rate-limit-flood"), alert.details());
+        assertTrue(alert.details().contains("DeltaRateLimited: 150"), alert.details());
+        assertTrue(alert.details().contains("DeltaTotal: 300"), alert.details());
+        assertEquals(1, alertCounter("rate-limit-flood"));
+    }
+
+    private void bumpRateLimit(long rateLimited, long total) {
+        for (int i = 0; i < rateLimited; i++) {
+            registry.incrementCounter("dns.query.rate_limited");
+        }
+        for (int i = 0; i < total; i++) {
+            registry.incrementCounter("dns.query.total");
+        }
     }
 }

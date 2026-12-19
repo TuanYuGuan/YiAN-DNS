@@ -61,6 +61,8 @@ public final class UdpDnsProxyServer implements DnsProxyServer {
     private final PredictiveVirtualThreadGuard guard;
     /** UDP 数据面闸门拒绝累计计数（无锁，热路径只递增）。 */
     private final AtomicLong rejectedQueries = new AtomicLong();
+    /** P1-15 按源 IP 令牌桶限速器（null=不启用，兼容旧装配/测试）。 */
+    private volatile com.example.dns.proxy.concurrent.PerIpRateLimiter rateLimiter;
     private volatile boolean running;
     private DatagramSocket socket;
     private Thread acceptThread;
@@ -77,6 +79,14 @@ public final class UdpDnsProxyServer implements DnsProxyServer {
         this.bindAddress = bindAddress;
         this.handler = handler;
         this.guard = guard;
+    }
+
+    /**
+     * P1-15：注入按源 IP 限速器（构造签名不变，既有测试零适配；null=不启用）。
+     * 判定发生在 acceptLoop、泰勒闸门 tryAcquire 之前——两者互不读写对方状态。
+     */
+    public void setRateLimiter(com.example.dns.proxy.concurrent.PerIpRateLimiter limiter) {
+        this.rateLimiter = limiter;
     }
 
     /**
@@ -128,6 +138,14 @@ public final class UdpDnsProxyServer implements DnsProxyServer {
             byte[] payload = Arrays.copyOfRange(
                     packet.getData(), packet.getOffset(), packet.getOffset() + packet.getLength());
             InetSocketAddress client = (InetSocketAddress) packet.getSocketAddress();
+            // P1-15 按源 IP 令牌桶准入（判定在泰勒闸门之前、互不写入对方状态）：
+            // O(1) 无锁无分配；拒绝=复用既有 rejectWithServfail 快速失败（不建虚拟
+            // 线程、不进流水线、固定小包回写不放大上游），计数 dns.query.rate_limited
+            com.example.dns.proxy.concurrent.PerIpRateLimiter limiter = this.rateLimiter;
+            if (limiter != null && !limiter.tryAcquire(client)) {
+                rejectWithServfail(payload, client);
+                continue;
+            }
             if (guard != null) {
                 try {
                     // 关键顺序：tryAcquire 成功后才由 Guard 创建虚拟线程。

@@ -29,13 +29,14 @@ import java.util.function.BooleanSupplier;
 
 
 /**
- * P1-13 / P1-9 运维告警检测引擎（解析异常 / 上游失败 / SOA 到期）。
+ * P1-13 / P1-9 运维告警检测引擎（解析异常 / 上游失败 / SOA 到期）；
+ * P1-15 增补第 4 类检测：限速洪泛（UDP 出口 rate_limited 计数差分）。
  *
  * <p><b>开关口径（P1 全局约束）</b>：仅 {@code compliance.level2Enabled=true} 时检测——
  * {@link #runOnce()} 首行短路，关闭态不检测、不建基线、不上报、不留痕（逐字节回归历史）；
  * 支持运行期热开关。后台单虚拟线程周期驱动（默认 60s），测试直接调用 {@link #runOnce()}。</p>
  *
- * <p><b>主链路零侵入</b>：三类检测的数据源全部为既有无锁读——
+ * <p><b>主链路零侵入</b>：四类检测的数据源全部为既有无锁读——
  * {@link PerformanceMetrics#snapshot()}（volatile 滑窗快照）、
  * {@link InMemoryMetricsRegistry}（LongAdder 计数器）、{@link ZoneManager#snapshot()}
  * （不可变快照）。本类不在查询路径新增任何计数器/锁/IO；触发时经
@@ -69,6 +70,12 @@ public final class OperationsAlertService implements AutoCloseable {
     public static final double DEFAULT_UPSTREAM_FAIL_RATE = 0.50D;
     /** 单一来源常量：SOA 到期预警提前量（毫秒，7 天）。 */
     public static final long DEFAULT_SOA_ADVANCE_MS = 7L * 24 * 3_600_000L;
+    /** 单一来源常量：限速洪泛——窗口最小 rate_limited 增量（告警最低触发量）。 */
+    public static final long DEFAULT_RATE_LIMIT_MIN_COUNT = 100L;
+    /** 单一来源常量：限速洪泛——窗口最小 total 查询增量（低流量防误报）。 */
+    public static final long DEFAULT_RATE_LIMIT_MIN_TOTAL = 200L;
+    /** 单一来源常量：限速洪泛——rate_limited 占 total 增量比值阈值。 */
+    public static final double DEFAULT_RATE_LIMIT_RATIO = 0.25D;
 
     /** 统一审计 action（Type/details 区分三类告警）。 */
     public static final String ALERT_ACTION = "OPERATIONS_ALERT";
@@ -81,6 +88,10 @@ public final class OperationsAlertService implements AutoCloseable {
 
     private static final String QUERIES_PREFIX = "dns.upstream.queries{";
     private static final String FAILURES_PREFIX = "dns.upstream.failures{";
+    /** UDP 出口限速拒绝（与 PerIpRateLimiter.RATE_LIMITED_COUNTER 同名，常量各自单源）。 */
+    private static final String RATE_LIMITED_COUNTER = "dns.query.rate_limited";
+    /** 查询总量（DnsHandlerPipeline dns.query.total 计数；被限速包不进流水线不计入）。 */
+    private static final String QUERY_TOTAL_COUNTER = "dns.query.total";
 
     private final InMemoryMetricsRegistry registry;
     private final PerformanceMetrics performance;
@@ -97,6 +108,9 @@ public final class OperationsAlertService implements AutoCloseable {
     private volatile long upstreamMinSample = DEFAULT_UPSTREAM_MIN_SAMPLE;
     private volatile double upstreamFailRate = DEFAULT_UPSTREAM_FAIL_RATE;
     private volatile long soaAdvanceMs = DEFAULT_SOA_ADVANCE_MS;
+    private volatile long rateLimitMinCount = DEFAULT_RATE_LIMIT_MIN_COUNT;
+    private volatile long rateLimitMinTotal = DEFAULT_RATE_LIMIT_MIN_TOTAL;
+    private volatile double rateLimitRatio = DEFAULT_RATE_LIMIT_RATIO;
     private volatile long cooldownMs = DEFAULT_COOLDOWN_MS;
     private volatile long intervalMs = DEFAULT_INTERVAL_MS;
 
@@ -104,6 +118,8 @@ public final class OperationsAlertService implements AutoCloseable {
     private final ConcurrentHashMap<String, Long> lastAlertAtMs = new ConcurrentHashMap<>();
     /** 上游计数器基线：server → {queries, failures} 上次读数（首轮建档不触发）。 */
     private final ConcurrentHashMap<String, long[]> upstreamBaseline = new ConcurrentHashMap<>();
+    /** 限速洪泛基线：{rateLimited, total} 上次读数（单键单检测线程，volatile 引用发布）。 */
+    private volatile long[] rateLimitBaseline;
 
     private volatile boolean running;
     private volatile Thread worker;
@@ -187,11 +203,17 @@ public final class OperationsAlertService implements AutoCloseable {
         this.soaAdvanceMs = Math.max(0L, advanceMs);
     }
 
+    public void setRateLimitThreshold(long minCount, long minTotal, double ratio) {
+        this.rateLimitMinCount = Math.max(0L, minCount);
+        this.rateLimitMinTotal = Math.max(1L, minTotal);
+        this.rateLimitRatio = Math.max(0.0D, ratio);
+    }
+
     // ==================== 单轮检测（可测试直接调用） ====================
 
     /**
-     * 执行一轮三类检测。<b>首行门控（P1 全局约束）</b>：合规关闭时直接返回——
-     * 不检测、不建上游基线、不写冷却/计数器/审计，关闭态与历史逐字节一致。
+     * 执行一轮四类检测。<b>首行门控（P1 全局约束）</b>：合规关闭时直接返回——
+     * 不检测、不建上游/限速基线、不写冷却/计数器/审计，关闭态与历史逐字节一致。
      */
     public void runOnce() {
         if (!level2Enabled.getAsBoolean()) {
@@ -200,6 +222,7 @@ public final class OperationsAlertService implements AutoCloseable {
         detectResolutionAnomaly();
         detectUpstreamFailures();
         detectSoaExpiry();
+        detectRateLimitFlood();
     }
 
     /** ① 解析异常：既有三口径滑窗（upstreamTimeoutOrServfail/refused/nxdomain）。 */
@@ -279,6 +302,37 @@ public final class OperationsAlertService implements AutoCloseable {
                                     + ", SoaExpireSeconds: " + expireSeconds);
                 }
             }
+        }
+    }
+
+    /**
+     * ④ 限速洪泛（P1-15）：{@code dns.query.rate_limited} 与 {@code dns.query.total}
+     * 累计计数差分（与 ② 上游失败差分同构：首轮建档不触发、clear-stats 负差分重建）。
+     * rate_limited 在 UDP 出口计数（被拒包不进流水线、不计入 total），比值口径为
+     * 「窗口拒绝量 / 窗口进入流水线量」；分母最小样本量防低流量误报。
+     * 单键单检测线程（后台 worker），volatile 引用读改写无并发。
+     */
+    private void detectRateLimitFlood() {
+        long rateLimited = registry.getCounterValue(RATE_LIMITED_COUNTER);
+        long total = registry.getCounterValue(QUERY_TOTAL_COUNTER);
+        long[] previous = rateLimitBaseline;
+        rateLimitBaseline = new long[]{rateLimited, total};
+        if (previous == null) {
+            return;   // 首轮建档：无基线不判增量（重启不误报）
+        }
+        long deltaRateLimited = rateLimited - previous[0];
+        long deltaTotal = total - previous[1];
+        if (deltaRateLimited < 0 || deltaTotal < 0) {
+            return;   // clear-stats 重建基线后下一轮再判
+        }
+        if (deltaRateLimited >= rateLimitMinCount
+                && deltaTotal >= rateLimitMinTotal
+                && (double) deltaRateLimited / deltaTotal >= rateLimitRatio) {
+            fire("rate-limit-flood", "global",
+                    String.format(java.util.Locale.ROOT,
+                            "DeltaRateLimited: %d, DeltaTotal: %d, Ratio: %.2f",
+                            deltaRateLimited, deltaTotal,
+                            (double) deltaRateLimited / deltaTotal));
         }
     }
 

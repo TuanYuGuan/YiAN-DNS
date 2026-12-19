@@ -321,7 +321,17 @@ class TcpDnsProxyServerTest {
         try {
             first = connect(server);
             second = connect(server);
-            // 前两条连接保持打开（占用限额）
+            // 前两条连接保持打开（占用限额）。
+            // 等待两个 serve 虚拟线程完成 tryAccept：每连接独立虚拟线程，准入执行
+            // 顺序不确定——third 若在计数就位前到达会被误放行并挂在读循环（高负载下
+            // 稳定复现的既有测试时序缺陷），此处把前提确定化；原断言语义不变。
+            long deadline = System.currentTimeMillis() + 2_000L;
+            while (guard.ipActive("127.0.0.1") < 2
+                    && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10);
+            }
+            assertEquals(2, guard.ipActive("127.0.0.1"),
+                    "前两条连接必须已计入单 IP 限额桶（前提校验）");
             try (Socket third = connect(server)) {
                 third.setSoTimeout(3_000);
                 assertEquals(-1, third.getInputStream().read(),

@@ -221,6 +221,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private com.example.dns.proxy.dga.AiThreatReporter aiThreatReporter;
     /** P1-13 运维告警检测引擎（解析异常/上游失败/SOA 到期；后台虚拟线程旁路，仅合规开启时检测）。 */
     private com.example.dns.proxy.alerts.OperationsAlertService operationsAlertService;
+    /** P1-15 UDP 按源 IP 限速器（单例共享，热重建不丢桶状态；null=未启用）。 */
+    private com.example.dns.proxy.concurrent.PerIpRateLimiter udpRateLimiter;
 
     /** 上报门槛未满足的最近一次原因（相同原因不重复 WARN，原因变化即再告警）。 */
     private String aiReportGateReason;
@@ -431,6 +433,9 @@ public final class DnsGatewayApplication implements AutoCloseable {
                 udpServer = new UdpDnsProxyServer(
                         serverListenAddress(server, server.udpPort()), handler,
                         queryGuard);
+                // P1-15：按源 IP 限速器注入（单例共享；关闭态 tryAcquire 首行短路
+                // =零桶读写零计数，热路径判定不进入）
+                udpServer.setRateLimiter(udpRateLimiter());
                 try {
                     udpServer.start();
                 } catch (IOException e) {
@@ -1693,6 +1698,15 @@ public final class DnsGatewayApplication implements AutoCloseable {
         initSecureTransports(config, handler);
     }
 
+    /** P1-15：按源 IP 限速器单例（synchronized 懒初始化，跨热重建共享桶状态）。 */
+    private synchronized com.example.dns.proxy.concurrent.PerIpRateLimiter udpRateLimiter() {
+        if (udpRateLimiter == null) {
+            udpRateLimiter = new com.example.dns.proxy.concurrent.PerIpRateLimiter(metrics,
+                    () -> configManager.current().compliance().level2Enabled());
+        }
+        return udpRateLimiter;
+    }
+
     /** 热重启时旧 socket 释放可能有毫秒级延迟，绑定失败短暂重试。 */
     private UdpDnsProxyServer startUdpWithRetry(DnsConfig.ServerConfig server) throws IOException {
         IOException last = null;
@@ -1700,6 +1714,8 @@ public final class DnsGatewayApplication implements AutoCloseable {
             UdpDnsProxyServer udp = new UdpDnsProxyServer(
                     serverListenAddress(server, server.udpPort()), handler,
                     queryGuard);
+            // P1-15：热重建复用同一限速器单例（桶状态跨重建保留）
+            udp.setRateLimiter(udpRateLimiter());
             try {
                 udp.start();
                 return udp;
