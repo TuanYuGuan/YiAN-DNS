@@ -748,3 +748,28 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   （残留仅 Authorization 单值头，非 XFP）；实跑冒烟（`TestServer/diag/pack-dns-20261217-beta5/`
   dataDir 绝对路径隔离，server.udpPort=15353/web=18080）横幅断言
   `当前版本：v1.2.0-Beta.5 Marhaba` + `GET / => 200` + DNS `rcode=0 an=2` 全过，优雅停止正常。
+### v1.2.0-Beta.11（2026-12-19，等保 P1 阶段 18 轮全量固化轮；API-Server 本轮无涉及）
+
+- **升版口径**：`1.2.0-Beta.5` → `1.2.0-Beta.11`（14 个 `pom.xml` + `package.json` 版本字段；
+  `package-lock.json` 经 `npm install --package-lock-only` 合规更新——diff 仅根 `version` 两处，
+  第三方依赖零误伤）+ `README.md`/`README_en.md` 各 8 处版本行与 jar 名引用
+  + `PredictiveVirtualThreadGuardCalibrationTest` 追加两行 Beta.11 断言（Beta.5 行注释改「历史版本」）
+  + `SystemInfoSamplerTest` 追加一行（Beta.5 标历史）。代号区间 1.0.0→1.2.20 自动覆盖 **Marhaba**；
+  主代码零版本字面量（版本展示仅 manifest `Implementation-Version`），横幅逻辑零改动。
+- **固化范围**（Beta.5 之后至本轮的等保 P1 阶段 18 轮随升版固化）：
+  P1-H1 管理面组件缺失 fail-closed 拒绝启动；P1-2/H6 口令 90 天对 Session/Token 逐请求复验；
+  P1-3/H7 改密失败与安全策略拒绝纳入频控；P1-4/H5 XFF 可信代理逐跳剥离真实客户端 IP；
+  P1-5/H8 审计读取收敛 AUDIT 专用资源面（VIEWER 失去）+ 拦截器 403 就地留痕补 level2 门控
+  （全局约束落实轮）；P1-6/P1-1 内置 admin 停用/改名防锁死；P1-7/P1-3 会话空闲滑动过期
+  （时间源注入+回拨 fail-closed）；P1-8/P1-4 Rule/AI 写操作审计补全；P1-9/P1-5 审计 CSV
+  导出+月报；P1-10/P1-6 默认启用 DoT/DoH（示例模板层）；P1-11/P1-7 管理面默认回环锁定；
+  P1-12/P1-8 内外网隔离基线文档（零运行时）；P1-13/P1-9 运维告警引擎（解析异常/上游失败/
+  SOA 到期/限速洪泛四检测器+30min 冷却）；P1-14/P1-10 供应链安全基线（dependency-check
+  profile + CycloneDX SBOM，CI 例外）；P1-15/P1-11 UDP 出口按源 IP 令牌桶限速
+  （500/s×1000，泰勒闸门前判定，关闭态零桶零计数）；P1-16/P1-12 SQLite 在线备份
+  （VACUUM INTO 独立连接+保留 7 份+异地挂载点+临时库恢复演练）+ 加密接口预留
+  `setBackupEncrypted`（fail-closed 待实现，`bc556b9`）。P1-7 Token 空闲裁决 A=不施加。
+- **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1296/0/2**
+  （= P1 收尾基线 1295 + 升版断言零净增；2 skip 为既有 `CnnModelLoaderTest`）；
+  `npm run build` 通过（7.11s）；升版后代号断言 `Predictive` 6/0 + `SystemInfoSampler` 19/0
+  实测全绿。打包与 .128 部署验证口径见打包轮回填。
