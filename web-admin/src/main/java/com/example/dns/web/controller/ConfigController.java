@@ -103,6 +103,9 @@ public final class ConfigController {
         }
         // 凭据不可经配置 API 修改：剥离 web.adminPassword（改密走 /api/auth/change-password）
         stripPasswordFromPatch(patch);
+        // PSK 重置审计：在掩码保值回填之前提取「提交了新明文 PSK」的目标，
+        // updateOverlay 成功后记 PSK_RESET（details 只含 target，不含明文，复用 P1-8 脱敏口径）
+        List<String> pskResetTargets = extractPskResets(patch);
         // H2：前端回显的 PSK 掩码（******）不落盘——按当前配置保值回填，防止字面掩码覆盖真值
         preserveMaskedSecrets(patch);
         Object newLevel2 = level2Of(patch);
@@ -137,6 +140,12 @@ public final class ConfigController {
                         + "; previousProtection=level2:" + oldLevel2;
             }
             recordAudit(exchange, patch, "CONFIG_UPDATE", note);
+            // PSK 重置审计：details 只含 target（如 yianlink.psk / upstreams[addr].psk），
+            // 不含明文 PSK，复用 P1-8 脱敏口径与 H5 clientIp（remoteIp 已由 record 注入）
+            for (String target : pskResetTargets) {
+                auditLog.record(currentUsername(exchange), remoteIp(exchange),
+                        "PSK_RESET", target, "action=reset");
+            }
             HttpRouter.respondJson(exchange, 200,
                     ConfigUpdateResponse.ok(sanitize(configManager.current().toTree())));
         } catch (ConfigValidationException e) {
@@ -202,7 +211,7 @@ public final class ConfigController {
         return configManager.current().web().tls().terminatedByProxy();
     }
 
-    /** API 输出脱敏：adminPassword 与全部 PSK（yianlink / 上游 YIANLINK）一律不下发明文。 */
+    /** API 输出脱敏：adminPassword 整体掩码；PSK 一律下发脱敏预览（首 4 + `****` + 后 6），永不下发明文。 */
     @SuppressWarnings("unchecked")
     private static Map<String, Object> sanitize(Map<String, Object> tree) {
         Object web = tree.get("web");
@@ -211,17 +220,66 @@ public final class ConfigController {
         }
         Object yianLink = tree.get("yianlink");
         if (yianLink instanceof Map<?, ?> yianLinkMap) {
-            ((Map<String, Object>) yianLinkMap).put("psk", "******");
+            Object psk = yianLinkMap.get("psk");
+            ((Map<String, Object>) yianLinkMap).put("psk", maskPsk(psk instanceof String s ? s : ""));
         }
         Object upstreams = tree.get("upstreams");
         if (upstreams instanceof List<?> list) {
             for (Object item : list) {
                 if (item instanceof Map<?, ?> map && map.containsKey("psk")) {
-                    ((Map<String, Object>) map).put("psk", "******");
+                    Object psk = map.get("psk");
+                    ((Map<String, Object>) map).put("psk", maskPsk(psk instanceof String s ? s : ""));
                 }
             }
         }
         return tree;
+    }
+
+    /**
+     * PSK 脱敏预览：首 4 + `****` + 后 6（共 14 字符展示），空返回空串。
+     * `****` 与 Base64 字符集（A-Za-z0-9+/=）无交集，脱敏预览绝不可能被误判为合法 PSK。
+     * 长度不足 10 时整体 `****`，避免短值泄露过多字符。
+     */
+    static String maskPsk(String psk) {
+        if (psk == null || psk.isBlank()) {
+            return "";
+        }
+        if (psk.length() < 10) {
+            return "****";
+        }
+        return psk.substring(0, 4) + "****" + psk.substring(psk.length() - 6);
+    }
+
+    /**
+     * 提取 patch 中「提交了新明文 PSK」的目标路径（非占位、非空），
+     * 供 updateOverlay 成功后记 {@code PSK_RESET} 审计事件。必须在 {@link #preserveMaskedSecrets}
+     * 之前调用——保值回填会把占位 {@code "******"} 替换为原值，届时无法区分「未修改」与「重置」。
+     * details 只含 target 路径，不含 PSK 明文（P1-8 脱敏口径）。
+     */
+    @SuppressWarnings("unchecked")
+    private static List<String> extractPskResets(Map<String, Object> patch) {
+        List<String> targets = new ArrayList<>();
+        Object yianLink = patch.get("yianlink");
+        if (yianLink instanceof Map<?, ?> map) {
+            Object psk = map.get("psk");
+            if (psk instanceof String s && !s.isBlank() && !"******".equals(s)) {
+                targets.add("yianlink.psk");
+            }
+        }
+        Object upstreams = patch.get("upstreams");
+        if (upstreams instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> map) {
+                    Object psk = map.get("psk");
+                    if (psk instanceof String s && !s.isBlank() && !"******".equals(s)) {
+                        Object addr = map.get("address");
+                        String a = addr instanceof String v ? v : "";
+                        targets.add("upstreams[" + a + "].psk");
+                    }
+                }
+            }
+        }
+        return targets;
     }
 
     /**

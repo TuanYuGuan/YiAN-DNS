@@ -293,7 +293,7 @@
             :compliance-enabled="basic.complianceLevel2"
             @save="saveProtocol"
             @reset="loadAll"
-            @generate-psk="generateYianLinkPsk"
+            @reset-psk="onResetPsk"
           />
         </el-tab-pane>
       </el-tabs>
@@ -844,6 +844,7 @@ const protocol = reactive({
   yianLinkEnabled: false,
   yianLinkPort: 6833,
   yianLinkPsk: '',
+  yianLinkPskNew: '',
   secureEnabled: false,
   hostname: '',
   minTlsVersion: 'TLSv1.3',
@@ -933,7 +934,7 @@ function formatRetention(hours) {
 }
 
 function addUpstream() {
-  service.upstreams.push({ address: '', protocol: 'UDP', psk: '' })
+  service.upstreams.push({ address: '', protocol: 'UDP', psk: '', pskNew: '' })
 }
 
 function removeUpstream(index) {
@@ -969,7 +970,8 @@ async function loadAll() {
     service.upstreams = (cfg.upstreams || []).map(u => ({
       address: u.address ?? '',
       protocol: String(u.protocol ?? 'UDP').toUpperCase(),
-      psk: u.psk ?? ''
+      psk: u.psk ?? '',
+      pskNew: ''
     }))
     const strategy = String(cfg.upstream?.strategy ?? 'ROUND_ROBIN').toUpperCase()
     service.strategy = ['PARALLEL', 'TREND_PREDICTION'].includes(strategy)
@@ -997,6 +999,7 @@ async function loadAll() {
     protocol.yianLinkEnabled = yianLink.enabled === true
     protocol.yianLinkPort = Number(yianLink.port ?? 6833)
     protocol.yianLinkPsk = yianLink.psk || ''
+    protocol.yianLinkPskNew = ''
     protocol.secureEnabled = Boolean(server.dot?.enabled || server.doh?.enabled || server.doq?.enabled)
     protocol.hostname = server.hostname || ''
     protocol.minTlsVersion = server.tls?.minVersion || 'TLSv1.3'
@@ -1189,21 +1192,26 @@ async function saveService() {
     .map(u => ({
       address: u.address.trim(),
       protocol: String(u.protocol || 'UDP').toUpperCase(),
-      psk: String(u.psk || '').trim()
+      // Token 式：重置后的新明文优先；未重置提交占位 ****** 由后端 preserveMaskedSecrets 保值
+      psk: String(u.pskNew || '').trim() || '******'
     }))
   if (upstreams.length === 0) {
     ElMessage.warning('至少需要添加一个上游 DNS 服务器')
     return
   }
-  for (const upstream of upstreams) {
+  for (const [i, upstream] of upstreams.entries()) {
     const problem = upstreamAddressProblem(upstream.address, upstream.protocol)
     if (problem) {
       ElMessage.warning(problem)
       return
     }
-    if (upstream.protocol === 'YIANLINK' && !isValidYianLinkPsk(upstream.psk)) {
-      ElMessage.warning('YIANLINK 上游必须配置 psk（256 位 Base64 预共享密钥）')
-      return
+    // YIANLINK 上游：只校验重置后的新 PSK（pskNew）；占位 ****** 视为未修改，由后端保值
+    if (upstream.protocol === 'YIANLINK') {
+      const newPsk = String(service.upstreams[i]?.pskNew || '').trim()
+      if (newPsk && !isValidYianLinkPsk(newPsk)) {
+        ElMessage.warning('YiANLink 上游新 PSK 必须是 256 位（Base64 编码的 32 字节）')
+        return
+      }
     }
   }
   saving.service = true
@@ -1233,8 +1241,10 @@ async function saveService() {
 }
 
 async function saveProtocol() {
-  if (protocol.yianLinkEnabled && !isValidYianLinkPsk(protocol.yianLinkPsk)) {
-    ElMessage.error('YiANLink 预共享密钥必须是 256 位（Base64 编码的 32 字节）')
+  // Token 式：只校验重置后的新 PSK（yianLinkPskNew）；未重置提交占位 ****** 由后端保值
+  if (protocol.yianLinkEnabled && protocol.yianLinkPskNew
+      && !isValidYianLinkPsk(protocol.yianLinkPskNew)) {
+    ElMessage.error('YiANLink 新预共享密钥必须是 256 位（Base64 编码的 32 字节）')
     return
   }
   const patch = {
@@ -1260,12 +1270,14 @@ async function saveProtocol() {
     yianlink: {
       enabled: protocol.yianLinkEnabled,
       port: Number(protocol.yianLinkPort) || 6833,
-      psk: (protocol.yianLinkPsk || '').trim()
+      // 重置后的新明文优先；未重置提交占位 ****** 由后端 preserveMaskedSecrets 保值
+      psk: (protocol.yianLinkPskNew || '').trim() || '******'
     }
   }
   saving.protocol = true
   try {
     await saveConfig(patch)
+    protocol.yianLinkPskNew = ''
     const message = 'DNS 协议配置已保存到配置文件并立即生效'
     ElMessage.success(protocol.yianLinkEnabled
       ? message + '；YiANLink 监听需重启服务后生效'
@@ -1286,20 +1298,8 @@ function isValidYianLinkPsk(value) {
   }
 }
 
-function generateYianLinkPsk() {
-  protocol.yianLinkPsk = randomYianLinkPsk()
-  ElMessage.success('已生成 256 位 PSK，请同步配置到客户端')
-}
-
-// 随机 256 位 Base64 PSK（仅服务端监听段「随机生成」使用；YIANLINK 上游条目只提供输入框，无生成入口）
-function randomYianLinkPsk() {
-  const bytes = new Uint8Array(32)
-  crypto.getRandomValues(bytes)
-  let binary = ''
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte)
-  }
-  return btoa(binary)
+function onResetPsk(newPsk) {
+  protocol.yianLinkPskNew = newPsk
 }
 
 async function confirmClear(kind) {

@@ -25,11 +25,13 @@
               </el-select>
             </template>
           </el-table-column>
-          <el-table-column label="YiANLink 密钥" width="250">
+          <el-table-column label="YiANLink 密钥" width="280">
             <template #default="{ row }">
-              <el-input v-if="row.protocol === 'YIANLINK'" v-model="row.psk"
-                        type="password" show-password
-                        placeholder="256 位 Base64 预共享密钥" />
+              <div v-if="row.protocol === 'YIANLINK'" class="upstream-psk-cell">
+                <el-input :model-value="upstreamPskPreview(row)" readonly
+                          placeholder="未设置" class="upstream-psk-preview" />
+                <el-button link size="small" @click="openUpstreamPskDialog(row)">重置</el-button>
+              </div>
               <span v-else class="form-tip">—</span>
             </template>
           </el-table-column>
@@ -59,10 +61,32 @@
       <el-button type="primary" :loading="saving" @click="emit('save')">保存配置</el-button>
       <el-button @click="emit('reset')">重置</el-button>
     </el-form-item>
+
+    <el-dialog v-model="pskDialogVisible" title="重置上游 YiANLink 预共享密钥"
+               width="560px" :close-on-click-modal="false" :close-on-press-escape="!pskConfirmed">
+      <el-alert type="warning" :closable="false" show-icon class="psk-dialog-alert">
+        明文 PSK 仅展示此次，关闭后不再显示；保存后该上游需使用新 PSK 才能建立 YiANLink 连接。
+      </el-alert>
+      <el-input :model-value="generatedPsk" readonly class="psk-plaintext-input">
+        <template #append>
+          <el-button @click="copyPsk">复制</el-button>
+        </template>
+      </el-input>
+      <el-checkbox v-model="pskConfirmed" class="psk-confirm-check">
+        我已保存明文 PSK，确认写入配置
+      </el-checkbox>
+      <template #footer>
+        <el-button @click="pskDialogVisible = false">取消</el-button>
+        <el-button type="primary" :disabled="!pskConfirmed" @click="confirmUpstreamResetPsk">确认写入</el-button>
+      </template>
+    </el-dialog>
   </el-form>
 </template>
 
 <script setup>
+import { ref } from 'vue'
+import { ElMessage } from 'element-plus'
+
 const props = defineProps({
   service: { type: Object, required: true },
   protocols: { type: Array, required: true },
@@ -70,6 +94,51 @@ const props = defineProps({
   resetting: { type: Boolean, default: false }
 })
 const emit = defineEmits(['add', 'remove', 'reset-upstreams', 'save', 'reset'])
+
+function maskPsk(psk) {
+  if (!psk) return ''
+  if (psk.length < 10) return '****'
+  return psk.slice(0, 4) + '****' + psk.slice(-6)
+}
+
+function upstreamPskPreview(row) {
+  if (row.pskNew) return maskPsk(row.pskNew) + '（待保存）'
+  return row.psk || '未设置'
+}
+
+const pskDialogVisible = ref(false)
+const generatedPsk = ref('')
+const pskConfirmed = ref(false)
+const targetRow = ref(null)
+
+function randomPsk() {
+  const bytes = new Uint8Array(32)
+  crypto.getRandomValues(bytes)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+function openUpstreamPskDialog(row) {
+  targetRow.value = row
+  generatedPsk.value = randomPsk()
+  pskConfirmed.value = false
+  pskDialogVisible.value = true
+}
+
+function confirmUpstreamResetPsk() {
+  if (!pskConfirmed.value || !targetRow.value) return
+  targetRow.value.pskNew = generatedPsk.value
+  pskDialogVisible.value = false
+  ElMessage.warning('新 PSK 将在保存配置后生效；该上游需使用新 PSK')
+}
+
+function copyPsk() {
+  if (!generatedPsk.value) return
+  navigator.clipboard.writeText(generatedPsk.value)
+    .then(() => ElMessage.success('已复制到剪贴板，请妥善保管，剪贴板不会自动清除'))
+    .catch(() => ElMessage.error('复制失败，请手动选择明文复制'))
+}
 </script>
 
 <style scoped>
@@ -96,6 +165,14 @@ const emit = defineEmits(['add', 'remove', 'reset-upstreams', 'save', 'reset'])
   width: 100%;
   min-width: 680px;
 }
+.upstream-psk-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.upstream-psk-preview {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 .time-select {
   width: 180px;
 }
@@ -103,6 +180,15 @@ const emit = defineEmits(['add', 'remove', 'reset-upstreams', 'save', 'reset'])
   color: #94a3b8;
   font-size: 12px;
   line-height: 1.7;
+}
+.psk-dialog-alert {
+  margin-bottom: 12px;
+}
+.psk-plaintext-input {
+  margin-bottom: 12px;
+}
+.psk-confirm-check {
+  display: block;
 }
 @media (max-width: 900px) {
   .upstream-toolbar {

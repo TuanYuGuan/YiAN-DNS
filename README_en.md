@@ -168,6 +168,10 @@ yianlink:            # YiAN-Link private encrypted transport (moves DNS payloads
   enabled: false
   port: 6833          # must not collide with plain TCP / DoT / DoH ports
   psk: ""             # 256-bit Base64 pre-shared key (32 bytes after decoding); required when enabled
+                     # Admin UI token-style: GET /api/config returns masked preview (first4+****+last6), never plaintext;
+                     # "Reset PSK" generates a new key, shown once in a dialog, confirmed before write;
+                     # unchanged saves submit placeholder ****** preserved server-side; reset logs PSK_RESET
+                     # audit (details carry no plaintext, reusing P1-8/H5 masking)
 upstreams:           # Upstream DNS (at least one; node weights are computed automatically by Trend Prediction)
   - address: https://doh.pub/dns-query   # host / host:port / full URL (DoH may carry a path)
     protocol: DOH            # UDP / TCP / DOT / DOH / YIANLINK (default ports 53/53/853/443/6833)
@@ -175,7 +179,7 @@ upstreams:           # Upstream DNS (at least one; node weights are computed aut
     protocol: DOT            # the address scheme must match protocol, otherwise the entry is skipped with a warning
   - address: yianlink://192.0.2.5:6833   # YiAN-Link private encrypted upstream (AES-256-GCM framed protocol, default port 6833)
     protocol: YIANLINK       # per-entry pre-shared key via psk (must equal the peer gateway's yianlink.psk); validation fails when missing
-    psk: ""                  # 256-bit Base64 (32 bytes after decoding)
+    psk: ""                  # 256-bit Base64 (32 bytes after decoding); admin UI token-style, same as yianlink.psk
 upstream:            # Upstream query strategy (Settings → DNS Service → Upstream strategy; hot-reloadable)
   strategy: ROUND_ROBIN      # ROUND_ROBIN load balancing / TREND_PREDICTION trend prediction / PARALLEL parallel requests
   resetStateOnUpdate: false  # reset circuit-breaker and RTT state when saving config (false = keep as much as possible)

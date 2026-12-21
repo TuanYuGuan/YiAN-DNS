@@ -34,11 +34,13 @@
       </el-form-item>
       <el-form-item label="预共享密钥">
         <div class="psk-row">
-          <el-input v-model="protocol.yianLinkPsk" type="password" show-password
-                    placeholder="256 位 Base64（32 字节）" class="system-input" />
-          <el-button size="small" @click="emit('generate-psk')">随机生成</el-button>
+          <el-input :model-value="pskPreview" readonly
+                    placeholder="未设置" class="system-input psk-preview" />
+          <el-button size="small" @click="openResetPskDialog">重置 PSK</el-button>
         </div>
-        <div class="time-hint psk-hint">客户端需配置同一密钥；保存后需重启服务才会建立监听</div>
+        <div class="time-hint psk-hint">
+          脱敏预览（首 4 + 后 6）；点击「重置 PSK」生成新值，明文仅展示一次。客户端需配置同一密钥；保存后需重启服务才会建立监听。
+        </div>
       </el-form-item>
     </template>
     <el-form-item label="加密DNS">
@@ -81,16 +83,86 @@
       所有设置会写入配置文件，重启后自动沿用。若 UDP 与 TCP 均关闭将无法保存（至少启用一种）。
       YiANLink 监听仅在服务启动时装配，修改开关、端口或密钥后需重启服务生效。
     </div>
+
+    <el-dialog v-model="pskDialogVisible" title="重置 YiANLink 预共享密钥"
+               width="560px" :close-on-click-modal="false" :close-on-press-escape="!pskConfirmed">
+      <el-alert type="warning" :closable="false" show-icon class="psk-dialog-alert">
+        明文 PSK 仅展示此次，关闭后不再显示；保存后已有客户端需更新 PSK，否则 YiANLink 连接将失败。
+      </el-alert>
+      <el-input :model-value="generatedPsk" readonly class="psk-plaintext-input">
+        <template #append>
+          <el-button @click="copyPsk">复制</el-button>
+        </template>
+      </el-input>
+      <el-checkbox v-model="pskConfirmed" class="psk-confirm-check">
+        我已保存明文 PSK，确认写入配置
+      </el-checkbox>
+      <template #footer>
+        <el-button @click="pskDialogVisible = false">取消</el-button>
+        <el-button type="primary" :disabled="!pskConfirmed" @click="confirmResetPsk">确认写入</el-button>
+      </template>
+    </el-dialog>
   </el-form>
 </template>
 
 <script setup>
+import { computed, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+
 const props = defineProps({
   protocol: { type: Object, required: true },
   saving: { type: Boolean, default: false },
   complianceEnabled: { type: Boolean, default: false }
 })
-const emit = defineEmits(['save', 'reset', 'generate-psk'])
+const emit = defineEmits(['save', 'reset', 'reset-psk'])
+
+/** PSK 脱敏预览：首 4 + `****` + 后 6，空返回空串，短值整体 `****`。 */
+function maskPsk(psk) {
+  if (!psk) return ''
+  if (psk.length < 10) return '****'
+  return psk.slice(0, 4) + '****' + psk.slice(-6)
+}
+
+/** 展示值：重置后暂存新值优先（标记待保存），否则后端下发的脱敏预览。 */
+const pskPreview = computed(() => {
+  if (props.protocol.yianLinkPskNew) {
+    return maskPsk(props.protocol.yianLinkPskNew) + '（待保存）'
+  }
+  return props.protocol.yianLinkPsk || '未设置'
+})
+
+const pskDialogVisible = ref(false)
+const generatedPsk = ref('')
+const pskConfirmed = ref(false)
+
+/** 随机 256 位 Base64 PSK（32 字节）。 */
+function randomPsk() {
+  const bytes = new Uint8Array(32)
+  crypto.getRandomValues(bytes)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+function openResetPskDialog() {
+  generatedPsk.value = randomPsk()
+  pskConfirmed.value = false
+  pskDialogVisible.value = true
+}
+
+function confirmResetPsk() {
+  if (!pskConfirmed.value) return
+  emit('reset-psk', generatedPsk.value)
+  pskDialogVisible.value = false
+  ElMessage.warning('新 PSK 将在保存配置后生效；已有客户端需更新 PSK')
+}
+
+function copyPsk() {
+  if (!generatedPsk.value) return
+  navigator.clipboard.writeText(generatedPsk.value)
+    .then(() => ElMessage.success('已复制到剪贴板，请妥善保管，剪贴板不会自动清除'))
+    .catch(() => ElMessage.error('复制失败，请手动选择明文复制'))
+}
 </script>
 
 <style scoped>
@@ -117,6 +189,9 @@ const emit = defineEmits(['save', 'reset', 'generate-psk'])
   color: #64748b;
   font-size: 12px;
 }
+.psk-preview {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 .system-input {
   width: 420px;
 }
@@ -135,5 +210,14 @@ const emit = defineEmits(['save', 'reset', 'generate-psk'])
 }
 .notes {
   padding-left: 150px;
+}
+.psk-dialog-alert {
+  margin-bottom: 12px;
+}
+.psk-plaintext-input {
+  margin-bottom: 12px;
+}
+.psk-confirm-check {
+  display: block;
 }
 </style>

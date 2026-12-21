@@ -163,6 +163,9 @@ yianlink:            # YiAN-Link 私有加密传输（仅搬运 DNS 报文，不
   enabled: false
   port: 6833          # 不得与明文 TCP / DoT / DoH 端口冲突
   psk: ""             # 256 位 Base64 预共享密钥（解码后 32 字节），enabled=true 时必填
+                     # 管理面 Token 式：GET /api/config 下发脱敏预览（首4+****+后6），永不下发明文；
+                     # 前端「重置 PSK」生成新值→弹窗明文仅展示一次→确认写入；未重置时保存提交占位
+                     # ****** 由后端保值回填原值；重置记 PSK_RESET 审计（details 不含明文，复用 P1-8/H5 口径）
 upstreams:           # 上游 DNS（至少一条；节点权重无需配置，由趋势预测自动计算）
   - address: https://doh.pub/dns-query   # 支持 host / host:port / 完整 URL（DoH 可带路径）
     protocol: DOH            # UDP / TCP / DOT / DOH / YIANLINK（默认端口 53/53/853/443/6833）
@@ -170,7 +173,7 @@ upstreams:           # 上游 DNS（至少一条；节点权重无需配置，�
     protocol: DOT            # 地址前缀须与 protocol 一致，否则告警跳过该条目
   - address: yianlink://192.0.2.5:6833   # YiAN-Link 私有加密上游（AES-256-GCM 帧协议，默认端口 6833）
     protocol: YIANLINK       # 密钥按条目级 psk 配置（与对端网关 yianlink.psk 同值），缺失时校验报错
-    psk: ""                  # 256 位 Base64（解码后 32 字节）
+    psk: ""                  # 256 位 Base64（解码后 32 字节）；管理面 Token 式交互同 yianlink.psk
 upstream:            # 上游查询方式（设置 → DNS 服务 → 上游查询方式，可热更新）
   strategy: ROUND_ROBIN      # ROUND_ROBIN 负载均衡 / TREND_PREDICTION 趋势预测 / PARALLEL 并行请求
   resetStateOnUpdate: false  # 保存配置时是否重置熔断与 RTT 状态（false = 尽量保留）
