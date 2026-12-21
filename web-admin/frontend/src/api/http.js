@@ -34,10 +34,16 @@ export async function request(path, options = {}) {
   if (res.status === 401) {
     clearToken()
     if (unauthorizedHandler) unauthorizedHandler()
-    throw new Error(`401 Unauthorized: ${rest.method || 'GET'} ${path}`)
+    // message 文案保持不变（后端统一 401 口径）；附加 status/code 供展示端判别降噪，
+    // 不影响 throw 传播链——调用方仍可像往常一样捕获与提示
+    const err = new Error(`401 Unauthorized: ${rest.method || 'GET'} ${path}`)
+    err.status = 401
+    err.code = 'UNAUTHORIZED'
+    throw err
   }
   if (!res.ok) {
     let detail = ''
+    let code = ''
     try {
       const body = await res.text()
       if (body) {
@@ -47,12 +53,16 @@ export async function request(path, options = {}) {
             ? parsed.errors.map(e => e.message || e.field).join('；')
             : '')
         // 业务错误码随消息透传（如 DOWNLOAD_FAILED），供页面按码归一提示文案
+        code = parsed?.code || ''
         detail = parsed?.code ? `${parsed.code}：${text}` : text
       }
     } catch {
       // 非 JSON 错误体：保留状态码提示
     }
-    throw new Error(`${rest.method || 'GET'} ${path} -> HTTP ${res.status}${detail ? '：' + detail : ''}`)
+    const err = new Error(`${rest.method || 'GET'} ${path} -> HTTP ${res.status}${detail ? '：' + detail : ''}`)
+    err.status = res.status
+    err.code = code
+    throw err
   }
   const text = await res.text()
   return text ? JSON.parse(text) : null

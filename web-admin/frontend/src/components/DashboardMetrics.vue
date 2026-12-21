@@ -255,7 +255,12 @@ async function loadBoard() {
     compareChart?.setOption(buildCompareOption(aligned), true)
   } catch (error) {
     console.error('[DNS控制台] 流量统计数据加载失败', error)
-    ElMessage.error(error?.message || '流量统计数据加载失败')
+    // 统一 401 口径降噪（12-21 修复）：401 已由 http.js 清会话并跳回登录页，
+    // 首登强制改密期间 409 由改密弹窗承接——两者均不再把鉴权状态顶成红色提示，
+    // 避免「打开页面顶部报 401 Unauthorized: GET /api/v1/stats」；其余错误照旧提示
+    if (error?.status !== 401 && error?.status !== 409) {
+      ElMessage.error(error?.message || '流量统计数据加载失败')
+    }
   }
 }
 

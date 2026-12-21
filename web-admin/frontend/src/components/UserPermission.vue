@@ -502,7 +502,10 @@ async function submitChangePassword() {
       pwForm.confirm, pwInvalidateOthers.value)
     ElMessage.success('密码修改成功' + (res && res.invalidatedSessions
       ? '，已失效其他会话 ' + res.invalidatedSessions + ' 个、Token ' + (res.revokedTokens || 0) + ' 个'
-      : ''))
+      : '')
+      + (res && res.sessionInvalidationIncomplete
+        ? '。部分会话/Token 未能即时失效（将在下次认证时拒绝）'
+        : ''))
     pwVisible.value = false
     pwForm.oldPassword = ''
     pwForm.newPassword = ''

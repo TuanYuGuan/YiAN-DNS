@@ -293,21 +293,39 @@ public final class AuthController {
                 // 改密成功清除该 (username, ip) 的认证失败预算（合法用户偶错不被拖累）
                 complianceLimiter.recordSuccess(username, clientIp);
             }
-            String currentToken = HttpRouter.bearerToken(exchange);
-            auth.clearPasswordChangeRequired(currentToken);
-            if (request.invalidateOthers()) {
-                // 可选：失效该用户其他会话与全部 API Token（当前会话保持）
-                int sessions = auth.invalidateOtherSessions(username, currentToken);
+        String currentToken = HttpRouter.bearerToken(exchange);
+        auth.clearPasswordChangeRequired(currentToken);
+        Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("changed", true);
+        if (request.invalidateOthers()) {
+            // 可选：失效该用户其他会话与全部 API Token（当前会话保持）。
+            // W2 修复（12-21）：此刻口令已经 config.yaml/sys_users 权威落库生效——
+            // 辅助失效段（吊销 Token/查询 userId 的 DB 写）失败不得把改密整体翻转为
+            // 失败（原行为：异常裸奔至 HttpRouter 通用 catch → 500 → 前端误报「修改失败」，
+            // 而新密码实际可用）。辅助失败降级为非敏感布尔字段；异常堆栈仅本地 stderr
+            // （脱敏红线，与 505 兜底同口径）；留审计事件供运维核对未即时吊销的窗口。
+            int sessions = 0;
+            int tokens = 0;
+            boolean auxIncomplete = false;
+            try {
+                sessions = auth.invalidateOtherSessions(username, currentToken);
                 long userId = userService.userIdOf(username);
-                int tokens = userId < 0 ? 0 : userService.revokeAllTokens(username, userId);
-                Map<String, Object> body = new java.util.LinkedHashMap<>();
-                body.put("changed", true);
-                body.put("invalidatedSessions", sessions);
-                body.put("revokedTokens", tokens);
-                HttpRouter.respondJson(exchange, 200, body);
-            } else {
-                HttpRouter.respondJson(exchange, 200, Map.of("changed", true));
+                tokens = userId < 0 ? 0 : userService.revokeAllTokens(username, userId);
+            } catch (Exception e) {
+                auxIncomplete = true;
+                System.err.println("[ERROR] 改密辅助段（会话/Token 失效）异常，"
+                        + "改密本身已成功但存在未即时吊销窗口: " + e);
+                e.printStackTrace(System.err);
+                record(exchange, username, "PASSWORD_CHANGE_AUX_FAILED",
+                        "stage=session-token-invalidation");
             }
+            body.put("invalidatedSessions", sessions);
+            body.put("revokedTokens", tokens);
+            if (auxIncomplete) {
+                body.put("sessionInvalidationIncomplete", true);
+            }
+        }
+        HttpRouter.respondJson(exchange, 200, body);
         } catch (IllegalArgumentException e) {
             // H7（仅合规开启）：旧密码错误/口令策略拒绝 → 计入频控 + PASSWORD_CHANGE_FAILED
             // 审计（经 SecurityAuditFilter → AuditLogService 哈希链，不绕过既有审计链）
