@@ -791,3 +791,36 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   远端 `config.yaml` 无 `compliance` 段 → `level2Enabled=false` **关闭态运行**
   （P1 增强能力按设计不生效，逐字节历史行为）；**开启态远端验证需 TLS/反代前置
   （Beta.5 B2 裸明文+合规开=全 403），待用户拍板**。
+### v1.2.0-Beta.12（2026-12-21，YiANLink PSK 掩码 Bug 修复 + Token 式交互轮；API-Server 本轮无涉及）
+
+- **升版口径**：`1.2.0-Beta.11` → `1.2.0-Beta.12`（14 个 `pom.xml` + `package.json` 版本字段；
+  `package-lock.json` 经 `npm install --package-lock-only` 合规更新——diff 仅根 `version` 两处，
+  第三方依赖零误伤）+ `README.md`/`README_en.md` 各 8 处版本行与 jar 名引用
+  + `PredictiveVirtualThreadGuardCalibrationTest` 追加两行 Beta.12 断言（Beta.11 行注释改「历史版本」）
+  + `SystemInfoSamplerTest` 追加一行（Beta.11 标历史、Beta.12 当前主干）。
+  代号区间 1.0.0→1.2.20 自动覆盖 **Marhaba**；主代码零版本字面量（版本展示仅 manifest
+  `Implementation-Version`），横幅逻辑零改动。
+- **固化范围**（Beta.11 之后至本轮，commits `2a28139` + `b9c3f0a`）：
+  ①**PSK 掩码 Bug 根因修复**——`ConfigController.sanitize` 原下发占位 `"******"`（6 字符）被前端
+  `type=password` 输入框绑定为 6 个掩码点，`isValidYianLinkPsk("******")` 校验拦截导致保存请求从未
+  发出、后端 `preserveMaskedSecrets` 保值链没机会执行；后端 32 字节严格校验不放宽。
+  ②**Token 式交互**（服务端监听 `yianlink.psk` + 上游条目 `upstreams[i].psk` 两处）：GET 下发脱敏
+  预览（首 4 + `****` + 后 6，`****` 与 Base64 字符集无交集不可能误判为合法 PSK；空=「未设置」）；
+  「重置 PSK」弹窗明文仅展示一次（只读 + 复制按钮带剪贴板提示 + 强制勾选「我已保存，确认写入」）；
+  未重置提交占位 `******` 由后端既有 `preserveMaskedSecrets`（含按 address 匹配）保值，保值链零改动；
+  重置后提示「已有客户端需更新 PSK」，保留「保存后需重启服务才建立监听」。
+  ③**PSK_RESET 审计**——`extractPskResets` 在保值回填前提取新明文目标（此后无法区分占位/新值），
+  updateOverlay 成功后记 `PSK_RESET`（target=`yianlink.psk` / `upstreams[addr].psk`、
+  details=`action=reset`，零明文；复用 P1-8 脱敏口径与 H5 clientIp）。本轮不提供「查看 PSK」入口。
+  ④**定性**：Bug 修复而非新增合规能力——历史行为本就是脱敏下发，修复后关闭态自然回归正确脱敏
+  交互，**不受 `compliance.level2Enabled` 控制**。
+  ⑤**workflow 测试对齐**（`b9c3f0a`）——删除 `BuildSecurityPipelineTest.workflowParsesAndGatesCorrectly`
+  以对齐 `1c69564` 有意移除 OWASP dependency-check workflow 的决策（该断言断言的文件已不存在，
+  阻断全量与打包）；保留 ① pom security-scan profile 锁定与 ③ 豁免文件零条目两条仍有效断言。
+  数据面零触碰：改动全部位于 web-admin 管理面 + 前端组件 + 文档，DNS 查询热路径/调度/缓存/
+  1D-CNN 链路零 diff。
+- **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1298/0/2**
+  （= Beta.11 基线 1296 + `ConfigControllerPskMaskingTest` 新增 3 − workflow 断言删除 1；
+  2 skip 为既有 `CnnModelLoaderTest`）；`npm run build` 通过；升版后代号断言 `Predictive` 6/0 +
+  `SystemInfoSampler` 19/0 实测全绿；`BuildSecurityPipelineTest` 删后 2/0 实测全绿。
+  打包轮 `build.ps1 clean package` 与发布位/SHA 回填见下一节。
