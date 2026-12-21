@@ -836,3 +836,30 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   `DNS服务启动完成` + `GET / => 200` + 日志零 ERROR；kill 后 18090 监听已释放（干净停止）。
   本轮发布双推 `1c69564..02df68a`（AtomGit + GitHub，ls-remote 实测两端同 SHA）；
   **测试机 128 部署本轮未执行**（用户指令止于打包）。
+### v1.2.0-RC.1（2026-12-21，候选版收口：401 首屏报错 + 首次改密误报修复轮；API-Server 本轮无涉及）
+
+- **升版口径**：`1.2.0-Beta.12` → `1.2.0-RC.1`（14 个 `pom.xml` + `package.json` 版本字段；
+  `package-lock.json` 经 `npm install --package-lock-only` 合规更新——diff 仅根 `version` 两处）。
+  README.md/README_en.md 各 8 处（标题/版本行/代号叙述/jar 名/docker tag/manifest 示例）。
+  `PredictiveVirtualThreadGuardCalibrationTest` +2 行 RC.1 断言（Beta.12 改标历史版本串）、
+  `SystemInfoSamplerTest` +1 行（1.2.0-RC.1 core=1.2.0 ∈ 代号区间 1.0.0→1.2.20 → **Marhaba**
+  自动覆盖，主代码零版本字面量）。Beta.12 发布位 jar 留档不作废（跨版本共存）。
+- **固化范围**（Beta.12 之后，commit `44050e9`）：
+  ①**Bug1 首屏 401 红条修复**——过期/缺失 token 打开页面时 App.vue 以 `/api/auth/me` preflight
+  核验会话后才挂载 Dashboard（杜绝未确认态并发打业务端点）；`http.js` 错误对象结构化附加
+  `status`/`code`（**message 文案逐字节不变**）；`DashboardMetrics` 顶层红条对 401（已全局跳登录）
+  与 409（首次强制改密弹窗承接）静默降噪，其余错误照旧提示。后端 401/409 统一口径零改动
+  （防枚举同构断言实测 PASS；审计降噪实测：过期打开一次由 4-5 条 LOGIN_FAILED → 1 条，经用户裁决接受）。
+  ②**Bug2 首次改密误报失败修复（W2 窗口按裁决非致命化）**——`AuthController.changePassword`
+  会话/Token 撤销辅助段（位于 config.yaml/sys_users 权威落库之后、响应写出之前）DB 异常不再
+  裸奔至通用 500 翻转改密结果，降级为 200+`sessionInvalidationIncomplete:true` +
+  `PASSWORD_CHANGE_AUX_FAILED` 审计（details 零异常细节）+ 本地 stderr 堆栈；前端
+  UserPermission 成功 toast 感知该字段如实提示。W1（sys_users 副本同步失败中止）经裁决
+  **维持现状**，申报为已知残留窗口。改密纵深校验/首次硬闸门/H6 复验/H7 频控/P1-6 吊销
+  语义零改动。两修复不受 `compliance.level2Enabled` 控制（响应正确性修复，两态同码路径）。
+  ③新增 `PasswordChangeRevokeFailureTest`（关闭态首改注错+开启态+Happy 路径 3 用例，
+  故障注入法=外连 DROP sys_tokens，零 mock 依赖）。
+- **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1301/0/2**
+  （= Beta.12 基线 1298 + `ConfigControllerPskMaskingTest` 后续 `PasswordChangeRevokeFailureTest` 3）；
+  `npm run build` 通过；升版后代号断言 `Predictive` 6/0 + `SystemInfoSampler` 19/0 实测全绿。
+  本轮指令止于升版 commit——**打包/tag/双推/128 部署未执行**，待用户发版指令。
