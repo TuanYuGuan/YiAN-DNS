@@ -18,7 +18,6 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
-import org.yaml.snakeyaml.Yaml;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.InputStream;
@@ -26,7 +25,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -37,11 +35,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * P1-14 / P1-10：供应链安全构建管线校验（防漂移锁定，纯配置断言零运行时行为）。
  *
- * <p>三重锁定：① pom 的 security-scan 插件声明<b>只能出现在 profile 内</b>，
+ * <p>双重锁定：① pom 的 security-scan 插件声明<b>只能出现在 profile 内</b>，
  * 顶层默认构建生命周期绝不含 dependency-check/cyclonedx（fat jar 不引入
  * build-time 工具的结构性保证，与实测 14,238 条目基线对比互为印证）；
- * ② workflow YAML 可解析、触发与归档口径齐备、凭据仅 secrets 引用（零明文）；
- * ③ 豁免文件良构且<b>默认零条目</b>（全量阻断基线）。</p>
+ * ② 豁免文件良构且<b>默认零条目</b>（全量阻断基线）。</p>
+ *
+ * <p>注：原 ② workflow YAML 锁定已随 {@code 1c69564}（2026-12-20 有意移除
+ * OWASP dependency-check workflow，CI 不再执行远端扫描）删除——pom profile
+ * 与豁免文件两条断言仍锁定本地 `mvn -Psecurity-scan` 路径不漂移。</p>
  */
 class BuildSecurityPipelineTest {
 
@@ -165,62 +166,7 @@ class BuildSecurityPipelineTest {
         }
     }
 
-    // ===================== ② workflow：语法 + 触发 + 零明文凭据 =====================
-
-    @Test
-    @SuppressWarnings("unchecked")
-    @DisplayName("workflow YAML：结构可解析、四类触发齐备、profile 命令在位、凭据仅 secrets 引用")
-    void workflowParsesAndGatesCorrectly() throws Exception {
-        Path wf = repoFile(".github/workflows/security-scan.yml");
-        assertTrue(Files.exists(wf), "workflow 必须存在: " + wf.toAbsolutePath());
-        String raw = Files.readString(wf);
-        assertFalse(raw.contains("\t"), "YAML 禁止制表符缩进");
-        Map<String, Object> doc;
-        try (InputStream in = Files.newInputStream(wf)) {
-            doc = new Yaml().load(in);
-        }
-        assertEquals("security-scan", doc.get("name"));
-        // YAML 1.1 会把 on: 解析为布尔 true（snakeyaml 行为，与 pyyaml 同）
-        Object triggers = doc.containsKey("on") ? doc.get("on") : doc.get(Boolean.TRUE);
-        assertTrue(triggers instanceof Map, "on 触发段缺失");
-        Map<String, Object> on = (Map<String, Object>) triggers;
-        for (String kind : List.of("push", "pull_request", "schedule", "workflow_dispatch")) {
-            assertTrue(on.containsKey(kind), "缺少触发器: " + kind);
-        }
-
-        Map<String, Object> jobs = (Map<String, Object>) doc.get("jobs");
-        assertNotNull(jobs);
-        Map<String, Object> job = (Map<String, Object>) jobs.values().iterator().next();
-        List<Map<String, Object>> steps = (List<Map<String, Object>>) job.get("steps");
-        StringBuilder script = new StringBuilder();
-        for (Map<String, Object> step : steps) {
-            script.append(String.valueOf(step.getOrDefault("name", "")))
-                    .append(String.valueOf(step.getOrDefault("run", "")))
-                    .append(String.valueOf(step.getOrDefault("uses", ""))).append('\n');
-        }
-        String joined = script.toString();
-        assertTrue(joined.contains("-Psecurity-scan"), "必须激活 security-scan profile");
-        assertTrue(joined.contains("upload-artifact"), "必须有报告/SBOM 归档步骤");
-        assertTrue(Pattern.compile("retention-days:\\s*30").matcher(raw).find(),
-                "artifact 保留 30 天口径");
-        assertTrue(joined.contains("setup-java") || joined.contains("java-version"),
-                "必须锁定 JDK 21 构建环境");
-        assertTrue(joined.contains("21"), "Java 版本 21");
-
-        // 凭据红线：所有 API key/token 引用必须经 secrets 表达式，无硬编码字面量
-        Pattern secretRef = Pattern.compile("(?i)(api[_-]?key|token|password)\\S*\\n?\\s*[:=]\\s*(.+)");
-        var matcher = secretRef.matcher(raw);
-        while (matcher.find()) {
-            String value = matcher.group(2).trim();
-            assertTrue(value.startsWith("${{") || value.startsWith("$NVD")
-                            || value.startsWith("$") || value.endsWith("#"),
-                    "workflow 出现非 secrets 引用的凭据形态: " + matcher.group(1) + "=" + value);
-        }
-        assertTrue(raw.contains("secrets.NVD_API_KEY"),
-                "NVD key 必须经 GitHub Secrets 注入（可为空值降级）");
-    }
-
-    // ===================== ③ 豁免文件：良构 + 默认零条目 =====================
+    // ===================== ② 豁免文件：良构 + 默认零条目 =====================
 
     @Test
     @DisplayName("豁免文件：XML 良构、默认零 suppress——未知高危默认阻断（fail-closed）")
