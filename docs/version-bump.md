@@ -816,11 +816,23 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   交互，**不受 `compliance.level2Enabled` 控制**。
   ⑤**workflow 测试对齐**（`b9c3f0a`）——删除 `BuildSecurityPipelineTest.workflowParsesAndGatesCorrectly`
   以对齐 `1c69564` 有意移除 OWASP dependency-check workflow 的决策（该断言断言的文件已不存在，
-  阻断全量与打包）；保留 ① pom security-scan profile 锁定与 ③ 豁免文件零条目两条仍有效断言。
-  数据面零触碰：改动全部位于 web-admin 管理面 + 前端组件 + 文档，DNS 查询热路径/调度/缓存/
-  1D-CNN 链路零 diff。
+   阻断全量与打包）；保留 ① pom security-scan profile 锁定与 ② 豁免文件零条目两条仍有效断言。
+   数据面零触碰：改动全部位于 web-admin 管理面 + 前端组件 + 文档，DNS 查询热路径/调度/缓存/
+   1D-CNN 链路零 diff。
 - **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1298/0/2**
   （= Beta.11 基线 1296 + `ConfigControllerPskMaskingTest` 新增 3 − workflow 断言删除 1；
   2 skip 为既有 `CnnModelLoaderTest`）；`npm run build` 通过；升版后代号断言 `Predictive` 6/0 +
   `SystemInfoSampler` 19/0 实测全绿；`BuildSecurityPipelineTest` 删后 2/0 实测全绿。
-  打包轮 `build.ps1 clean package` 与发布位/SHA 回填见下一节。
+  打包轮 `build.ps1 clean package` BUILD SUCCESS（EXIT=0，测试同口径全绿）；
+  前端 `npm run build` 11.36s，bundle `index-DXSbc3a9.js` 含 PSK Token 式交互（替换 Beta.11
+  轮 `index-CtnRTvfa.js` 入包口径）。清理 aux：删除 `original-dns-proxy` 与
+  `web-admin-1.2.0-Beta.12` thin jar，目标仅 fat jar。
+  根发布位 `dns-proxy-1.2.0-Beta.12.jar`（34,056,748B，SHA256
+  **`e9e1b631c59275c15af2331339c91dd87704320ec1c4991e97ab7fa32dcb6791`**，与 target 逐字节一致；
+  Beta.11 `e3fc301c…`/Beta.5 `39771d7b…`/Beta.3 `59ea4083…` 跨版本共存留档）；manifest
+  核验 `Implementation-Version: 1.2.0-Beta.12` + `Main-Class: com.example.dns.proxy.DnsGatewayApplication`。
+  实跑横幅（`TestServer/diag/pack-dns-20261221-beta12/`，dataDir 绝对路径隔离，
+  server.udpPort=15363/web=18090 非特权）：`当前版本：v1.2.0-Beta.12 Marhaba` +
+  `DNS服务启动完成` + `GET / => 200` + 日志零 ERROR；kill 后 18090 监听已释放（干净停止）。
+  本轮发布双推 `1c69564..02df68a`（AtomGit + GitHub，ls-remote 实测两端同 SHA）；
+  **测试机 128 部署本轮未执行**（用户指令止于打包）。
