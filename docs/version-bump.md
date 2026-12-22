@@ -862,4 +862,19 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
 - **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**1301/0/2**
   （= Beta.12 基线 1298 + `ConfigControllerPskMaskingTest` 后续 `PasswordChangeRevokeFailureTest` 3）；
   `npm run build` 通过；升版后代号断言 `Predictive` 6/0 + `SystemInfoSampler` 19/0 实测全绿。
-  本轮指令止于升版 commit——**打包/tag/双推/128 部署未执行**，待用户发版指令。
+- **打包取证（12-22）**：`npm run build` 先行（11.85s，bundle `index-BNBSq4nP.js` 与升版轮一致，
+  版本不进 bundle）→ `build.ps1 clean package` BUILD SUCCESS（EXIT=0，测试同口径全绿）；
+  aux 清理（`original-dns-proxy-1.2.0-RC.1.jar` + `web-admin-1.2.0-RC.1.jar` thin jar，目标仅 fat jar）；
+  manifest `Implementation-Version: 1.2.0-RC.1` + `Main-Class: com.example.dns.proxy.DnsGatewayApplication`。
+  根发布位 `dns-proxy-1.2.0-RC.1.jar`（**34,057,286B**，SHA256
+  **`5dfe745329c7cfd38be4b80196e455424a6a0f02de94c5c65b774ff8c293dbca`**，与 target 逐字节一致；
+  Beta.12 `e9e1b631…`/Beta.11 `e3fc301c…`/Beta.5 `39771d7b…`/Beta.3 `59ea4083…` 跨版本共存留档）。
+  入包取证 5/5：bundle 内 `boot-checking`/`sessionInvalidationIncomplete`/`401 Unauthorized` 文案/
+  `!==409` 判别各命中 1；`robots.txt` 26B 纯 LF。
+  实跑冒烟（`TestServer/diag/pack-dns-20261221-rc1/`，dataDir 隔离，15366/18092 非特权）：
+  横幅 `当前版本：v1.2.0-RC.1 Marhaba` + `GET / => 200` + 日志**零 ERROR**；
+  业务冒烟 `smoke-http-runtime.mjs` **17/17 ALL_PASS**（T1 401 结构化 5 项/T2 防枚举同构 3 项/
+  T3 preflight 端点 2 项/T4 pcr 409 结构化 2 项/T6 首改全链 3 项/T5 降噪实测 4→1 条 2 项；
+  全新库 pcr 初始态下 T4/T6 真实执行——首版脚本把审计查询置于首改前被 409 正确拦截，
+  断点判定为脚本口径后前置 T6 修正，包零缺陷）；kill 后 18092 释放（干净停止）。
+  **双推/tag/128 部署本轮未执行**（指令止于打包），待用户发版指令。
