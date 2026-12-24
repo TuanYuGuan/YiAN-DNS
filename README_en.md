@@ -194,7 +194,7 @@ domainRouting:       # Split DNS: matched domains bypass smart scheduling and go
 filter:              # AdGuard-style rules (missing files are skipped with a warning)
   blocklists: [data/filters/ad-hosts.txt]   # Global blocklist (||domain^, hosts IP lines, etc.)
   allowlists: [data/filters/allow.txt]      # Global allowlist (@@ exceptions beat blocklists)
-  rewrites:   [data/filters/rewrites.txt]   # Rewrites: source domain → target IP/IPv6/CNAME (strict 1:1, automatic CNAME loop detection)
+  rewrites:   [data/filters/rewrites.txt]   # Rewrites: source → target IP/IPv6/CNAME (exact 1:1 or *. wildcard cross-domain; same-domain self-reference forbidden, automatic CNAME loop detection)
   clients:                          # Per-client IP/CIDR rule sets
     - client: 192.168.2.0/24
       blocklists: [data/filters/kid-block.txt]

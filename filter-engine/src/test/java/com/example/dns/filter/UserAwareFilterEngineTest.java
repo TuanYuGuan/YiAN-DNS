@@ -326,6 +326,22 @@ class UserAwareFilterEngineTest {
     }
 
     @Test
+    void 通配符重写匹配子域且不匹配基域() {
+        UserAwareFilterEngine engine = UserAwareFilterEngine.builder()
+                .addGroup(group("rewrite", RuleGroupType.REWRITE, 0,
+                        "*.ex.com web.ex1.com"))
+                .build();
+        FilterResult.Blocked hit = assertInstanceOf(FilterResult.Blocked.class,
+                engine.evaluate(request("a.ex.com", RecordType.A, "*")));
+        assertEquals(FilterActionType.CUSTOM_CNAME, hit.action().type());
+        assertEquals("web.ex1.com", hit.action().value());
+
+        assertTrue(engine.evaluate(request("a.b.ex.com", RecordType.A, "*")).isBlocked());
+        assertFalse(engine.evaluate(request("ex.com", RecordType.A, "*")).isBlocked());
+        assertFalse(engine.evaluate(request("a.ex.com.cn", RecordType.A, "*")).isBlocked());
+    }
+
+    @Test
     void CNAME重写返回自定义CNAME动作() {
         UserAwareFilterEngine engine = UserAwareFilterEngine.builder()
                 .addGroup(group("rewrite", RuleGroupType.REWRITE, 0,

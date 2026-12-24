@@ -20,10 +20,13 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * 重写规则校验：源域名必须精确、无通配符；目标只能是 IPv4、IPv6 或合法子域名 CNAME。
- * CNAME 目标至少三级标签（禁止指向根域/TLD），且不得与源域名相同。
+ * 重写规则校验：源域名必须是精确域名或单级 {@code *.基域} 通配；目标只能是 IPv4、IPv6 或合法子域名 CNAME。
+ * CNAME 目标至少三级标签（禁止指向根域/TLD），不得与源域名相同；
+ * 通配源还禁止指向其基域或其子域（同域自指/循环），允许跨域目标。
  */
 public final class RewriteValidator {
+
+    public static final String WILDCARD_PREFIX = "*.";
 
     public enum TargetKind {
         IPV4,
@@ -43,6 +46,7 @@ public final class RewriteValidator {
 
     /**
      * 校验并归一化重写目标；非法时抛出 IllegalArgumentException（消息可直接返回 API）。
+     * 对通配源，先剥离 {@code *.} 得到基域，再拒绝落在基域或其子域下的 CNAME 目标。
      */
     public static Target parseTarget(String sourceDomain, String rawTarget) {
         String source = normalizeDomain(sourceDomain);
@@ -76,14 +80,29 @@ public final class RewriteValidator {
         if (cname.equals(source)) {
             throw new IllegalArgumentException("CNAME 目标不能指向源域名自身: " + target);
         }
+        String wildBase = wildcardBase(source);
+        if (wildBase != null && (cname.equals(wildBase) || cname.endsWith("." + wildBase))) {
+            throw new IllegalArgumentException("通配符源的目标不能指向同域或其子域名: " + target);
+        }
         return new Target(TargetKind.CNAME, cname);
     }
 
-    /** 重写源必须是精确域名（至少两级标签），禁止通配符、IP 与正则。 */
+    /**
+     * 重写源必须是精确域名（至少两级标签）或单级 {@code *.基域}（基域至少两级标签），禁止 IP 与正则。
+     *
+     * @return 规范化后的源：{@code *.ex.com} 或 {@code ex.com}，保持通配前缀供 {@link #parseTarget} 判定同域。
+     */
     public static String validateSource(String rawSource) {
         String source = normalizeDomain(rawSource);
         if (source.isEmpty()) {
             throw new IllegalArgumentException("重写源域名不能为空");
+        }
+        if (source.startsWith(WILDCARD_PREFIX)) {
+            if (wildcardBase(source) == null) {
+                throw new IllegalArgumentException(
+                        "通配符源仅支持单级 *. 形式且基域至少两级（如 *.ex.com）: " + rawSource);
+            }
+            return source;
         }
         if (source.indexOf('*') >= 0) {
             throw new IllegalArgumentException("重写源域名禁止使用通配符: " + rawSource);
@@ -104,15 +123,34 @@ public final class RewriteValidator {
             throw new IllegalArgumentException("重写组只能包含“源域名 目标”一对一规则: "
                     + rule.raw());
         }
-        if (rule.kind() != com.example.dns.filter.rule.RuleKind.EXACT) {
-            throw new IllegalArgumentException("重写源必须是精确域名，禁止通配符/后缀匹配: "
+        if (rule.kind() != com.example.dns.filter.rule.RuleKind.EXACT
+                && rule.kind() != com.example.dns.filter.rule.RuleKind.WILDCARD) {
+            throw new IllegalArgumentException("重写源必须是精确域名或 *. 通配域名，禁止后缀/正则匹配: "
                     + rule.raw());
         }
         String source = validateSource(rule.pattern());
         Target target = parseTarget(source, rule.rewriteTarget());
-        return new FilterRule(rule.kind(), source, rule.raw(), rule.exception(),
+        com.example.dns.filter.rule.RuleKind kind = wildcardBase(source) == null
+                ? com.example.dns.filter.rule.RuleKind.EXACT
+                : com.example.dns.filter.rule.RuleKind.WILDCARD;
+        return new FilterRule(kind, source, rule.raw(), rule.exception(),
                 rule.important(), rule.clientMatcher(), rule.dnsTypes(), target.value(),
                 rule.source(), rule.lineNumber());
+    }
+
+    /**
+     * 对已 {@link #normalizeDomain} 归一化的源，返回单级通配基域；非通配或不合法时返回 {@code null}。
+     */
+    public static String wildcardBase(String normalizedSource) {
+        if (normalizedSource == null || !normalizedSource.startsWith(WILDCARD_PREFIX)) {
+            return null;
+        }
+        String base = normalizedSource.substring(WILDCARD_PREFIX.length());
+        if (base.isEmpty() || base.indexOf('*') >= 0 || !isValidHostname(base)
+                || countLabels(base) < 2) {
+            return null;
+        }
+        return base;
     }
 
     public static TargetKind targetKind(FilterRule rule) {

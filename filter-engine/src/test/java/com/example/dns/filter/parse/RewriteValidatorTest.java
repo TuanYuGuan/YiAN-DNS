@@ -48,10 +48,45 @@ class RewriteValidatorTest {
     }
 
     @Test
-    void 通配符源域名被拒绝() {
+    void 通配符源允许跨域并拒绝同域自指() {
+        assertEquals("*.ex.com", RewriteValidator.validateSource("*.EX.COM."));
+        assertEquals("web.ex1.com", RewriteValidator.parseTarget(
+                "*.ex.com", "web.ex1.com").value());
+        assertEquals(RewriteValidator.TargetKind.IPV4,
+                RewriteValidator.parseTarget("*.ex.com", "1.2.3.4").kind());
+        assertEquals("web.ex.com.cn", RewriteValidator.parseTarget(
+                "*.ex.com", "web.ex.com.cn").value());
+
         assertThrows(IllegalArgumentException.class,
-                () -> RewriteValidator.validateSource("*.example.com"));
+                () -> RewriteValidator.parseTarget("*.ex.com", "web.ex.com"));
+        assertThrows(IllegalArgumentException.class,
+                () -> RewriteValidator.parseTarget("*.ex.com", "a.b.ex.com"));
+        assertThrows(IllegalArgumentException.class,
+                () -> RewriteValidator.parseTarget("*.EX.COM.", "WEB.EX.COM."));
+    }
+
+    @Test
+    void 通配符源仅支持单级星号且基域至少两级() {
+        assertThrows(IllegalArgumentException.class, () -> RewriteValidator.validateSource("*.com"));
+        assertThrows(IllegalArgumentException.class, () -> RewriteValidator.validateSource("*.*.ex.com"));
+        assertThrows(IllegalArgumentException.class, () -> RewriteValidator.validateSource("a.*.com"));
+        assertThrows(IllegalArgumentException.class, () -> RewriteValidator.validateSource("*.ex*.com"));
+        assertThrows(IllegalArgumentException.class, () -> RewriteValidator.validateSource("*"));
         assertEquals("a.example.com", RewriteValidator.validateSource("A.Example.COM."));
+    }
+
+    @Test
+    void 通配符重写规则归一化且重复校验幂等() {
+        FilterRule parsed = RuleParser.parseList("*.ex.com web.ex1.com", "rewrite").get(0);
+        FilterRule rule = RewriteValidator.validateRule(parsed);
+        assertEquals(com.example.dns.filter.rule.RuleKind.WILDCARD, rule.kind());
+        assertEquals("*.ex.com", rule.pattern());
+        assertEquals("web.ex1.com", rule.rewriteTarget());
+        assertEquals(rule, RewriteValidator.validateRule(rule), "清洗阶段二次校验必须幂等");
+
+        assertThrows(IllegalArgumentException.class, () -> RewriteValidator.validateRule(
+                new FilterRule(com.example.dns.filter.rule.RuleKind.WILDCARD, "*.ex.com",
+                        "*.ex.com web.ex.com", false, false, null, null, "web.ex.com", "test", 1)));
     }
 
     @Test

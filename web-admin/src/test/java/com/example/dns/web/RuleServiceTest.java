@@ -68,6 +68,24 @@ class RuleServiceTest {
     }
 
     @Test
+    void 通配符重写允许跨域并拒绝同域自指() throws Exception {
+        try (RuleService service = new RuleService(tempDir.resolve("rules.tsv"))) {
+            RuleResponse ok = service.add("*.ex.com web.ex1.com", "rewrite");
+            assertTrue(ok.accepted());
+            assertEquals(1, service.rewriteRules().size());
+            assertEquals("*.ex.com", service.rewriteRules().get(0).pattern());
+            assertEquals(com.example.dns.filter.rule.RuleKind.WILDCARD,
+                    service.rewriteRules().get(0).kind());
+            assertEquals("web.ex1.com", service.rewriteRules().get(0).rewriteTarget());
+
+            assertFalse(service.add("*.ex.com web.ex.com", "rewrite").accepted());
+            assertFalse(service.add("*.EX.COM. A.B.EX.COM.", "rewrite").accepted());
+            assertFalse(service.replace("*.ex.com web.ex.com", "rewrite").accepted());
+            assertEquals(1, service.rewriteRules().size(), "拒绝后原规则保持不变");
+        }
+    }
+
+    @Test
     void 远程规则源下载后进入快照并可移除() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/rules.txt", exchange -> {

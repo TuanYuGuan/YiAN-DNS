@@ -161,7 +161,8 @@ public final class RuleService implements AutoCloseable {
         Group target = Group.parse(group);
         List<FilterRule> parsed = parseForGroup(content, target);
         if (parsed.isEmpty()) {
-            return failure(target, "规则解析失败：无有效规则行");
+            return failure(target, target == Group.REWRITE
+                    ? rewriteRejectionReason(content) : "规则解析失败：无有效规则行");
         }
         synchronized (mutationLock) {
             List<FilterRule> existing = localRules.get(target);
@@ -220,6 +221,29 @@ public final class RuleService implements AutoCloseable {
         }
     }
 
+    /** 重写组解析为空时提取同域自指的具体拒绝原因；其余仍沿用既有泛化文案。 */
+    private static String rewriteRejectionReason(String content) {
+        if (content == null || content.isBlank()) {
+            return "规则解析失败：无有效规则行";
+        }
+        for (String line : content.split("\\R")) {
+            String[] tokens = line.trim().split("\\s+");
+            if (tokens.length != 2 || RewriteValidator.isIpLiteral(tokens[0])) {
+                continue;
+            }
+            try {
+                String source = RewriteValidator.validateSource(tokens[0]);
+                RewriteValidator.parseTarget(source, tokens[1]);
+            } catch (IllegalArgumentException e) {
+                String message = e.getMessage();
+                if (message != null && message.contains("通配符源的目标不能指向同域或其子域名")) {
+                    return message;
+                }
+            }
+        }
+        return "规则解析失败：无有效规则行";
+    }
+
     /** 用新文本整体替换某个组（用于编辑/删除后的全量保存）。 */
     public RuleResponse replace(String content, String group) {
         Group target = Group.parse(group);
@@ -234,7 +258,8 @@ public final class RuleService implements AutoCloseable {
         }
         synchronized (mutationLock) {
             if (parsed.isEmpty() && !isBlank(content)) {
-                return failure(target, "规则解析失败：无有效规则行");
+                return failure(target, target == Group.REWRITE
+                        ? rewriteRejectionReason(content) : "规则解析失败：无有效规则行");
             }
             localRules.put(target, List.copyOf(parsed));
             persistLocalRules();

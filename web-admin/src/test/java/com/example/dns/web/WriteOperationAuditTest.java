@@ -434,6 +434,18 @@ class WriteOperationAuditTest {
         assertEquals(0, countAudit("RULE_SOURCE_UPDATE"));
         assertEquals(0, countAudit("AI_ENGINE_CHECK"));
         assertNotNull(ok.body());
+
+        HttpResponse<String> wildcardOk = send("POST", "/api/rules",
+                "{\"content\":\"*.ex.com web.ex1.com\",\"group\":\"rewrite\"}",
+                adminToken, null);
+        assertEquals(200, wildcardOk.statusCode(), wildcardOk.body());
+        HttpResponse<String> wildcardRejected = send("POST", "/api/rules",
+                "{\"content\":\"*.ex.com web.ex.com\",\"group\":\"rewrite\"}",
+                adminToken, null);
+        assertEquals(400, wildcardRejected.statusCode(), wildcardRejected.body());
+        assertTrue(wildcardRejected.body().contains("通配符源的目标不能指向同域或其子域"));
+        assertEquals(0, countAudit("RULE_UPDATE"), "关闭态新审计保持静默");
+        assertEquals(0, countAudit("RULE_REJECTED"), "关闭态拒绝审计保持静默");
     }
 
     @Test

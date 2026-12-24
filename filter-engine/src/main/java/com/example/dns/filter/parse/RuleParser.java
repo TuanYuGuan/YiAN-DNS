@@ -108,7 +108,9 @@ public final class RuleParser {
         if (tokens.length == 2 && !isIpLiteral(tokens[0])) {
             String domainToken = stripHostComment(tokens[0]);
             String targetToken = stripHostComment(tokens[1]);
-            if (!targetToken.isEmpty() && isValidDomain(normalizeDomain(domainToken))) {
+            String normalizedSource = normalizeDomain(domainToken);
+            if (!targetToken.isEmpty() && (RewriteValidator.wildcardBase(normalizedSource) != null
+                    || isValidDomain(normalizedSource))) {
                 addDomainRule(out, domainToken, false, line.trim(), exception, modifiers,
                         targetToken, source, lineNumber);
                 return out;
@@ -155,7 +157,7 @@ public final class RuleParser {
                                       String raw, boolean exception, RuleModifiers modifiers,
                                       String rewriteTarget, String source, int lineNumber) {
         String domain = normalizeDomain(rawDomain);
-        if (!isValidDomain(domain)) {
+        if (RewriteValidator.wildcardBase(domain) == null && !isValidDomain(domain)) {
             return;
         }
         boolean rewrite = rewriteTarget != null && !rewriteTarget.isBlank();
@@ -168,7 +170,9 @@ public final class RuleParser {
                 return;
             }
         }
-        RuleKind kind = rewrite ? RuleKind.EXACT
+        RuleKind kind = rewrite
+                ? (RewriteValidator.wildcardBase(domain) != null
+                        ? RuleKind.WILDCARD : RuleKind.EXACT)
                 : (wildcardOnly ? RuleKind.WILDCARD : RuleKind.SUBDOMAIN);
         out.add(new FilterRule(kind, domain, raw, exception, modifiers.important(),
                 firstClient(modifiers), modifiers.dnsTypes(), rewriteTarget, source, lineNumber));

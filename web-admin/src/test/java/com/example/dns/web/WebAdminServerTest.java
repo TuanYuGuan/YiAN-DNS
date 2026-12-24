@@ -541,6 +541,24 @@ class WebAdminServerTest {
     }
 
     @Test
+    void wildcardRewriteCrossDomainAcceptedSameDomainRejectedThroughApi() throws Exception {
+        HttpResponse<String> ok = send("POST", "/api/rules",
+                "{\"content\":\"*.ex.com web.ex1.com\",\"group\":\"rewrite\"}");
+        assertEquals(200, ok.statusCode(), ok.body());
+        assertEquals(1, server.ruleService().rewriteRules().size());
+
+        HttpResponse<String> same = send("POST", "/api/rules",
+                "{\"content\":\"*.ex.com web.ex.com\",\"group\":\"rewrite\"}");
+        assertEquals(400, same.statusCode(), same.body());
+        assertTrue(same.body().contains("通配符源的目标不能指向同域或其子域"), same.body());
+
+        HttpResponse<String> replace = send("PUT", "/api/rules",
+                "{\"content\":\"*.EX.COM. A.B.EX.COM.\",\"group\":\"rewrite\"}");
+        assertEquals(400, replace.statusCode(), replace.body());
+        assertEquals(1, server.ruleService().rewriteRules().size());
+    }
+
+    @Test
     void remoteRuleSourceCanBeAddedListedAndRemovedThroughApi() throws Exception {
         HttpResponse<String> add = send("POST", "/api/rules/sources",
                 "{\"url\":\"http://127.0.0.1:1/rules.txt\",\"group\":\"blocklist\","

@@ -14,6 +14,7 @@ package com.example.dns.filter.index;
 
 import com.example.dns.api.RecordType;
 import com.example.dns.filter.parse.RegexSafety;
+import com.example.dns.filter.parse.RewriteValidator;
 import com.example.dns.filter.rule.FilterRule;
 import com.example.dns.filter.rule.RuleKind;
 
@@ -65,7 +66,9 @@ public final class CompiledRules {
                     // 跳过非法正则
                 }
             } else {
-                tree.insert(rule.pattern(), rule);
+                String pattern = RewriteValidator.normalizeDomain(rule.pattern());
+                String base = RewriteValidator.wildcardBase(pattern);
+                tree.insert(base != null ? base : pattern, rule);
                 size++;
             }
         }

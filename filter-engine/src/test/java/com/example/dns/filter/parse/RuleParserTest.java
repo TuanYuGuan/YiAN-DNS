@@ -70,6 +70,16 @@ class RuleParserTest {
     }
 
     @Test
+    void 解析通配符重写行() {
+        List<FilterRule> rules = RuleParser.parseList(
+                "*.ex.com web.ex1.com\n*.EX.COM. WEB.EX.COM", "rewrite");
+        assertEquals(1, rules.size());
+        assertEquals(RuleKind.WILDCARD, rules.get(0).kind());
+        assertEquals("*.ex.com", rules.get(0).pattern());
+        assertEquals("web.ex1.com", rules.get(0).rewriteTarget());
+    }
+
+    @Test
     void 解析正则规则() {
         List<FilterRule> rules = RuleParser.parse("/ads?[0-9]+\\.example\\.com/", "list", 1);
         assertEquals(1, rules.size());

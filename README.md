@@ -188,7 +188,7 @@ domainRouting:       # 域名分流（Split DNS）：命中域名绕过智能调
 filter:              # AdGuard 风格规则（文件不存在则告警跳过）
   blocklists: [data/filters/ad-hosts.txt]   # 全局黑名单（||domain^、hosts IP 行等）
   allowlists: [data/filters/allow.txt]      # 全局白名单（@@ 例外优先于黑名单）
-  rewrites:   [data/filters/rewrites.txt]   # 重写：源域名 目标IP/IPv6/CNAME（严格一对一，CNAME 自动检环）
+  rewrites:   [data/filters/rewrites.txt]   # 重写：源域名 目标IP/IPv6/CNAME（精确源一对一或 *. 通配源跨域；禁止同域自指，CNAME 自动检环）
   clients:                          # 按客户端 IP/CIDR 套用独立名单
     - client: 192.168.2.0/24
       blocklists: [data/filters/kid-block.txt]

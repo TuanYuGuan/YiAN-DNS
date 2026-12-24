@@ -409,7 +409,7 @@
 
           <template v-else-if="def.kind === 'rewrite'">
             <div class="rule-head">
-              <span class="rule-label">一对一映射：选择类型后填写源域名与解析结果，禁止通配符源域名</span>
+              <span class="rule-label">一对一映射：选择类型后填写源域名与解析结果，支持 *. 通配源跨域重写，禁止指向同域或其子域</span>
               <div class="rule-head-actions">
                 <el-button type="primary" plain size="small"
                            @click="addRewriteRow()">+ 添加规则</el-button>
@@ -1545,6 +1545,23 @@ function ruleStatus(group) {
   return '本地 ' + list.count + ' 条'
 }
 
+function normalizeRewriteDomain(value) {
+  return String(value || '').trim().toLowerCase().replace(/\.+$/, '')
+}
+
+function rewriteWildcardBase(domain) {
+  if (!domain.startsWith('*.')) return null
+  const base = domain.slice(2)
+  const labels = base.split('.')
+  if (!base.includes('*') || base.length > 253 || labels.length < 2
+      || labels.some(label => !label || label.length > 63
+        || label.startsWith('-') || label.endsWith('-')
+        || !/^[a-z0-9-]+$/.test(label))) {
+    return null
+  }
+  return base
+}
+
 function validateRewriteRows(rows) {
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]
@@ -1562,7 +1579,13 @@ function validateRewriteRows(rows) {
       ElMessage.error('第 ' + (i + 1) + ' 行：解析结果不能包含空白字符（一行只能有一条规则）')
       return false
     }
-    if (domain.includes('*')) {
+    const normalizedDomain = normalizeRewriteDomain(domain)
+    const wildcardBase = rewriteWildcardBase(normalizedDomain)
+    if (wildcardBase === null && normalizedDomain.startsWith('*.')) {
+      ElMessage.error('第 ' + (i + 1) + ' 行：通配符源仅支持 *. 形式且基域至少两级（如 *.ex.com）')
+      return false
+    }
+    if (wildcardBase === null && domain.includes('*')) {
       ElMessage.error('第 ' + (i + 1) + ' 行：重写源域名不能使用通配符')
       return false
     }
@@ -1578,6 +1601,14 @@ function validateRewriteRows(rows) {
       if (result.includes('*') || result.split('.').filter(Boolean).length < 3) {
         ElMessage.error('第 ' + (i + 1) + ' 行：CNAME 目标必须是有效子域名')
         return false
+      }
+      if (wildcardBase !== null) {
+        const normalizedResult = normalizeRewriteDomain(result)
+        if (normalizedResult === wildcardBase
+            || normalizedResult.endsWith('.' + wildcardBase)) {
+          ElMessage.error('第 ' + (i + 1) + ' 行：通配符源的目标不能指向同域或其子域名')
+          return false
+        }
       }
     }
   }
