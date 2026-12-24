@@ -281,4 +281,80 @@ class SystemInfoSamplerTest {
                 List.of(new SystemInfoSampler.GcBeanStat("epsilon", 1, 2)), List.of());
         assertEquals("Epsilon", result.gcStrategy());
     }
+
+    // ==================== OpenJ9 吞吐导向策略消歧（Semeru 21 实测 optthruput / optavgpause 形态） ====================
+
+    /**
+     * 实测：optthruput / optavgpause 仅上报单 collector "global"，池无 nursery。
+     * 修复前落兜底输出裸名 "Global"（与真 balanced 双 Bean 形态易混淆）→ 现必须消歧为
+     * "OpenJ9 Global GC"，且该名字不得命中前端低延迟白名单（本轮只消歧、不扩标签）。
+     */
+    @Test
+    void openJ9GlobalCollectorBeanNormalizedToDisambiguatedName() {
+        var beans = List.of(new SystemInfoSampler.GcBeanStat("global", 7, 120));
+        var pools = List.of("class storage", "tenured-SOA", "tenured-LOA", "JIT code cache");
+        var result = SystemInfoSampler.classifyGc(beans, pools);
+
+        assertFalse(result.isGenerational(), "optthruput 无 nursery 池 → 非分代");
+        assertEquals("OpenJ9 Global GC", result.gcStrategy(),
+                "单 global Bean 必须标准化为消歧名，不得保留裸兜底名 Global");
+        assertEquals(7, result.totalCount());
+        assertEquals(120, result.totalTimeMs());
+        assertEquals(7, result.oldCount(), "非分代全量计入 old，保持 total = young + old 不变式");
+        assertEquals(0, result.youngCount());
+        assertFalse(frontendLowLatencyWordHit(result.gcStrategy()),
+                "消歧名不得命中前端标签白名单（zgc|shenandoah|balanced|metronome）——STW 型不误标");
+    }
+
+    /**
+     * 实测：真 balanced 为双 Bean "partial gc" + "global garbage collect"、池为 balanced-*(无 nursery)。
+     * 必须继续由具名分支产出 "OpenJ9 Balanced GC"（分代=false，命中白词 → 前端显示低延迟标签——
+     * 既有行为固化，防消歧分支误伤）。
+     */
+    @Test
+    void openJ9BalancedRealBeanNamesRemainLowLatencyEligible() {
+        var beans = List.of(
+                new SystemInfoSampler.GcBeanStat("partial gc", 40, 800),
+                new SystemInfoSampler.GcBeanStat("global garbage collect", 5, 200));
+        var pools = List.of("balanced-eden", "balanced-survivor", "balanced-old", "balanced-reserved");
+        var result = SystemInfoSampler.classifyGc(beans, pools);
+
+        assertFalse(result.isGenerational(), "balanced 池名无 nursery 词 → 非分代");
+        assertEquals("OpenJ9 Balanced GC", result.gcStrategy(),
+                "真 balanced 形态必须命中 partial gc 具名分支，不得落入单 global 消歧分支");
+        assertTrue(frontendLowLatencyWordHit(result.gcStrategy()),
+                "balanced 标准名命中前端白名单（标签行为与既有一致）");
+        assertEquals(45, result.totalCount());
+        assertEquals(1000, result.totalTimeMs());
+    }
+
+    /**
+     * 实测：默认策略形态 scavenge + global 双 Bean + nursery-allocate/survivor 池
+     * → 仍判分代、输出 Gencon GC；消歧分支（单 Bean 守卫）绝不能误伤双 Bean 形态。
+     * gencon 分代+名单外 → 不打低延迟标签（API-Server 既定口径：gencon 不属于低延迟矩阵）。
+     */
+    @Test
+    void openJ9DefaultPolicyShapeStillResolvesToGencon() {
+        var beans = List.of(
+                new SystemInfoSampler.GcBeanStat("scavenge", 120, 450),
+                new SystemInfoSampler.GcBeanStat("global", 8, 600));
+        var pools = List.of("nursery-allocate", "nursery-survivor", "tenured-SOA", "tenured-LOA");
+        var result = SystemInfoSampler.classifyGc(beans, pools);
+
+        assertTrue(result.isGenerational(), "默认形态含 nursery 池 → 分代");
+        assertEquals("Gencon GC", result.gcStrategy(), "双 Bean 形态不得落入单 global 消歧分支");
+        assertEquals(120, result.youngCount(), "scavenge 归 young");
+        assertEquals(8, result.oldCount(), "global 归 old");
+        assertFalse(frontendLowLatencyWordHit(result.gcStrategy()), "gencon 非低延迟（既定矩阵）");
+    }
+
+    /**
+     * 等价复刻前端 SettingsPanel.vue#isLowLatencyGc 的白名单正则词集
+     * （分代前提 isGenerational 由各用例单独断言；isGenerational=true 时前端短路不打标）。
+     */
+    private static boolean frontendLowLatencyWordHit(String gcStrategy) {
+        String text = gcStrategy.toLowerCase(java.util.Locale.ROOT);
+        return text.contains("zgc") || text.contains("shenandoah")
+                || text.contains("balanced") || text.contains("metronome");
+    }
 }

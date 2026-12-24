@@ -435,6 +435,15 @@ public final class SystemInfoSampler {
         if (nurseryPool) {
             return standardizeGcName("gencon");
         }
+        // OpenJ9 吞吐导向策略（optthruput / optavgpause，Semeru 21 实测 JMX 形态完全同形）：
+        // 仅上报单个 "global" collector 且池无 nursery——此前落到兜底输出裸名 "Global"，
+        // 易被误读为同族低延迟 balanced（真 balanced 实测报双 Bean "partial gc"+"global garbage
+        // collect"，已被上方具名分支标准化为 OpenJ9 Balanced GC）。此处仅消歧展示名；
+        // 该策略为 stop-the-world 型，刻意不进入标签白名单（前端 SettingsPanel 的
+        // isLowLatencyGc 以 zgc|shenandoah|balanced|metronome 词命中渲染）——勿改名引入这些词。
+        if (gcBeans.size() == 1 && names.contains("global")) {
+            return "OpenJ9 Global GC";
+        }
         // 兜底：取首个非空 Bean 名并标准化，否则 Unknown GC
         for (GcBeanStat bean : gcBeans) {
             String name = bean.name();
