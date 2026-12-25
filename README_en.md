@@ -20,17 +20,22 @@ YiANDNS firmly believes that the evolution of underlying network infrastructure 
 
 > **Our commitment**: no DNS query records, IP addresses, or plaintext hardware identifiers are ever collected. All reported data undergoes strict one-way SHA-256 anonymization and is used solely for system performance diagnostics and algorithm tuning.
 
-Grounded in the sustainable development of the open-source ecosystem and its commercial licensing model, YiANDNS applies differentiated telemetry policies across editions:
+YiANDNS follows a single policy for all editions: **enabled by default + explicit first-login notice + one-click disable + stop transmitting immediately upon disable**. Community and licensed editions share the same switch in the admin console:
 
-### Community Edition
+### Defaults and First-Login Notice
 
-As the cornerstone of the open-source ecosystem, the Community Edition has anonymous telemetry enabled by default and it cannot be turned off. Every anonymous report you send directly helps YiANDNS validate its underlying mathematical models, fix latent bugs, and drive the collective evolution of the entire open-source community.
+- **Community Edition (default)**: anonymous telemetry is enabled by default and reports a minimal aggregate set every 15 minutes. On the first admin login, a privacy notice is shown once (what is reported, what is not, and how to disable); after confirmation, `telemetryNoticeSeen` is persisted per instance and the notice is never shown again (mutually exclusive with the first-login forced password change).
+- **Level-2 Compliance (`compliance.level2Enabled: true`)**: telemetry is **disabled by default** under data-minimization rules. Administrators may still explicitly enable it in the settings page; each toggle is recorded as audit event `TELEMETRY_ENABLED` / `TELEMETRY_DISABLED`. Explicit `telemetryEnabled` values already stored in `data/license.json` are always preserved on upgrade.
 
-### Commercial / Enterprise Edition
+### One-Click Disable, Immediate Stop
 
-For enterprise users with the most stringent data-isolation requirements, the Commercial Edition fully supports one-click telemetry disablement. With a commercial license in place, you can freely control reporting behavior in the configuration file, meeting the strictest intranet security and compliance-audit requirements.
+Open **API Settings → License Status → Allow Telemetry** and switch it off — **hot-applied, no restart required**: the periodic scheduler is cancelled and in-flight uploads are quiesced before the PUT returns; no device code is generated (`data/instance.uuid` is neither created anew nor deleted), no metric snapshot is read, no payload is built, and no HTTP request is sent. Existing DNS metric counters (dashboard scope) remain intact.
+
+> The sole telemetry configuration key is `telemetryEnabled` in `data/license.json`; no second configuration set is introduced. Reported fields are client version, JVM version, device code (first 32 hex chars of SHA-256 over MAC and OS features), total/blocked query counts, peak QPS, latency P50/P95/P99/P999, uptime and timestamp — never domain names or client IPs.
 
 We deeply understand that "trust" is the soul of network protocols. YiANDNS is committed to building transparent, trustworthy underlying network infrastructure with pure Java and mathematics. For the exact fields collected by telemetry and the security mechanisms behind them, please refer to the complete [Software Privacy Policy](https://www.yiancloud.com.cn/yiandns-rivacy).
+
+> Documentation sync note: this telemetry policy has been updated; the current release Wiki (`Documents/现行版本版本Wiki/YiANDNS-Wiki-v1.2.0-Beta.5.docx` etc.) is **pending Wiki sync**.
 
 ---
 

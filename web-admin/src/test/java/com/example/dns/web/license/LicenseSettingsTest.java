@@ -19,32 +19,47 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 授权本地设置 Record 的归一化与掩码行为测试。
+ * 授权本地设置 Record 的归一化、掩码与默认态行为测试。
  */
 class LicenseSettingsTest {
 
-    // Test scenario: 默认设置（社区版）未绑定 Key 且遥测关闭，掩码为空串
+    // Test scenario: 默认设置（社区版）未绑定 Key、遥测开启、尚未告知，掩码为空串
     @Test
-    void defaultsAreUnboundWithTelemetryDisabled() {
+    void defaultsAreUnboundWithTelemetryEnabledAndNoticeUnseen() {
         LicenseSettings settings = LicenseSettings.defaults();
 
         assertEquals("", settings.apiKey());
-        assertFalse(settings.telemetryEnabled());
+        assertTrue(settings.telemetryEnabled(), "社区版默认开启遥测");
+        assertFalse(settings.telemetryNoticeSeen(), "首次登录尚未告知");
         assertFalse(settings.hasApiKey());
         assertEquals("", settings.maskedApiKey());
     }
 
-    // Test scenario: 构造入参为 null 时 Key 归一为空串；首尾空白被裁剪
+    // Test scenario: 等保二级默认关闭遥测（合规加强），告知状态仍为未确认
+    @Test
+    void defaultsRespectLevel2Enabled() {
+        LicenseSettings level2 = LicenseSettings.defaults(true);
+
+        assertEquals("", level2.apiKey());
+        assertFalse(level2.telemetryEnabled(), "等保二级默认关闭遥测");
+        assertFalse(level2.telemetryNoticeSeen());
+        assertTrue(LicenseSettings.defaults(false).telemetryEnabled());
+    }
+
+    // Test scenario: 两参兼容构造默认未告知；构造入参为 null 时 Key 归一为空串，首尾空白被裁剪
     @Test
     void normalizesNullAndTrimsApiKey() {
         LicenseSettings nullKey = new LicenseSettings(null, true);
         assertEquals("", nullKey.apiKey());
         assertFalse(nullKey.hasApiKey());
         assertTrue(nullKey.telemetryEnabled(), "遥测开关与 Key 归一互不影响");
+        assertFalse(nullKey.telemetryNoticeSeen(), "两参兼容构造默认未告知");
 
-        LicenseSettings padded = new LicenseSettings("  yian-abc  ", false);
+        LicenseSettings padded = new LicenseSettings("  yian-abc  ", false, true);
         assertEquals("yian-abc", padded.apiKey());
         assertTrue(padded.hasApiKey());
+        assertFalse(padded.telemetryEnabled());
+        assertTrue(padded.telemetryNoticeSeen());
     }
 
     // Test scenario: 长 Key 掩码保留前 4 位与后 4 位，中间固定 8 个星号

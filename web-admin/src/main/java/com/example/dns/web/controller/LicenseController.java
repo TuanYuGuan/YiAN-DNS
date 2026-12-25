@@ -12,7 +12,9 @@
 
 package com.example.dns.web.controller;
 
+import com.example.dns.storage.AuditLogService;
 import com.example.dns.web.auth.Resource;
+import com.example.dns.web.auth.SecurityAuditFilter;
 import com.example.dns.web.dto.ApiError;
 import com.example.dns.web.http.HttpRouter;
 import com.example.dns.web.http.JsonSupport;
@@ -39,7 +41,8 @@ import java.util.Map;
  * <ul>
  *   <li>GET  /api/v1/license/status —— 本地绑定的授权状态（API Key → API-Server 查询）；</li>
  *   <li>PUT  /api/v1/license/key —— 保存/清除 API Key（保存前先向 API-Server 验证）；</li>
- *   <li>PUT  /api/v1/license/telemetry —— 遥测开关（默认关）；</li>
+ *   <li>PUT  /api/v1/license/telemetry —— 遥测开关（默认开，等保二级默认关，热生效）；</li>
+ *   <li>PUT  /api/v1/license/notice —— 首次登录隐私说明已告知状态；</li>
  *   <li>GET  /api/v1/license/sources —— 按 API Key 拉取源列表并叠加本地加载状态；</li>
  *   <li>POST /api/v1/license/sources/{sourceId}/enable —— 开启并加载规则；</li>
  *   <li>POST /api/v1/license/sources/{sourceId}/disable —— 关闭并立即卸载规则。</li>
@@ -56,34 +59,51 @@ public final class LicenseController {
     private final ApiRuleSourceManager sources;
     private final TelemetryReporter telemetryReporter;
     private final ApiAutoUpdater autoUpdater;
+    private final AuditLogService auditLog;
+    private final SecurityAuditFilter securityAudit;
+    private final java.util.function.BooleanSupplier level2;
 
     /**
      * 兼容构造（无遥测上报器）：{@code /telemetry/report} 端点返回 503。
      */
     public LicenseController(LicenseSettingsStore settings, ApiLicenseClient client,
                              ApiRuleSourceManager sources) {
-        this(settings, client, sources, null, null);
+        this(settings, client, sources, null, null, null, null, () -> false);
     }
 
     public LicenseController(LicenseSettingsStore settings, ApiLicenseClient client,
                              ApiRuleSourceManager sources, TelemetryReporter telemetryReporter) {
-        this(settings, client, sources, telemetryReporter, null);
+        this(settings, client, sources, telemetryReporter, null, null, null, () -> false);
     }
 
     public LicenseController(LicenseSettingsStore settings, ApiLicenseClient client,
                              ApiRuleSourceManager sources, TelemetryReporter telemetryReporter,
                              ApiAutoUpdater autoUpdater) {
+        this(settings, client, sources, telemetryReporter, autoUpdater,
+                null, null, () -> false);
+    }
+
+    /** 完整装配：等保二级下遥测开关变更经 {@link AuditLogService} 留痕。 */
+    public LicenseController(LicenseSettingsStore settings, ApiLicenseClient client,
+                             ApiRuleSourceManager sources, TelemetryReporter telemetryReporter,
+                             ApiAutoUpdater autoUpdater, AuditLogService auditLog,
+                             SecurityAuditFilter securityAudit,
+                             java.util.function.BooleanSupplier level2) {
         this.settings = settings;
         this.client = client;
         this.sources = sources;
         this.telemetryReporter = telemetryReporter;
         this.autoUpdater = autoUpdater;
+        this.auditLog = auditLog;
+        this.securityAudit = securityAudit;
+        this.level2 = level2 == null ? () -> false : level2;
     }
 
     public void register(HttpRouter router) {
         router.res("GET", "/api/v1/license/status", Resource.LICENSE, this::status);
         router.res("PUT", "/api/v1/license/key", Resource.LICENSE, this::updateKey);
         router.res("PUT", "/api/v1/license/telemetry", Resource.LICENSE, this::updateTelemetry);
+        router.res("PUT", "/api/v1/license/notice", Resource.LICENSE, this::updateNotice);
         router.res("POST", "/api/v1/license/telemetry/report", Resource.LICENSE, this::reportTelemetryNow);
         router.res("GET", "/api/v1/license/sources", Resource.LICENSE, this::listSources);
         router.resTemplate("POST", "/api/v1/license/sources/{sourceId}/enable", Resource.LICENSE, this::enable);
@@ -246,26 +266,52 @@ public final class LicenseController {
 
     // ===== PUT /api/v1/license/telemetry =====
 
+    /**
+     * 遥测一键开关（社区版与授权版一致，热生效、无需重启）。
+     *
+     * <p>写盘成功后同步调用 {@link TelemetryReporter#applySettings()}：
+     * 关闭态立即撤销调度并静默在途上报，本响应返回后保证零字节外发。</p>
+     */
     private void updateTelemetry(HttpExchange exchange, Map<String, String> query)
             throws IOException {
-        LicenseSettings current = settings.current();
-        if (!current.hasApiKey()) {
-            HttpRouter.respondJson(exchange, 400, ApiError.of("TELEMETRY_LOCKED",
-                    "社区版强制开启匿名遥测，无法关闭"));
-            return;
-        }
         JsonNode body = readJson(exchange);
-        if (body == null || !body.has("enabled")) {
+        if (body == null || !body.has("enabled") || !body.get("enabled").isBoolean()) {
             HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
-                    "请求体缺少 enabled 字段"));
+                    "请求体需包含布尔 enabled 字段"));
             return;
         }
-        if (!settings.update(null, body.get("enabled").asBoolean(false))) {
+        boolean enabled = body.get("enabled").asBoolean();
+        if (!settings.update(null, enabled)) {
+            respondPersistFailure(exchange);
+            return;
+        }
+        if (telemetryReporter != null) {
+            telemetryReporter.applySettings();
+        }
+        audit(exchange, enabled ? "TELEMETRY_ENABLED" : "TELEMETRY_DISABLED",
+                "telemetry", "Action: set, Enabled: " + enabled);
+        HttpRouter.respondJson(exchange, 200, Map.of(
+                "telemetryEnabled", settings.current().telemetryEnabled()));
+    }
+
+    // ===== PUT /api/v1/license/notice =====
+
+    /** 首次登录隐私说明已告知状态（按实例，用户确认后只弹一次）。 */
+    private void updateNotice(HttpExchange exchange, Map<String, String> query)
+            throws IOException {
+        JsonNode body = readJson(exchange);
+        if (body == null || !body.has("telemetryNoticeSeen")
+                || !body.get("telemetryNoticeSeen").isBoolean()) {
+            HttpRouter.respondJson(exchange, 400, ApiError.of("BAD_REQUEST",
+                    "请求体需包含布尔 telemetryNoticeSeen 字段"));
+            return;
+        }
+        if (!settings.update(null, null, body.get("telemetryNoticeSeen").asBoolean())) {
             respondPersistFailure(exchange);
             return;
         }
         HttpRouter.respondJson(exchange, 200, Map.of(
-                "telemetryEnabled", settings.current().telemetryEnabled()));
+                "telemetryNoticeSeen", settings.current().telemetryNoticeSeen()));
     }
 
     // ===== POST /api/v1/license/telemetry/report =====
@@ -273,9 +319,9 @@ public final class LicenseController {
     /**
      * 立即执行一次遥测上报（不等 15 分钟周期），返回授权服务器状态码。
      *
-     * <p>社区版（未绑定 API Key）匿名上报；授权版需先开启“允许遥测”，否则 400。
-     * 授权版 Key 失效（401/403）时由 {@link TelemetryReporter} 自动降级为匿名上报，
-     * 响应 {@code degraded=true} 供前端提示“授权无效但遥测已匿名送达”。</p>
+     * <p>社区版（未绑定 API Key）匿名上报；授权版携带 Bearer；任一版本关闭遥测均返回 400
+     * {@code TELEMETRY_DISABLED} 且不触达网络。授权版 Key 失效（401/403）时由
+     * {@link TelemetryReporter} 自动降级为匿名上报，响应 {@code degraded=true} 供前端提示。</p>
      */
     private void reportTelemetryNow(HttpExchange exchange, Map<String, String> query)
             throws IOException {
@@ -285,7 +331,7 @@ public final class LicenseController {
             return;
         }
         LicenseSettings current = settings.current();
-        if (current.hasApiKey() && !current.telemetryEnabled()) {
+        if (!current.telemetryEnabled()) {
             HttpRouter.respondJson(exchange, 400,
                     ApiError.of("TELEMETRY_DISABLED", "遥测未开启，请先打开“允许遥测”"));
             return;
@@ -423,9 +469,9 @@ public final class LicenseController {
         boolean bound = current.hasApiKey();
         payload.put("bound", bound);
         payload.put("apiKeyMasked", current.maskedApiKey());
-        // 社区版（未绑定 API Key）：强制匿名遥测，开关置灰不可关
-        payload.put("telemetryEnabled", bound ? current.telemetryEnabled() : true);
-        payload.put("telemetryLocked", !bound);
+        // 社区版与授权版一致：唯一开关 telemetryEnabled，默认开启/二级默认关，均可一键关闭
+        payload.put("telemetryEnabled", current.telemetryEnabled());
+        payload.put("telemetryNoticeSeen", current.telemetryNoticeSeen());
         if (info == null) {
             payload.put("valid", !current.hasApiKey() ? true : error == null);
             payload.put("tier", "COMMUNITY");
@@ -456,6 +502,21 @@ public final class LicenseController {
             payload.put("message", message);
         }
         return payload;
+    }
+
+    /**
+     * 等保二级下遥测开关变更统一审计出口（仅合规开启且通道可用时记录，
+     * 复用 {@link AuditLogService#record} 既有异步通道，不触碰主操作路径）。
+     */
+    private void audit(HttpExchange exchange, String action, String target, String details) {
+        if (auditLog == null || !level2.getAsBoolean()) {
+            return;
+        }
+        String clientIp = securityAudit != null
+                ? securityAudit.clientIp(exchange)
+                : SecurityAuditFilter.clientIpOf(exchange);
+        auditLog.record(HttpRouter.operatorOf(exchange), clientIp, action, target,
+                details == null ? "" : details);
     }
 
     /** 授权设置写盘失败：返回 500，内存保持旧值（不产生假成功）。 */

@@ -13,7 +13,7 @@ export function saveApiKey(apiKey) {
   })
 }
 
-/** 遥测开关（默认关闭）。 */
+/** 遥测开关（默认开启，等保二级默认关闭，关闭热生效）。 */
 export function saveTelemetry(enabled) {
   return request('/api/v1/license/telemetry', {
     method: 'PUT',
@@ -21,7 +21,15 @@ export function saveTelemetry(enabled) {
   })
 }
 
-/** 立即执行一次遥测上报（需已绑定 API Key 且开启遥测）。 */
+/** 首次登录隐私说明已告知状态（按实例，确认后不再重复弹窗）。 */
+export function markTelemetryNoticeSeen() {
+  return request('/api/v1/license/notice', {
+    method: 'PUT',
+    body: JSON.stringify({ telemetryNoticeSeen: true })
+  })
+}
+
+/** 立即执行一次遥测上报（需开启遥测）。 */
 export function reportTelemetryNow() {
   return request('/api/v1/license/telemetry/report', { method: 'POST' })
 }

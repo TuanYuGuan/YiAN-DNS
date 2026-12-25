@@ -294,7 +294,8 @@ router.permissionService(permissionService);
         if (license != null) {
             // v1 授权状态 + 上游拦截源（组件由网关装配注入；缺省不挂载）
             new LicenseController(license.settings(), license.client(), license.sources(),
-                    license.reporter(), license.autoUpdater())
+                    license.reporter(), license.autoUpdater(),
+                    auditLog, securityAudit, level2)
                     .register(router);
         }
         new PluginController(plugins).register(router);

@@ -230,6 +230,39 @@
         <el-button type="primary" :loading="cpSaving" @click="submitChangePassword">提交</el-button>
       </template>
     </el-dialog>
+
+    <!-- 首次登录遥测隐私说明（按实例只弹一次；与强制改密互斥） -->
+    <el-dialog
+      v-model="telemetryNoticeVisible"
+      title="遥测与隐私说明（首次告知）"
+      width="560px"
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+      :show-close="false"
+    >
+      <p class="privacy-intro">
+        为改进网关稳定性与性能，YiANDNS 默认开启匿名遥测（当前状态：{{ telemetryNoticeEnabled ? '开启' : '关闭' }}），每 15 分钟上报一次最小聚合指标：
+      </p>
+      <ul class="privacy-list">
+        <li><b>上报</b>：客户端版本、JVM 版本、设备码（物理网卡 MAC 与系统特征 SHA-256 前 32 位，不含明文）、解析总次数、拦截总次数、峰值 QPS、延迟 P50/P95/P99/P999、运行时长与上报时间。</li>
+        <li><b>不上报</b>：查询域名、客户端 IP、明文 MAC / 主机名、DNS 报文内容。</li>
+        <li><b>如何关闭</b>：进入「API 设置 → 授权状态 → 允许遥测」，关闭后立即停止采集与上报，无需重启。</li>
+      </ul>
+      <p class="privacy-policy">
+        完整政策：<a
+          href="https://www.yiancloud.com.cn/yiandns-rivacy"
+          target="_blank"
+          rel="noopener noreferrer"
+        >软件隐私政策</a>
+      </p>
+      <template #footer>
+        <el-button
+          type="primary"
+          :loading="telemetryNoticeSaving"
+          @click="confirmTelemetryNotice"
+        >我已了解，继续</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -249,6 +282,7 @@ import AiEngine from './AiEngine.vue'
 import ZoneSettings from './ZoneSettings.vue'
 import { request, clearToken } from '../api/http.js'
 import { changePassword, fetchMe } from '../api/auth.js'
+import { fetchLicenseStatus, markTelemetryNoticeSeen } from '../api/license.js'
 
 const emit = defineEmits(['logout'])
 
@@ -265,6 +299,11 @@ provide('permissions', permissions)
 const cpVisible = ref(false)
 const cpSaving = ref(false)
 const cpForm = reactive({ oldPassword: '', newPassword: '', confirm: '' })
+// 首次登录隐私说明：与强制改密弹窗互斥，按实例确认后不再重复弹
+const telemetryNoticeVisible = ref(false)
+const telemetryNoticeSaving = ref(false)
+const telemetryNoticeEnabled = ref(true)
+let telemetryNoticeChecked = false
 // 仅保存卡片数值（value）；折线一律来自后端序列，不再维护本地 sparkline
 const metrics = reactive({
   qps: { value: 0 },
@@ -719,7 +758,7 @@ async function handleLogout() {
   emit('logout')
 }
 
-/** 加载当前登录用户身份（角色 + 是否需强制改密）。 */
+/** 加载当前登录用户身份（角色 + 是否需强制改密）；与遥测首次告知互斥。 */
 async function loadIdentity() {
   try {
     const me = await fetchMe()
@@ -728,10 +767,42 @@ async function loadIdentity() {
       permissions.value = me.permissions || {}
       if (me.mustChangePassword) {
         cpVisible.value = true
+        return
       }
+      await checkTelemetryNotice()
     }
   } catch (e) {
     console.warn('[DNS控制台] 加载当前用户信息失败:', e)
+  }
+}
+
+/** 首次登录隐私说明：telemetryNoticeSeen=false 时弹一次，确认后按实例持久化。 */
+async function checkTelemetryNotice() {
+  if (telemetryNoticeChecked) {
+    return
+  }
+  try {
+    const status = await fetchLicenseStatus()
+    telemetryNoticeChecked = true
+    if (status && status.telemetryNoticeSeen === false) {
+      telemetryNoticeEnabled.value = Boolean(status.telemetryEnabled)
+      telemetryNoticeVisible.value = true
+    }
+  } catch (e) {
+    console.warn('[DNS控制台] 加载遥测告知状态失败:', e)
+  }
+}
+
+/** 用户确认隐私说明：写入已告知状态；写盘失败时保持弹窗，避免未记录即消失。 */
+async function confirmTelemetryNotice() {
+  telemetryNoticeSaving.value = true
+  try {
+    await markTelemetryNoticeSeen()
+    telemetryNoticeVisible.value = false
+  } catch (e) {
+    ElMessage.error('保存遥测告知状态失败：' + (e?.message || '请重试'))
+  } finally {
+    telemetryNoticeSaving.value = false
   }
 }
 
@@ -819,6 +890,31 @@ onBeforeUnmount(() => {
 
 
 <style scoped>
+.privacy-intro {
+  margin: 0 0 10px;
+  line-height: 1.6;
+}
+
+.privacy-list {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  line-height: 1.7;
+}
+
+.privacy-list li {
+  margin-bottom: 6px;
+}
+
+.privacy-policy {
+  margin: 0;
+  font-size: 13px;
+}
+
+.privacy-policy a {
+  color: var(--el-color-primary);
+  text-decoration: underline;
+}
+
 .app {
   display: flex;
   height: 100vh;

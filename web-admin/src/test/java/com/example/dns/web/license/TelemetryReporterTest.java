@@ -45,9 +45,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 遥测上报器测试：真实 JDK HttpServer 桩同时提供
  * {@code /api/v1/telemetry}（授权版）与 {@code /api/v1/telemetry/anonymous}（社区版）。
  *
- * <p>验收口径：未绑定 API Key 的社区版<b>强制匿名上报</b>（不受“允许遥测”开关影响），
- * 上报体含 clientId 与 P50/P95/P99/P999 延迟分位；已绑定 Key 仅在开关开启时走认证端点；
- * 快照为空不上报；网络故障由 reportOnce 抛 IOException；start/close 幂等且并发安全。</p>
+ * <p>验收口径：遥测默认开启，社区版匿名上报（上报体含 clientId 与 P50/P95/P99/P999 延迟分位），
+ * 已绑定 Key 走认证端点；关闭遥测后社区版与授权版均零上报（不读取快照、不构造载荷、不发请求）；
+ * 开关热生效；快照为空不上报；网络故障由 reportOnce 抛 IOException；start/close 幂等且并发安全。</p>
  */
 public class TelemetryReporterTest {
 
@@ -207,12 +207,12 @@ public class TelemetryReporterTest {
         assertFalse(payload.has("clientId"), "授权版不写兼容 clientId");
     }
 
-    // Test scenario: 社区版（未绑定 Key）默认遥测开关关闭时仍强制匿名上报，
-    // 匿名端点不带 Authorization，报文含持久化 clientId 与四个延迟分位
+    // Test scenario: 社区版默认开启匿名遥测，匿名端点不带 Authorization，
+    // 报文含持久化 clientId 与四个延迟分位
     @Test
-    void communityEditionForcesAnonymousUploadWhenTelemetryDisabled() throws Exception {
+    void communityEditionUploadsAnonymouslyByDefault() throws Exception {
         LicenseSettingsStore store = store();
-        assertFalse(store.current().telemetryEnabled(), "默认遥测开关应为关闭");
+        assertTrue(store.current().telemetryEnabled(), "社区版默认应开启遥测");
         assertFalse(store.current().hasApiKey(), "默认应处于社区版状态");
         ClientIdentityStore identity = identity();
 
@@ -220,7 +220,7 @@ public class TelemetryReporterTest {
                 new TelemetryReporter.Snapshot(7L, 3L, 1.25d, 1.5d, 2.5d, 3.5d, 4.5d))
                 .reportOnce();
 
-        assertEquals(1, anonymousCalls.get(), "社区版必须强制匿名上报");
+        assertEquals(1, anonymousCalls.get(), "社区版应匿名上报");
         assertEquals(0, authenticatedCalls.get(), "社区版不得走认证端点");
         assertEquals("POST", anonymousMethod.get());
         assertNull(anonymousAuthorization.get(), "匿名上报不得携带 Authorization");
@@ -241,17 +241,17 @@ public class TelemetryReporterTest {
         assertTrue(payload.path("reportedAt").asLong() > 0L, "上报时间戳必须是正数");
     }
 
-    // Test scenario: 社区版即使把遥测开关写成开启也不改变行为——仍然匿名上报
+    // Test scenario: 社区版一键关闭后零上报（不读取快照、不构造载荷、不发请求）
     @Test
-    void communityEditionUploadsAnonymouslyWhenTelemetryEnabled() throws Exception {
+    void communityEditionSkipsUploadWhenTelemetryDisabled() throws Exception {
         LicenseSettingsStore store = store();
-        assertTrue(store.update("", true), "未绑定 Key 时也应能持久化开关（兼容旧数据）");
+        assertTrue(store.update("", false), "社区版可一键关闭遥测");
 
         reporter(store, new TelemetryReporter.Snapshot(1L, 1L, 0.1d)).reportOnce();
 
-        assertEquals(1, anonymousCalls.get());
-        assertEquals(0, authenticatedCalls.get());
-        assertNull(anonymousAuthorization.get());
+        assertEquals(0, anonymousCalls.get(), "社区版关闭后不得匿名上报");
+        assertEquals(0, authenticatedCalls.get(), "社区版关闭后不得走认证端点");
+        assertNull(anonymousBody.get(), "关闭态不得构造载荷");
     }
 
     // Test scenario: 已绑定 Key 且遥测关闭时两个端点都不发起请求
@@ -490,5 +490,27 @@ public class TelemetryReporterTest {
 
         assertThrows(IOException.class, reporter::reportOnce);
         assertEquals(0, anonymousCalls.get());
+    }
+
+    // Test scenario: 关闭态 start 不创建调度线程；热生效开启/关闭无需重启
+    @Test
+    void applySettingsTogglesSchedulerHotWithoutRestart() throws Exception {
+        LicenseSettingsStore store = store();
+        TelemetryReporter reporter = reporter(store, new TelemetryReporter.Snapshot(1L, 0L, 0d));
+
+        assertTrue(store.update("", false));
+        reporter.start();
+        assertFalse(reporter.isStarted(), "关闭态不得启动周期调度器");
+
+        assertTrue(store.update("", true));
+        reporter.applySettings();
+        assertTrue(reporter.isStarted(), "热开启应立即启动周期调度器");
+
+        assertTrue(store.update("", false));
+        reporter.applySettings();
+        assertFalse(reporter.isStarted(), "热关闭应立即撤销周期调度器");
+
+        assertEquals(0, anonymousCalls.get(), "首次上报延迟 15 分钟，不应发出");
+        assertEquals(0, authenticatedCalls.get());
     }
 }

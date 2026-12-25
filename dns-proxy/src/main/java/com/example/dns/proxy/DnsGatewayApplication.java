@@ -197,7 +197,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private RuleService ruleService;
     /** 授权设置（API Key / 遥测开关），持久化在 data/license.json。 */
     private LicenseSettingsStore licenseSettings;
-    /** 匿名客户端标识（社区版强制遥测去重用），持久化在 data/client-id.txt。 */
+    /** 实例设备码（遥测开启时惰性生成，关闭态不创建、既有文件不删）。 */
     private InstanceUuidManager instanceUuid;
     /** 官方 API-Server 客户端。 */
     private ApiLicenseClient licenseClient;
@@ -205,7 +205,7 @@ public final class DnsGatewayApplication implements AutoCloseable {
     private ApiRuleSourceManager apiRuleSources;
     /** 上游拦截源自动更新调度器（开关+周期持久化，本机侧刷新已启用源）。 */
     private com.example.dns.web.license.ApiAutoUpdater apiAutoUpdater;
-    /** 客户端遥测上报器（15 分钟周期，默认关闭）。 */
+    /** 客户端遥测上报器（15 分钟周期，默认开启/等保二级默认关，开关热生效）。 */
     private TelemetryReporter telemetryReporter;
     private DnsServerHandler handler;
     private DnsHandlerPipeline pipeline;
@@ -315,19 +315,28 @@ public final class DnsGatewayApplication implements AutoCloseable {
 
             // 5.5 授权与 API 源：API Key 设置持久化 + 源拦截列表（下载/解析/子树热替换）
             Path licenseDir = AppPaths.resolveDataDir(config.storage().dataDir());
-            licenseSettings = new LicenseSettingsStore(licenseDir);
-            // 设备码：优先硬件指纹 SHA-256，容器无 MAC 时随机 UUID 兜底，落盘 data/instance.uuid
-            instanceUuid = new InstanceUuidManager(licenseDir);
+            licenseSettings = new LicenseSettingsStore(licenseDir,
+                    () -> configManager.current().compliance().level2Enabled());
+            // 设备码仅遥测开启时惰性生成（优先硬件指纹 SHA-256，容器随机 UUID 兜底，
+            // 落盘 data/instance.uuid）；关闭态不创建实例、不生成文件，既有文件不删除
+            instanceUuid = null;
             licenseClient = new ApiLicenseClient();
             SafeRuleDownloader ruleDownloader = new SafeRuleDownloader(new SsrfProtector());
             apiRuleSources = ApiRuleSourceManager.open(licenseDir.resolve("rules"),
                     ruleDownloader::fetch);
 
-            // 5.6 遥测上报器：每 15 分钟周期上报；社区版（未绑定 API Key）强制匿名上报，
-            //     授权版需开启“允许遥测”。首次延迟一个周期；Web 管理端「立即上报」按钮同源快照。
+            // 5.6 遥测上报器：每 15 分钟周期上报，仅受 data/license.json 的 telemetryEnabled
+            //     控制（社区版默认开、等保二级默认关；首次登录明确告知，一键关闭热生效）。
+            //     首次延迟一个周期；关闭态不生成设备码、不读指标快照、不构造载荷、不发请求。
             //     指标口径与仪表盘一致：dns.query.total / dns.query.blocked 计数器 +
             //     PerformanceSnapshot.lifetimePeakQps + 最近窗口延迟 P50/P95/P99/P999。
-            telemetryReporter = new TelemetryReporter(licenseClient, licenseSettings, instanceUuid,
+            telemetryReporter = new TelemetryReporter(licenseClient, licenseSettings,
+                    () -> {
+                        if (instanceUuid == null) {
+                            instanceUuid = new InstanceUuidManager(licenseDir);
+                        }
+                        return instanceUuid;
+                    },
                     () -> {
                         var perf = performanceMetrics == null ? null : performanceMetrics.snapshot();
                         var overall = perf == null ? null : perf.latency().overall();

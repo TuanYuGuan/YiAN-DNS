@@ -79,15 +79,19 @@
                 <el-switch
                   :model-value="Boolean(status?.telemetryEnabled)"
                   :loading="savingTelemetry"
-                  :disabled="!status?.bound"
                   @change="onTelemetryChange"
                 />
-                <span v-if="status?.bound" class="muted">
-                  开启后每 15 分钟上报解析总次数/峰值QPS/延迟 P50-P95-P99-P999（不含域名与 IP）
+                <span class="muted">
+                  默认开启，关闭后立即停止采集与上报（无需重启）；每 15 分钟上报客户端版本、JVM、设备码哈希、解析与拦截总量、峰值 QPS、延迟 P50-P95-P99-P999，不含域名与 IP。
                 </span>
-                <span v-else class="muted">
-                  社区版强制开启匿名遥测（置灰不可关闭）：每 15 分钟匿名上报解析总次数、峰值 QPS、延迟 P50/P95/P99/P999（不含域名与客户端 IP）
-                </span>
+              </div>
+              <div class="form-tip">
+                首次登录已展示隐私说明；可随时查阅<a
+                  class="privacy-link"
+                  href="https://www.yiancloud.com.cn/yiandns-rivacy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >完整软件隐私政策</a>。
               </div>
             </el-form-item>
 
@@ -97,7 +101,7 @@
                   size="small"
                   type="primary"
                   :loading="reportingTelemetry"
-                  :disabled="Boolean(status?.bound) && !status?.telemetryEnabled"
+                  :disabled="!status?.telemetryEnabled"
                   @click="onReportNow"
                 >
                   立即上报遥测
@@ -401,17 +405,15 @@ async function onClearKey() {
 }
 
 async function onTelemetryChange(value) {
-  if (!status.value?.bound) {
-    ElMessage.warning('社区版强制开启匿名遥测，无法关闭')
-    return
-  }
   savingTelemetry.value = true
   try {
     const data = await saveTelemetry(Boolean(value))
     if (status.value) {
       status.value.telemetryEnabled = Boolean(data?.telemetryEnabled)
     }
-    ElMessage.success(Boolean(value) ? '已开启遥测' : '已关闭遥测')
+    ElMessage.success(Boolean(value)
+      ? '已开启遥测，每 15 分钟上报最小聚合指标'
+      : '已关闭遥测，已立即停止采集与上报（无需重启）')
   } catch (e) {
     ElMessage.error(apiErrorText(e, '遥测设置保存失败'))
     await loadStatus()
@@ -471,6 +473,11 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.privacy-link {
+  color: var(--el-color-primary);
+  text-decoration: underline;
+}
+
 .api-settings {
   /* 外层留白由 .page-wrapper 提供；此处只保留布局约束，避免重复套壳 */
   min-width: 0;

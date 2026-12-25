@@ -59,8 +59,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 授权服务器用本地 JDK HttpServer 桩，规则下载用离线假实现。
  *
  * <p>覆盖：状态查询（未绑定/已绑定/401/5xx/不可达）、Key 保存与清除、分级版本名、
- * 目录拉取与本地状态合并、401 保留本地快照、开关启停与错误码、社区版遥测锁定、
- * 立即上报（匿名/授权/关闭/拒绝/不可达/未装配）与鉴权闸门。</p>
+ * 目录拉取与本地状态合并、401 保留本地快照、遥测默认开启/一键关闭热生效、
+ * 首次登录告知状态、立即上报（匿名/授权/关闭/拒绝/不可达/未装配）与鉴权闸门。</p>
  */
 public class LicenseControllerTest {
 
@@ -76,6 +76,7 @@ public class LicenseControllerTest {
     private ApiRuleSourceManager manager;
     private ApiLicenseClient client;
     private ClientIdentityStore identity;
+    private TelemetryReporter reporter;
     private HttpServer server;
     private HttpClient http;
     private String baseUrl;
@@ -92,7 +93,7 @@ public class LicenseControllerTest {
         manager = ApiRuleSourceManager.open(tempDir.resolve("rules"), this::download);
         client = new ApiLicenseClient(stub.baseUrl());
         identity = new ClientIdentityStore(tempDir.resolve("identity"));
-        TelemetryReporter reporter = new TelemetryReporter(client, store, identity,
+        reporter = new TelemetryReporter(client, store, identity,
                 () -> new TelemetryReporter.Snapshot(100L, 20L, 9.5d, 1.0d, 2.0d, 3.0d, 4.0d),
                 "1.1.0-Beta1");
 
@@ -112,6 +113,10 @@ public class LicenseControllerTest {
     void tearDown() {
         if (manager != null) {
             manager.close();
+        }
+        if (reporter != null) {
+            reporter.close();
+            reporter = null;
         }
         if (server != null) {
             server.stop(0);
@@ -229,7 +234,7 @@ public class LicenseControllerTest {
                 + "\",\"startAtMs\":1,\"expiresAtMs\":2,\"status\":\"ACTIVE\"}";
     }
 
-    // Test scenario: 未绑定 Key 时状态为社区版：强制开启匿名遥测、开关锁定、开始/到期时间为空
+    // Test scenario: 未绑定 Key 时状态为社区版：遥测默认开启、告知未确认、开关可编辑
     @Test
     void statusWithoutKeyReturnsCommunityEdition() throws Exception {
         HttpResponse<String> response = send("GET", "/api/v1/license/status", null);
@@ -239,9 +244,10 @@ public class LicenseControllerTest {
         assertEquals(Boolean.FALSE, body.get("bound"));
         assertEquals("", body.get("apiKeyMasked"));
         assertEquals(Boolean.TRUE, body.get("telemetryEnabled"),
-                "社区版必须强制开启遥测");
-        assertEquals(Boolean.TRUE, body.get("telemetryLocked"),
-                "社区版遥测开关必须置灰不可关");
+                "社区版默认开启遥测");
+        assertEquals(Boolean.FALSE, body.get("telemetryNoticeSeen"),
+                "首次登录前应处于未告知状态");
+        assertFalse(body.containsKey("telemetryLocked"), "不得再下发锁定字段");
         assertEquals(Boolean.TRUE, body.get("valid"));
         assertEquals("COMMUNITY", body.get("tier"));
         assertEquals("社区版", body.get("tierName"));
@@ -252,19 +258,25 @@ public class LicenseControllerTest {
         assertEquals(0, stub.licenseCalls.get(), "未绑定 Key 不应请求授权服务器");
     }
 
-    // Test scenario: 未绑定 Key 时 PUT 遥测开关被锁定为 400 TELEMETRY_LOCKED，且不改动本地设置
+    // Test scenario: 社区版可一键关闭遥测并热生效，立即上报随即被拒 400
     @Test
-    void telemetryUpdateLockedWithoutApiKey() throws Exception {
-        assertFalse(store.current().telemetryEnabled(), "初始遥测开关应为关闭");
+    void telemetryCanBeDisabledWithoutApiKey() throws Exception {
+        assertTrue(store.current().telemetryEnabled(), "社区版初始遥测开关应为开启");
 
         HttpResponse<String> response = send("PUT", "/api/v1/license/telemetry",
                 "{\"enabled\":false}");
 
-        assertEquals(400, response.statusCode(), response.body());
-        assertEquals("TELEMETRY_LOCKED", json(response).get("code"));
-        assertFalse(store.current().telemetryEnabled(),
-                "锁定状态不得写入遥测开关");
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(Boolean.FALSE, json(response).get("telemetryEnabled"));
+        assertFalse(store.current().telemetryEnabled());
         assertFalse(store.current().hasApiKey());
+        assertEquals(0, stub.anonymousCalls.get());
+        assertEquals(0, stub.telemetryCalls.get());
+
+        HttpResponse<String> report = send("POST", "/api/v1/license/telemetry/report", null);
+        assertEquals(400, report.statusCode(), report.body());
+        assertEquals("TELEMETRY_DISABLED", json(report).get("code"));
+        assertEquals(0, stub.anonymousCalls.get(), "关闭后不得触达网络");
     }
 
     // Test scenario: 未绑定 Key 时源列表仅返回本地缓存并给出提示
@@ -353,7 +365,7 @@ public class LicenseControllerTest {
         assertEquals("BAD_REQUEST", json(response).get("code"));
     }
 
-    // Test scenario: 提交空 Key 表示清除绑定回到社区版，不请求授权服务器且遥测开关被锁定为开
+    // Test scenario: 提交空 Key 表示清除绑定回到社区版，不请求授权服务器且保留遥测开关
     @Test
     void emptyKeyUnbindsWithoutServerCall() throws Exception {
         store.update(KEY, true);
@@ -365,8 +377,8 @@ public class LicenseControllerTest {
         Map<String, Object> body = json(response);
         assertEquals(Boolean.FALSE, body.get("bound"));
         assertEquals(Boolean.TRUE, body.get("telemetryEnabled"),
-                "清除 Key 后回到社区版，遥测强制开启");
-        assertEquals(Boolean.TRUE, body.get("telemetryLocked"), "社区版开关必须锁定");
+                "清除 Key 不得改动遥测开关");
+        assertFalse(body.containsKey("telemetryLocked"));
         assertFalse(store.current().hasApiKey());
         assertEquals(0, stub.licenseCalls.get());
     }
@@ -389,8 +401,8 @@ public class LicenseControllerTest {
         assertFalse(body.containsKey("error"), "正常响应不应带 error 字段");
         assertEquals(Boolean.FALSE, body.get("telemetryEnabled"),
                 "已绑定应回显存储的遥测开关");
-        assertEquals(Boolean.FALSE, body.get("telemetryLocked"),
-                "已绑定后遥测开关必须可编辑");
+        assertEquals(Boolean.FALSE, body.get("telemetryNoticeSeen"));
+        assertFalse(body.containsKey("telemetryLocked"));
         assertEquals(1, stub.licenseCalls.get());
     }
 
@@ -648,27 +660,26 @@ public class LicenseControllerTest {
         assertEquals("NOT_FOUND", json(response).get("code"));
     }
 
-    // Test scenario: 已绑定 Key 后遥测开关可正常切换并落地（默认值仍为关）
+    // Test scenario: 遥测默认开启，可一键切换并落地（社区版与授权版一致）
     @Test
-    void telemetryTogglePersistsAndDefaultsOff() throws Exception {
-        assertFalse(store.current().telemetryEnabled(), "遥测默认必须关闭");
-        assertTrue(store.update(KEY, null), "已绑定 Key 才可编辑遥测开关");
-
-        HttpResponse<String> on = send("PUT", "/api/v1/license/telemetry",
-                "{\"enabled\":true}");
-        assertEquals(200, on.statusCode(), on.body());
-        assertEquals(Boolean.TRUE, json(on).get("telemetryEnabled"));
-        assertTrue(store.current().telemetryEnabled(), "开关必须写入本地设置");
+    void telemetryTogglePersistsAndDefaultsOn() throws Exception {
+        assertTrue(store.current().telemetryEnabled(), "遥测默认必须开启");
 
         HttpResponse<String> off = send("PUT", "/api/v1/license/telemetry",
                 "{\"enabled\":false}");
         assertEquals(200, off.statusCode(), off.body());
         assertEquals(Boolean.FALSE, json(off).get("telemetryEnabled"));
-        assertFalse(store.current().telemetryEnabled());
-        assertEquals(KEY, store.current().apiKey(), "切换遥测不得影响已绑定 Key");
+        assertFalse(store.current().telemetryEnabled(), "开关必须写入本地设置");
+
+        HttpResponse<String> on = send("PUT", "/api/v1/license/telemetry",
+                "{\"enabled\":true}");
+        assertEquals(200, on.statusCode(), on.body());
+        assertEquals(Boolean.TRUE, json(on).get("telemetryEnabled"));
+        assertTrue(store.current().telemetryEnabled());
+        assertEquals("", store.current().apiKey(), "切换遥测不得影响绑定状态");
     }
 
-    // Test scenario: 已绑定 Key 时遥测请求体缺少 enabled 字段（或为空）返回 400 BAD_REQUEST
+    // Test scenario: 遥测请求体缺少 enabled 字段（或为空）返回 400 BAD_REQUEST
     @Test
     void telemetryMissingFieldReturns400() throws Exception {
         assertTrue(store.update(KEY, null));
@@ -681,7 +692,7 @@ public class LicenseControllerTest {
                 "{\"other\":true}");
         assertEquals(400, missing.statusCode(), missing.body());
         assertEquals("BAD_REQUEST", json(missing).get("code"));
-        assertFalse(store.current().telemetryEnabled(), "非法请求不得改动遥测开关");
+        assertTrue(store.current().telemetryEnabled(), "非法请求不得改动遥测开关");
     }
 
     // Test scenario: 社区版（未绑定 Key）立即上报走匿名端点 202，报文含 clientId 与延迟分位
@@ -821,6 +832,26 @@ public class LicenseControllerTest {
         } finally {
             extra.stop(0);
         }
+    }
+
+    // Test scenario: 首次登录告知状态持久化并回显，非法请求体 400
+    @Test
+    void telemetryNoticeStatePersistsAndRejectsMalformedBody() throws Exception {
+        assertEquals(Boolean.FALSE, json(send("GET", "/api/v1/license/status", null))
+                .get("telemetryNoticeSeen"));
+
+        HttpResponse<String> bad = send("PUT", "/api/v1/license/notice", "{\"other\":true}");
+        assertEquals(400, bad.statusCode(), bad.body());
+        assertEquals("BAD_REQUEST", json(bad).get("code"));
+        assertFalse(store.current().telemetryNoticeSeen());
+
+        HttpResponse<String> ok = send("PUT", "/api/v1/license/notice",
+                "{\"telemetryNoticeSeen\":true}");
+        assertEquals(200, ok.statusCode(), ok.body());
+        assertEquals(Boolean.TRUE, json(ok).get("telemetryNoticeSeen"));
+        assertTrue(store.current().telemetryNoticeSeen());
+        assertEquals(Boolean.TRUE, json(send("GET", "/api/v1/license/status", null))
+                .get("telemetryNoticeSeen"));
     }
 
     // Test scenario: 无 Bearer Token 访问授权接口被鉴权闸门拦截为 401
