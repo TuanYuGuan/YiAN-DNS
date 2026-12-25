@@ -878,3 +878,23 @@ python -c "import json,re,sys; d=json.load(open('web-admin/frontend/package-lock
   全新库 pcr 初始态下 T4/T6 真实执行——首版脚本把审计查询置于首改前被 409 正确拦截，
   断点判定为脚本口径后前置 T6 修正，包零缺陷）；kill 后 18092 释放（干净停止）。
   **双推/tag/128 部署本轮未执行**（指令止于打包），待用户发版指令。
+### v1.2.0-RC.2（2026-12-25，遥测默认开启 + 首次登录明确告知 + 一键关闭即停传；API-Server 本轮无涉及）
+
+- **升版口径**：`1.2.0-RC.1` → `1.2.0-RC.2`（14 个 `pom.xml` + `package.json` 版本字段；
+  `package-lock.json` 经 `npm install --package-lock-only` 合规更新——diff 仅根 `version` 两处）。
+  README.md/README_en.md 各 8 处版本展示同步，并在 Docker 设备码章节补充「关闭态不生成
+  `instance.uuid`、既有文件保留不删、热生效无需重启」；遥测章节保留「待 Wiki 同步」标注。
+  `PredictiveVirtualThreadGuardCalibrationTest` +2 行 RC.2 断言、`SystemInfoSamplerTest` +1 行
+  （1.2.0-RC.2 core=1.2.0 ∈ 代号区间 1.0.0→1.2.20 → **Marhaba** 自动覆盖，主代码零版本字面量）。
+- **固化范围**（RC.1 之后，commit `0fa39dc`）：遥测由「社区版强制开启不可关闭」改为
+  「默认开启 + 首次登录明确告知 + 一键关闭 + 关闭即停传」：复用 `data/license.json` 的
+  `telemetryEnabled`（唯一键）与 `telemetryNoticeSeen`（按实例）；社区版默认开、等保二级默认关
+  （二级手动开启写 `TELEMETRY_ENABLED`/`TELEMETRY_DISABLED` 审计）；存量显式值尊重；
+  `Dashboard.vue` 首次登录隐私说明弹窗与强制改密互斥、确认后不再弹；`ApiSettings.vue` 一键开关
+  热生效且关闭前静默在途上报；关闭态不生成设备码、不读快照、不构造载荷、不发请求；既有
+  `instance.uuid` 不删除；DNS 查询热路径零改动、零第三方依赖。
+- **验证口径**：全量 `mvn clean test` 14 模块 BUILD SUCCESS——**811/0/2**
+  （web-admin 537/0/0 + dns-proxy 274/0/2）；新增 `TelemetryNoticeTest` /
+  `TelemetryConsentLevel2Test` / `TelemetryZeroUploadTest` 3 类 10 用例全绿；
+  关闭态逐字节零上报四项断言（HTTP 请求/字节 = 0、设备码文件不存在且工厂调用 = 0、
+  快照调用 = 0、调度线程 = 0）实测 PASS；代号断言 `Predictive` 6/0 + `SystemInfoSampler` 19/0。
